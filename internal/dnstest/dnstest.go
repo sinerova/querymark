@@ -38,6 +38,10 @@ const RebindZone = "rebind.test"
 
 // Resolver is a scriptable fake recursive resolver.
 type Resolver struct {
+	// The fields configure the resolver and must be set before it serves:
+	// its handler reads them on other goroutines. Use SetDropEvery to
+	// change behavior while it serves.
+
 	Latency   time.Duration
 	DropEvery int // drop every Nth query; 0 never drops
 
@@ -62,11 +66,16 @@ type Resolver struct {
 	// as rebinding protection does.
 	FilterRebind bool
 
-	queries atomic.Int64
+	queries   atomic.Int64
+	dropEvery atomic.Int64 // set by SetDropEvery; overrides DropEvery when > 0
 }
 
 // Queries returns how many queries the resolver has received.
 func (r *Resolver) Queries() int64 { return r.queries.Load() }
+
+// SetDropEvery makes the resolver drop every nth query from now on. Unlike
+// setting DropEvery, it is safe while the resolver serves.
+func (r *Resolver) SetDropEvery(n int) { r.dropEvery.Store(int64(n)) }
 
 // Handle answers query, returning nil to drop it.
 func (r *Resolver) Handle(query []byte) []byte {
@@ -74,7 +83,11 @@ func (r *Resolver) Handle(query []byte) []byte {
 	if r.Latency > 0 {
 		time.Sleep(r.Latency)
 	}
-	if r.DropEvery > 0 && n%int64(r.DropEvery) == 0 {
+	every := int64(r.DropEvery)
+	if d := r.dropEvery.Load(); d > 0 {
+		every = d
+	}
+	if every > 0 && n%every == 0 {
 		return nil
 	}
 	name, _, ok := dnswire.QuestionName(query)

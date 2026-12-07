@@ -73,8 +73,9 @@ func TestLatencyAndLoss(t *testing.T) {
 			if s.proto.Encrypted() && (info.Handshake <= 0 || info.TLSVersion == "") {
 				t.Errorf("Connect info = %+v", info)
 			}
-			// Drop every 10th query from now on.
-			fake.DropEvery = 10
+			// Drop every 10th query from now on. The fake is serving, so
+			// this must go through its concurrency-safe setter.
+			fake.SetDropEvery(10)
 			base := fake.Queries()
 			var rtts []time.Duration
 			lost := 0
