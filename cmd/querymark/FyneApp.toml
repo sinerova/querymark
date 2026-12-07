@@ -1,0 +1,15 @@
+# Metadata for `fyne package`, which bundles the app with its icon for
+# each OS (an .exe with an embedded icon, a macOS .app, a Linux tarball
+# with a .desktop file).
+[Details]
+Icon = "Icon.png"
+Name = "Querymark"
+ID = "io.github.sinerova.querymark"
+Version = "0.1.0"
+Build = 1
+
+[LinuxAndBSD]
+GenericName = "DNS Benchmark"
+Categories = ["Network", "Utility"]
+Comment = "Find the fastest DNS resolver for this computer"
+Keywords = ["dns", "benchmark", "resolver", "doh", "dot"]
