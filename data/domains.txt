@@ -1,0 +1,61 @@
+# Popular domains used by the cached and uncached lookup tests.
+#
+# Cached test:   the domain itself, which busy resolvers almost always have
+#                in cache.
+# Uncached test: a random label under the domain, which forces the resolver
+#                to ask the domain's authoritative servers.
+#
+# Prefer domains whose zones are unsigned or signed with online "black lies"
+# (Cloudflare-style). Zones signed with plain NSEC let resolvers synthesise
+# NXDOMAIN answers from cache (RFC 8198), which would make the uncached test
+# look faster than it really is.
+google.com
+youtube.com
+facebook.com
+instagram.com
+wikipedia.org
+amazon.com
+reddit.com
+x.com
+linkedin.com
+netflix.com
+microsoft.com
+apple.com
+yahoo.com
+bing.com
+live.com
+office.com
+whatsapp.com
+tiktok.com
+pinterest.com
+ebay.com
+twitch.tv
+zoom.us
+github.com
+stackoverflow.com
+wordpress.org
+adobe.com
+dropbox.com
+spotify.com
+paypal.com
+cnn.com
+bbc.co.uk
+nytimes.com
+espn.com
+imdb.com
+quora.com
+walmart.com
+etsy.com
+booking.com
+weather.com
+msn.com
+duckduckgo.com
+discord.com
+openai.com
+cloudflare.com
+mozilla.org
+samsung.com
+tumblr.com
+craigslist.org
+fandom.com
+twitter.com
