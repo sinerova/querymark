@@ -21,11 +21,12 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      # The desktop app uses Fyne, which needs cgo and, on Linux, the
-      # OpenGL and X11 headers. Windows and macOS runners ship a C compiler.
+      # The desktop app uses Fyne, which needs cgo and, on Linux, the OpenGL,
+      # X11 and Wayland headers (GLFW builds both backends). Windows and
+      # macOS runners ship a C compiler.
       - name: Install Fyne's build dependencies
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libgl1-mesa-dev xorg-dev libxkbcommon-dev
+        run: sudo apt-get update && sudo apt-get install -y libgl1-mesa-dev xorg-dev libxkbcommon-dev libwayland-dev
       - name: Vet
         run: go vet ./...
       - name: Test
@@ -81,7 +82,7 @@ jobs:
           go-version-file: go.mod
       - name: Install Fyne's build dependencies
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libgl1-mesa-dev xorg-dev libxkbcommon-dev
+        run: sudo apt-get update && sudo apt-get install -y libgl1-mesa-dev xorg-dev libxkbcommon-dev libwayland-dev
       - name: Build
         shell: bash
         run: |
