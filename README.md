@@ -1,0 +1,192 @@
+# Querymark
+
+Querymark is an open-source DNS resolver benchmark for Windows, Linux and macOS.
+It is inspired by GRC's DNS Benchmark: it covers that tool's features and adds a few, all under the MIT license.
+
+It answers one question: **is there a DNS resolver that is meaningfully faster, more reliable or better behaved than the one you use now?**
+
+> **Status:** the measurement engine and the command-line tool (`querymark-cli`) work.
+> A cross-platform desktop app built with [Fyne](https://fyne.io), with dark mode and live charts, is next.
+
+## What it measures
+
+For every resolver, Querymark times three kinds of lookup, as GRC's benchmark does:
+
+| Lookup | Query | What it shows |
+|---|---|---|
+| **Cached** | a popular domain the resolver has in cache | raw speed of the resolver and your path to it |
+| **Uncached** | a random name under a popular domain | how fast it reaches a domain's authoritative servers |
+| **DotCom** | a random `.com` name | how fast it reaches the `.com` servers |
+
+These can be measured over five protocols:
+- plain DNS over **IPv4** and **IPv6**
+- **DNS over TLS** (RFC 7858)
+- **DNS over HTTPS** (RFC 8484)
+- **DNS over QUIC** (RFC 9250)
+
+Encrypted connections are reused across queries, like a browser or OS does. Handshake time is measured but kept separate from lookup time.
+
+Each lookup kind reports:
+- min, mean, median, p95, p99, max and standard deviation
+- a 95% confidence interval for the mean
+- reliability: the share of queries answered in time
+
+Every resolver is also checked for:
+- **NXDOMAIN redirection:** answering lookups of names that don't exist with an ad or search page address. Three kinds of name are checked: nonexistent top-level domains, `.com` names and `www.` names.
+- **DNS rebinding protection:** refusing to return private or loopback addresses (127/8, 10/8, 172.16/12, 192.168/16, ::1, fd00::/8) for public names.
+- **DNSSEC validation** (with `-dnssec`): rejecting a name with a deliberately broken signature, and setting the AD bit for a properly signed one.
+- **Health:** whether it answers at all, refuses queries, doesn't offer recursion, or sends invalid replies.
+
+Querymark finds the resolvers your system is configured to use and compares every other resolver against them.
+It runs Welch's t-test and only calls a resolver faster when the difference holds with 95% confidence, not merely because its average is lower.
+
+## Install
+
+Querymark needs [Go](https://go.dev/dl/) 1.27 or later.
+
+```sh
+go install github.com/sinerova/querymark/cmd/querymark-cli@latest
+```
+
+Or build from a clone:
+
+```sh
+go build ./cmd/querymark-cli
+```
+
+The CLI is pure Go, with no CGO. It cross-compiles anywhere, for example `GOOS=linux GOARCH=arm64 go build ./cmd/querymark-cli`.
+
+## Usage
+
+```sh
+querymark-cli run                       # your resolvers + the built-in list
+querymark-cli run -dnssec               # also test DNSSEC validation
+querymark-cli run -protocols doh,dot    # only encrypted DNS
+querymark-cli run -no-builtin -add 9.9.9.9 -add tls://dns.quad9.net -add quic://dns.adguard-dns.com
+querymark-cli run -list my-resolvers.ini -format csv -out results.csv
+querymark-cli list -protocols doq       # what would be tested
+querymark-cli sysdns                    # the resolvers this system uses
+querymark-cli history                   # saved runs
+querymark-cli compare                   # the last two runs side by side
+querymark-cli compare latest~3 latest   # or any two, by ID or file
+```
+
+Example output (abridged):
+
+```
+  #  Resolver                     Proto      Cached ms    Uncached ms      DotCom ms  Reliab.  Flags
+  1  192.168.50.2                 IPv4        3.4 ±0.3     68.7 ±43.4      25.6 ±4.7   100.0%  S.BD.
+  2  Cloudflare  1.1.1.1          IPv4       24.9 ±0.9      30.0 ±6.4      27.7 ±0.9   100.0%  ...D.
+
+Conclusions:
+  [ok] Your system's resolver 192.168.50.2 (ranked 1 of 2, 3.4 ms cached) is as fast as any
+       resolver tested: none is faster with 95% confidence. There is no speed reason to change.
+```
+
+Flags column:
+- `S`: a system resolver
+- `R`: redirects nonexistent names
+- `B`: blocks DNS rebinding
+- `D`: validates DNSSEC
+- `!`: sidelined because it stopped answering
+
+### Main `run` flags
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `-protocols` | all | `udp4,udp6,dot,doh,doq` |
+| `-add spec` | | add a resolver (repeatable) |
+| `-list file` | | add resolvers from a file (repeatable) |
+| `-no-builtin`, `-no-system` | | skip the built-in list or the system's resolvers |
+| `-rounds` | 50 | times each resolver is timed per lookup kind |
+| `-interval` | 20ms | pause between queries; larger is gentler on the network |
+| `-timeout` | 1.5s | per-query timeout |
+| `-dnssec` | off | test DNSSEC validation |
+| `-domains file` | built in | popular domains for the cached and uncached tests |
+| `-format` | table | `table`, `csv` or `json` |
+| `-out file` | stdout | write the report to a file |
+| `-no-save` | | do not save the run to history |
+
+### Resolver specs and list files
+
+```
+1.1.1.1                          plain DNS over IPv4 (port 53)
+2606:4700:4700::1111             plain DNS over IPv6
+[2606:4700:4700::1111]:5353      another port
+tls://dns.quad9.net              DNS over TLS (port 853)
+tls://dns.quad9.net@9.9.9.9      ...pinned to an address, certificate checked against the name
+https://dns.google/dns-query     DNS over HTTPS
+https://[2620:fe::10]/dns-query  DNS over HTTPS by address
+quic://dns.adguard-dns.com       DNS over QUIC
+```
+
+A list file has one spec per line, optionally followed by a display name.
+Blank lines and lines starting with `#`, `;` or `[` are ignored, so GRC DNS Benchmark `.INI` files load unchanged.
+
+### Exit codes
+
+Codes 0 to 8 match GRC's DNS Benchmark, so existing scripts keep working.
+
+| Code | Meaning |
+|---|---|
+| 0 | success |
+| 1 | a list or domain file does not exist |
+| 2 | a list file holds no resolvers |
+| 4 | no resolvers to test |
+| 5 | no resolver answered (no Internet connection?) |
+| 6 | connectivity was lost during the run |
+| 7 | the output file could not be created |
+| 8 | the output could not be written |
+| 10 | invalid command line |
+| 130 | interrupted (Ctrl-C); a partial report is still printed |
+
+## How the benchmark works
+
+1. **Characterize.** Resolvers given by name are looked up once and pinned to that address, so the lookup itself is never timed. Then each resolver is connected to and run through the health, redirection, rebinding and DNSSEC checks.
+2. **Warm up.** Each popular domain used by the cached test is looked up once, so the cached test really hits the cache.
+3. **Measure.** The run is a series of rounds. Each round sends every resolver one cached, one uncached and one dotcom query, in a fresh random order.
+   - Queries are paced across all resolvers, 20 ms apart by default, so the benchmark doesn't congest your own link and skew its results.
+   - Interleaving means a passing network hiccup hits every resolver alike.
+   - Resolvers that stop answering are sidelined.
+   - If nothing answers for 20 seconds, the run stops and reports lost connectivity.
+
+Uncached lookups use random labels, which no resolver can have cached. Querymark sends **no telemetry**, and saved runs stay on your machine in `querymark/runs` under your user configuration directory.
+
+## Project layout
+
+```
+cmd/querymark-cli    the command-line tool
+internal/bench       benchmark engine: characterize, warm up, measure; event stream
+internal/transport   UDP (+TCP fallback), DoT, DoH, DoQ clients with precise timing
+internal/dnswire     DNS message codec (wraps golang.org/x/net/dns/dnsmessage)
+internal/resolver    resolver specs, list files, built-in list
+internal/sysdns      system resolver detection (Windows, Linux, macOS)
+internal/stats       summaries, confidence intervals, Welch's t-test
+internal/analysis    ranking, conclusions, run comparison
+internal/report      table, CSV and JSON output
+internal/history     saved runs
+internal/dnstest     fake resolvers for tests
+data                 built-in resolver and domain lists
+```
+
+The engine has no UI dependencies. The CLI and the upcoming GUI are both thin layers over `bench.Start`, which streams events and offers live snapshots.
+
+## Development
+
+```sh
+go test ./...                                  # unit tests, offline (fake resolvers on loopback)
+go test -race ./...                            # needs CGO and a C compiler
+go test -tags integration ./data/...           # checks the built-in resolvers against the real Internet
+```
+
+## Roadmap
+
+- **Desktop app (Fyne):**
+  - live bar chart, sortable table and conclusions
+  - light and dark themes
+  - CSV, JSON and PNG export
+- **Custom list builder:** screen thousands of public resolvers to find the best ones for your location.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
