@@ -67,8 +67,8 @@ GOOS=linux GOARCH=arm64 go build ./cmd/querymark-cli    # cross-compiling
 |---|---|
 | Windows | a GCC toolchain, e.g. `winget install BrechtSanders.WinLibs.POSIX.UCRT` |
 | macOS | Xcode command-line tools: `xcode-select --install` |
-| Debian, Ubuntu | `sudo apt install gcc libgl1-mesa-dev xorg-dev libxkbcommon-dev` |
-| Fedora | `sudo dnf install gcc libXcursor-devel libXrandr-devel mesa-libGL-devel libXi-devel libXinerama-devel libXxf86vm-devel libxkbcommon-devel` |
+| Debian, Ubuntu | `sudo apt install gcc libgl1-mesa-dev xorg-dev libxkbcommon-dev libwayland-dev` |
+| Fedora | `sudo dnf install gcc libXcursor-devel libXrandr-devel mesa-libGL-devel libXi-devel libXinerama-devel libXxf86vm-devel libxkbcommon-devel wayland-devel` |
 
 ```sh
 go build ./cmd/querymark                                # then run ./querymark
