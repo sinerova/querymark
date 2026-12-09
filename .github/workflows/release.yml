@@ -27,16 +27,25 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      - name: Build
+      - name: Build and package
         env:
           CGO_ENABLED: "0"
           GOOS: ${{ matrix.goos }}
           GOARCH: ${{ matrix.goarch }}
         run: |
+          mkdir -p stage dist
+          bin="querymark-cli${{ matrix.ext }}"
           go build -trimpath \
             -ldflags "-s -w -X main.version=${GITHUB_REF_NAME}" \
-            -o "dist/querymark-cli-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.ext }}" \
+            -o "stage/${bin}" \
             ./cmd/querymark-cli
+          chmod 0755 "stage/${bin}"
+          cp LICENSE stage/
+          if [ "${{ matrix.goos }}" = "windows" ]; then
+            (cd stage && zip -q "../dist/querymark-cli-${GOOS}-${GOARCH}.zip" "${bin}" LICENSE)
+          else
+            tar -czf "dist/querymark-cli-${GOOS}-${GOARCH}.tar.gz" -C stage "${bin}" LICENSE
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: cli-${{ matrix.goos }}-${{ matrix.goarch }}
@@ -57,20 +66,81 @@ jobs:
       - name: Install Fyne's build dependencies
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libgl1-mesa-dev xorg-dev libxkbcommon-dev libwayland-dev
-      - name: Build
+      - name: Build and package
         shell: bash
         run: |
-          flags="-s -w -X main.version=${GITHUB_REF_NAME}"
-          ext=""
-          if [ "$RUNNER_OS" = "Windows" ]; then
-            flags="$flags -H=windowsgui"
-            ext=".exe"
-          fi
+          set -euo pipefail
           goos="$(go env GOOS)"
           goarch="$(go env GOARCH)"
-          go build -trimpath -ldflags "$flags" \
-            -o "dist/querymark-${goos}-${goarch}${ext}" \
-            ./cmd/querymark
+          version="${GITHUB_REF_NAME#v}"
+          flags="-s -w -X main.version=${GITHUB_REF_NAME}"
+          mkdir -p dist
+
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            app="Querymark.app"
+            mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+            go build -trimpath -ldflags "$flags" \
+              -o "$app/Contents/MacOS/querymark" \
+              ./cmd/querymark
+            chmod 0755 "$app/Contents/MacOS/querymark"
+            sips -s format icns cmd/querymark/Icon.png --out "$app/Contents/Resources/Icon.icns" >/dev/null
+            printf 'APPL????' > "$app/Contents/PkgInfo"
+            cat > "$app/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleDevelopmentRegion</key>
+            <string>en</string>
+            <key>CFBundleDisplayName</key>
+            <string>Querymark</string>
+            <key>CFBundleExecutable</key>
+            <string>querymark</string>
+            <key>CFBundleIconFile</key>
+            <string>Icon.icns</string>
+            <key>CFBundleIdentifier</key>
+            <string>io.github.sinerova.querymark</string>
+            <key>CFBundleInfoDictionaryVersion</key>
+            <string>6.0</string>
+            <key>CFBundleName</key>
+            <string>Querymark</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>CFBundleShortVersionString</key>
+            <string>${version}</string>
+            <key>CFBundleVersion</key>
+            <string>${version}</string>
+            <key>LSMinimumSystemVersion</key>
+            <string>11.0</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+            <key>NSSupportsAutomaticGraphicsSwitching</key>
+            <true/>
+          </dict>
+          </plist>
+          EOF
+            plutil -lint "$app/Contents/Info.plist"
+            codesign --force --deep --sign - "$app"
+            codesign --verify --deep --strict "$app"
+            ditto -c -k --sequesterRsrc --keepParent "$app" "dist/querymark-${goos}-${goarch}.zip"
+          elif [ "$RUNNER_OS" = "Windows" ]; then
+            stage="stage-app"
+            mkdir -p "$stage"
+            go build -trimpath -ldflags "$flags -H=windowsgui" \
+              -o "$stage/querymark.exe" \
+              ./cmd/querymark
+            cp LICENSE "$stage/"
+            pwsh -NoProfile -Command "Compress-Archive -Path '$stage/*' -DestinationPath 'dist/querymark-${goos}-${goarch}.zip'"
+          else
+            stage="stage-app"
+            mkdir -p "$stage"
+            go build -trimpath -ldflags "$flags" \
+              -o "$stage/querymark" \
+              ./cmd/querymark
+            chmod 0755 "$stage/querymark"
+            cp LICENSE "$stage/"
+            tar -czf "dist/querymark-${goos}-${goarch}.tar.gz" -C "$stage" querymark LICENSE
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: app-${{ matrix.os }}
@@ -91,10 +161,14 @@ jobs:
           cd release
           sha256sum querymark* > checksums.txt
           ls -lh
-      - name: Create GitHub Release
+      - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" release/* \
-            --title "Querymark ${GITHUB_REF_NAME}" \
-            --generate-notes
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" release/* --clobber
+          else
+            gh release create "${GITHUB_REF_NAME}" release/* \
+              --title "Querymark ${GITHUB_REF_NAME}" \
+              --generate-notes
+          fi
