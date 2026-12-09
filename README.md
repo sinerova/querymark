@@ -1,11 +1,62 @@
+<div align="center">
+
 # Querymark
 
-Querymark is an open-source DNS resolver benchmark for Windows, Linux and macOS.
-It is inspired by GRC's DNS Benchmark: it covers that tool's features and adds a few, all under the MIT license.
+**Find out whether another DNS resolver is really faster than the one you use now.**
 
-It answers one question: **is there a DNS resolver that is meaningfully faster, more reliable or better behaved than the one you use now?**
+An open-source DNS resolver benchmark for Windows, Linux and macOS, with a desktop app and a command-line tool. Inspired by GRC's DNS Benchmark.
 
-Querymark comes as a desktop app (`querymark`, built with [Fyne](https://fyne.io)) and a command-line tool (`querymark-cli`). Both share one measurement engine.
+[![Release](https://img.shields.io/github/v/release/sinerova/querymark?label=release)](https://github.com/sinerova/querymark/releases/latest)
+[![CI](https://github.com/sinerova/querymark/actions/workflows/ci.yml/badge.svg)](https://github.com/sinerova/querymark/actions/workflows/ci.yml)
+![Platforms: Windows, Linux, macOS](https://img.shields.io/badge/platforms-Windows%20%7C%20Linux%20%7C%20macOS-555)
+![Go 1.27+](https://img.shields.io/badge/Go-1.27%2B-00ADD8?logo=go&logoColor=white)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+
+[Quick start](#quick-start) · [The desktop app](#the-desktop-app) · [What it measures](#what-it-measures) · [Command line](#command-line-usage) · [How it works](#how-the-benchmark-works) · [Development](#development) · [License](#license)
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshot-dark.png">
+  <img src="docs/screenshot-light.png" alt="The Querymark Results tab: headline tiles for your DNS, the fastest resolver, how many are faster and how many were measured, above a ranked bar chart of cached, uncached and .com lookup times for twelve resolvers" width="760">
+</picture>
+
+</div>
+
+---
+
+Querymark answers one question: **is there a DNS resolver that is meaningfully faster, more reliable or better behaved than the one you use now?** It times your system's resolvers against public ones over plain DNS, DNS over TLS, HTTPS and QUIC, and only calls a resolver faster when the difference holds with 95% confidence. It covers the features of GRC's DNS Benchmark and adds a few, all under the MIT license.
+
+It comes as a desktop app (`querymark`, built with [Fyne](https://fyne.io)) and a command-line tool (`querymark-cli`). Both share one measurement engine.
+
+## Features
+
+- **Five protocols:** plain DNS over IPv4 and IPv6, DNS over TLS, DNS over HTTPS and DNS over QUIC.
+- **Three kinds of lookup**, as GRC's benchmark does: cached, uncached and `.com`.
+- **Honest statistics:** min, mean, median, p95, p99, max, standard deviation, a 95% confidence interval and reliability for every resolver, with Welch's t-test deciding what counts as faster.
+- **Behaviour checks:** NXDOMAIN redirection, DNS rebinding protection, DNSSEC validation and resolver health.
+- **Your own resolvers:** add any address or URL, or load a list file (GRC `.INI` files work unchanged).
+- **History:** every run is saved, and any two can be compared.
+- **Private:** no telemetry. Saved runs stay on your machine.
+
+## Quick start
+
+Download the app or the command-line tool for your system from the [latest release](https://github.com/sinerova/querymark/releases/latest):
+
+| | Windows | Linux | macOS |
+|---|---|---|---|
+| Desktop app | `querymark-windows-amd64.zip` | `querymark-linux-amd64.tar.gz` | `querymark-darwin-arm64.zip` |
+| Command-line tool | `querymark-cli-windows-{amd64,arm64}.zip` | `querymark-cli-linux-{amd64,arm64}.tar.gz` | `querymark-cli-darwin-{amd64,arm64}.tar.gz` |
+
+`checksums.txt` in the release lists the SHA-256 of each file. Then open the app and press **Run benchmark**, or run:
+
+```sh
+querymark-cli run
+```
+
+With Go 1.27 or later, you can also install the command-line tool directly:
+
+```sh
+go install github.com/sinerova/querymark/cmd/querymark-cli@latest
+```
 
 ## The desktop app
 
@@ -28,54 +79,25 @@ For every resolver, Querymark times three kinds of lookup, as GRC's benchmark do
 | **Uncached** | a random name under a popular domain | how fast it reaches a domain's authoritative servers |
 | **DotCom** | a random `.com` name | how fast it reaches the `.com` servers |
 
-These can be measured over five protocols:
-- plain DNS over **IPv4** and **IPv6**
-- **DNS over TLS** (RFC 7858)
-- **DNS over HTTPS** (RFC 8484)
-- **DNS over QUIC** (RFC 9250)
+| Protocol | Standard |
+|---|---|
+| Plain DNS over **IPv4** and **IPv6** | |
+| **DNS over TLS** | RFC 7858 |
+| **DNS over HTTPS** | RFC 8484 |
+| **DNS over QUIC** | RFC 9250 |
 
 Encrypted connections are reused across queries, like a browser or OS does. Handshake time is measured but kept separate from lookup time.
 
-Each lookup kind reports:
-- min, mean, median, p95, p99, max and standard deviation
-- a 95% confidence interval for the mean
-- reliability: the share of queries answered in time
+Each lookup kind reports min, mean, median, p95, p99, max and standard deviation, a 95% confidence interval for the mean, and reliability: the share of queries answered in time.
 
 Every resolver is also checked for:
+
 - **NXDOMAIN redirection:** answering lookups of names that don't exist with an ad or search page address. Three kinds of name are checked: nonexistent top-level domains, `.com` names and `www.` names.
 - **DNS rebinding protection:** refusing to return private or loopback addresses (127/8, 10/8, 172.16/12, 192.168/16, ::1, fd00::/8) for public names.
 - **DNSSEC validation** (with `-dnssec`): rejecting a name with a deliberately broken signature, and setting the AD bit for a properly signed one.
 - **Health:** whether it answers at all, refuses queries, doesn't offer recursion, or sends invalid replies.
 
-Querymark finds the resolvers your system is configured to use and compares every other resolver against them.
-It runs Welch's t-test and only calls a resolver faster when the difference holds with 95% confidence, not merely because its average is lower.
-
-## Install
-
-Querymark needs [Go](https://go.dev/dl/) 1.27 or later.
-
-**The command-line tool** is pure Go, with no cgo, so it builds and cross-compiles anywhere:
-
-```sh
-go install github.com/sinerova/querymark/cmd/querymark-cli@latest
-GOOS=linux GOARCH=arm64 go build ./cmd/querymark-cli    # cross-compiling
-```
-
-**The desktop app** uses Fyne, which needs cgo and a C compiler, so build it on the OS it is for:
-
-| OS | Prerequisites |
-|---|---|
-| Windows | a GCC toolchain, e.g. `winget install BrechtSanders.WinLibs.POSIX.UCRT` |
-| macOS | Xcode command-line tools: `xcode-select --install` |
-| Debian, Ubuntu | `sudo apt install gcc libgl1-mesa-dev xorg-dev libxkbcommon-dev libwayland-dev` |
-| Fedora | `sudo dnf install gcc libXcursor-devel libXrandr-devel mesa-libGL-devel libXi-devel libXinerama-devel libXxf86vm-devel libxkbcommon-devel wayland-devel` |
-
-```sh
-go build ./cmd/querymark                                # then run ./querymark
-go build -ldflags -H=windowsgui ./cmd/querymark         # on Windows, without a console window
-```
-
-To make an installable package with its icon (a Windows .exe, a macOS .app, a Linux tarball), use [`fyne package`](https://docs.fyne.io/started/packaging/) in `cmd/querymark`.
+Querymark finds the resolvers your system is configured to use and compares every other resolver against them. It runs Welch's t-test and only calls a resolver faster when the difference holds with 95% confidence, not merely because its average is lower.
 
 ## Command-line usage
 
@@ -96,20 +118,21 @@ Example output (abridged):
 
 ```
   #  Resolver                     Proto      Cached ms    Uncached ms      DotCom ms  Reliab.  Flags
-  1  192.168.50.2                 IPv4        3.4 ±0.3     68.7 ±43.4      25.6 ±4.7   100.0%  S.BD.
+  1  192.168.1.1                  IPv4        3.4 ±0.3     68.7 ±43.4      25.6 ±4.7   100.0%  S.BD.
   2  Cloudflare  1.1.1.1          IPv4       24.9 ±0.9      30.0 ±6.4      27.7 ±0.9   100.0%  ...D.
 
 Conclusions:
-  [ok] Your system's resolver 192.168.50.2 (ranked 1 of 2, 3.4 ms cached) is as fast as any
+  [ok] Your system's resolver 192.168.1.1 (ranked 1 of 2, 3.4 ms cached) is as fast as any
        resolver tested: none is faster with 95% confidence. There is no speed reason to change.
 ```
 
-Flags column:
-- `S`: a system resolver
-- `R`: redirects nonexistent names
-- `B`: blocks DNS rebinding
-- `D`: validates DNSSEC
-- `!`: sidelined because it stopped answering
+| Flag | Meaning |
+|---|---|
+| `S` | a system resolver |
+| `R` | redirects nonexistent names |
+| `B` | blocks DNS rebinding |
+| `D` | validates DNSSEC |
+| `!` | sidelined because it stopped answering |
 
 ### Main `run` flags
 
@@ -141,8 +164,7 @@ https://[2620:fe::10]/dns-query  DNS over HTTPS by address
 quic://dns.adguard-dns.com       DNS over QUIC
 ```
 
-A list file has one spec per line, optionally followed by a display name.
-Blank lines and lines starting with `#`, `;` or `[` are ignored, so GRC DNS Benchmark `.INI` files load unchanged.
+A list file has one spec per line, optionally followed by a display name. Blank lines and lines starting with `#`, `;` or `[` are ignored, so GRC DNS Benchmark `.INI` files load unchanged.
 
 ### Exit codes
 
@@ -173,7 +195,45 @@ Codes 0 to 8 match GRC's DNS Benchmark, so existing scripts keep working.
 
 Uncached lookups use random labels, which no resolver can have cached. Querymark sends **no telemetry**, and saved runs stay on your machine in `querymark/runs` under your user configuration directory.
 
-## Project layout
+## Build from source
+
+Querymark needs [Go](https://go.dev/dl/) 1.27 or later.
+
+**The command-line tool** is pure Go, with no cgo, so it builds and cross-compiles anywhere:
+
+```sh
+go build ./cmd/querymark-cli
+GOOS=linux GOARCH=arm64 go build ./cmd/querymark-cli    # cross-compiling
+```
+
+**The desktop app** uses Fyne, which needs cgo and a C compiler, so build it on the OS it is for:
+
+| OS | Prerequisites |
+|---|---|
+| Windows | a GCC toolchain, e.g. `winget install BrechtSanders.WinLibs.POSIX.UCRT` |
+| macOS | Xcode command-line tools: `xcode-select --install` |
+| Debian, Ubuntu | `sudo apt install gcc libgl1-mesa-dev xorg-dev libxkbcommon-dev libwayland-dev` |
+| Fedora | `sudo dnf install gcc libXcursor-devel libXrandr-devel mesa-libGL-devel libXi-devel libXinerama-devel libXxf86vm-devel libxkbcommon-devel wayland-devel` |
+
+```sh
+go build ./cmd/querymark                                # then run ./querymark
+go build -ldflags -H=windowsgui ./cmd/querymark         # on Windows, without a console window
+```
+
+To make an installable package with its icon (a Windows .exe, a macOS .app, a Linux tarball), use [`fyne package`](https://docs.fyne.io/started/packaging/) in `cmd/querymark`.
+
+## Development
+
+```sh
+go test ./...                                  # unit tests, offline (fake resolvers on loopback)
+go test -race ./...                            # needs CGO and a C compiler
+go test -tags integration ./data/...           # checks the built-in resolvers against the real Internet
+QUERYMARK_SCREENSHOTS=shots go test -run TestScreenshots ./internal/gui/   # renders every tab, light and dark
+```
+
+The app's tests run headless with Fyne's test driver, including a full benchmark of fake resolvers driven through the window.
+
+### Project layout
 
 ```
 cmd/querymark        the desktop app
@@ -194,17 +254,6 @@ data                 built-in resolver and domain lists
 
 The engine has no UI dependencies. The app and the CLI are both thin layers over `bench.Start`, which streams events and offers live snapshots, so the UI toolkit could be replaced without touching the measurements.
 
-## Development
-
-```sh
-go test ./...                                  # unit tests, offline (fake resolvers on loopback)
-go test -race ./...                            # needs CGO and a C compiler
-go test -tags integration ./data/...           # checks the built-in resolvers against the real Internet
-QUERYMARK_SCREENSHOTS=shots go test -run TestScreenshots ./internal/gui/   # renders every tab, light and dark
-```
-
-The app's tests run headless with Fyne's test driver, including a full benchmark of fake resolvers driven through the window.
-
 ## Roadmap
 
 - **Custom list builder:** screen thousands of public resolvers to find the best ones for your location.
@@ -212,4 +261,6 @@ The app's tests run headless with Fyne's test driver, including a full benchmark
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+Querymark is free software under the [MIT License](LICENSE).
+
+It is an independent project, inspired by Steve Gibson's [DNS Benchmark](https://www.grc.com/dns/benchmark.htm) from GRC, and is not affiliated with GRC.
