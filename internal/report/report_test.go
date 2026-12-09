@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/sinerova/querymark/internal/bench"
 	"github.com/sinerova/querymark/internal/resolver"
@@ -84,11 +85,21 @@ func TestCSV(t *testing.T) {
 	if rows[1][col["name"]] != "Cloudflare" || rows[1][col["rank"]] != "1" || rows[1][col["cached_mean"]] != "11.500" {
 		t.Errorf("first row = %v", rows[1])
 	}
-	if rows[3][col["rank"]] != "" || rows[3][col["state"]] != "error" {
+	if rows[3][col["rank"]] != "" || rows[3][col["state"]] != "error" || rows[3][col["cached_mean"]] != "" || rows[3][col["rebinding_blocked"]] != "" {
 		t.Errorf("unmeasured row = %v", rows[3])
 	}
 	if rows[2][col["redirect_to"]] != "198.51.100.7" {
 		t.Errorf("redirect_to = %q", rows[2][col["redirect_to"]])
+	}
+}
+
+func TestTrimUTF8(t *testing.T) {
+	got := trim("Müller Résolver — 日本語名前テスト", 12)
+	if !utf8.ValidString(got) {
+		t.Fatalf("trim produced invalid UTF-8: %q", got)
+	}
+	if len([]rune(got)) != 12 || !strings.HasSuffix(got, "…") {
+		t.Errorf("trim = %q (runes=%d)", got, len([]rune(got)))
 	}
 }
 

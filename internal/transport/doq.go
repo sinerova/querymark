@@ -93,14 +93,19 @@ func (t *doqTransport) exchange(ctx context.Context, conn *quic.Conn, query []by
 		stream.CancelWrite(doqRequestCancelled)
 	})
 	defer stop()
+	// Always release the receive side when done, even if the server sends FIN
+	// separately from the response payload or an error occurs before ctx ends.
+	defer stream.CancelRead(doqNoError)
 	msg := slices.Clone(query)
 	dnswire.SetID(msg, 0) // RFC 9250 §4.2.1: the ID must be 0
 	start := time.Now()
 	if err := writeFramed(stream, msg); err != nil {
+		stream.CancelWrite(doqRequestCancelled)
 		return nil, 0, ctxErr(ctx, err)
 	}
 	// Closing the send side tells the server the query is complete.
 	if err := stream.Close(); err != nil {
+		stream.CancelWrite(doqRequestCancelled)
 		return nil, 0, ctxErr(ctx, err)
 	}
 	resp, err := readFramed(stream)

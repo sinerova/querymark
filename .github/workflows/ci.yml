@@ -21,6 +21,12 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+      # The desktop app uses Fyne, which needs cgo and, on Linux, the OpenGL,
+      # X11 and Wayland headers (GLFW builds both backends). Windows and
+      # macOS runners ship a C compiler.
+      - name: Install Fyne's build dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libgl1-mesa-dev xorg-dev libxkbcommon-dev libwayland-dev
       - name: Vet
         run: go vet ./...
       - name: Test
@@ -35,7 +41,7 @@ jobs:
         if: runner.os == 'Linux'
         run: go run honnef.co/go/tools/cmd/staticcheck@latest ./...
 
-  build:
+  build-cli:
     name: Build CLI (${{ matrix.goos }}/${{ matrix.goarch }})
     needs: test
     runs-on: ubuntu-latest
@@ -59,3 +65,28 @@ jobs:
           GOOS: ${{ matrix.goos }}
           GOARCH: ${{ matrix.goarch }}
         run: go build -trimpath -ldflags "-s -w" -o "dist/querymark-cli-${GOOS}-${GOARCH}" ./cmd/querymark-cli
+
+  # The app needs cgo, so it is built natively on each OS rather than
+  # cross-compiled.
+  build-app:
+    name: Build app (${{ matrix.os }})
+    needs: test
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Install Fyne's build dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libgl1-mesa-dev xorg-dev libxkbcommon-dev libwayland-dev
+      - name: Build
+        shell: bash
+        run: |
+          flags="-s -w"
+          # A GUI-subsystem binary, so Windows opens no console window.
+          if [ "$RUNNER_OS" = "Windows" ]; then flags="$flags -H=windowsgui"; fi
+          go build -trimpath -ldflags "$flags" -o dist/ ./cmd/querymark

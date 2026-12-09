@@ -130,6 +130,8 @@ func (sc *streamConn) exchange(ctx context.Context, query []byte) ([]byte, time.
 	sc.wmu.Lock()
 	if dl, ok := ctx.Deadline(); ok {
 		_ = sc.conn.SetWriteDeadline(dl)
+	} else {
+		_ = sc.conn.SetWriteDeadline(time.Time{})
 	}
 	start := time.Now()
 	err := writeFramed(sc.conn, p.query)

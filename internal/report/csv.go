@@ -62,24 +62,30 @@ func CSV(w io.Writer, res *bench.Result) error {
 			t := r.Timing(k)
 			row = append(row,
 				strconv.Itoa(t.Sent), strconv.Itoa(t.Answered), strconv.Itoa(t.Failed), strconv.Itoa(t.Lost),
-				num(t.Min), num(t.Mean), num(t.Median), num(t.P95), num(t.P99), num(t.Max), num(t.StdDev), num(t.CI95))
+				optNum(t.Min, t.N > 0), optNum(t.Mean, t.N > 0), optNum(t.Median, t.N > 0),
+				optNum(t.P95, t.N > 0), optNum(t.P99, t.N > 0), optNum(t.Max, t.N > 0),
+				optNum(t.StdDev, t.N > 1), optNum(t.CI95, t.N > 1))
 		}
 		redirectTo := ""
 		if st.Redirects.To.IsValid() {
 			redirectTo = st.Redirects.To.String()
 		}
-		rebindTested := ""
+		rebindBlocked, rebindTested := "", ""
 		if st.Rebinding.Tested && !st.Rebinding.Unknown {
+			rebindBlocked = strconv.Itoa(st.Rebinding.Blocked())
 			rebindTested = strconv.Itoa(len(st.Rebinding.Results))
 		}
 		rejects, ad := "", ""
 		if st.DNSSEC != nil {
-			rejects, ad = boolean(st.DNSSEC.RejectsBogus), boolean(st.DNSSEC.SetsAD)
+			if !st.DNSSEC.Unknown {
+				rejects = boolean(st.DNSSEC.RejectsBogus)
+			}
+			ad = boolean(st.DNSSEC.SetsAD)
 		}
 		row = append(row,
-			strconv.Itoa(r.Conn.Connects), num(r.Conn.Handshake.Mean), r.Conn.TLSVersion, r.Conn.ALPN,
+			strconv.Itoa(r.Conn.Connects), optNum(r.Conn.Handshake.Mean, r.Conn.Handshake.N > 0), r.Conn.TLSVersion, r.Conn.ALPN,
 			boolean(st.Redirects.BadDomains), boolean(st.Redirects.DotCom), boolean(st.Redirects.WWW), redirectTo,
-			strconv.Itoa(st.Rebinding.Blocked()), rebindTested, rejects, ad)
+			rebindBlocked, rebindTested, rejects, ad)
 		if err := cw.Write(row); err != nil {
 			return err
 		}
@@ -89,6 +95,13 @@ func CSV(w io.Writer, res *bench.Result) error {
 }
 
 func num(v float64) string { return strconv.FormatFloat(v, 'f', 3, 64) }
+
+func optNum(v float64, ok bool) string {
+	if !ok {
+		return ""
+	}
+	return num(v)
+}
 
 func boolean(b bool) string {
 	if b {

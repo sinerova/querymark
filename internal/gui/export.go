@@ -1,0 +1,114 @@
+package gui
+
+import (
+	"bytes"
+	"fmt"
+	"image/png"
+	"io"
+
+	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/container"
+	"fyne.io/fyne/v2/dialog"
+	"fyne.io/fyne/v2/driver/software"
+	"fyne.io/fyne/v2/layout"
+	"fyne.io/fyne/v2/storage"
+	"fyne.io/fyne/v2/theme"
+	"fyne.io/fyne/v2/widget"
+
+	"github.com/sinerova/querymark/internal/bench"
+	"github.com/sinerova/querymark/internal/report"
+)
+
+// pngWidth is the width of an exported chart, in device-independent
+// pixels; it is rendered at twice that for sharpness.
+const pngWidth = 1100
+
+func (u *ui) showExportMenu(anchor fyne.CanvasObject) {
+	if u.current == nil || u.current.live {
+		dialog.ShowInformation("Nothing to export", "Run a benchmark, or open a saved run from the History tab, first.", u.win)
+		return
+	}
+	menu := fyne.NewMenu("",
+		fyne.NewMenuItem("Report as CSV…", func() { u.exportReport(report.FormatCSV, ".csv") }),
+		fyne.NewMenuItem("Report as JSON…", func() { u.exportReport(report.FormatJSON, ".json") }),
+		fyne.NewMenuItem("Report as text…", func() { u.exportReport(report.FormatTable, ".txt") }),
+		fyne.NewMenuItemSeparator(),
+		fyne.NewMenuItem("Chart as PNG image…", u.exportPNG),
+	)
+	widget.ShowPopUpMenuAtRelativePosition(menu, u.win.Canvas(), fyne.NewPos(0, anchor.Size().Height), anchor)
+}
+
+// exportName suggests a file name for an export of the run on show.
+func (u *ui) exportName(ext string) string {
+	return "querymark-" + u.current.doc.Result.Started.Local().Format("2006-01-02-1504") + ext
+}
+
+func (u *ui) exportReport(f report.Format, ext string) {
+	doc := u.current.doc
+	u.saveFile(u.exportName(ext), ext, func(w io.Writer) error { return report.Write(w, f, doc) })
+}
+
+func (u *ui) exportPNG() {
+	img, err := renderChartPNG(u.current)
+	if err != nil {
+		dialog.ShowError(err, u.win)
+		return
+	}
+	u.saveFile(u.exportName(".png"), ".png", func(w io.Writer) error {
+		_, err := w.Write(img)
+		return err
+	})
+}
+
+// saveFile asks where to save, then writes the file with write.
+func (u *ui) saveFile(name, ext string, write func(io.Writer) error) {
+	d := dialog.NewFileSave(func(wc fyne.URIWriteCloser, err error) {
+		if err != nil {
+			dialog.ShowError(err, u.win)
+			return
+		}
+		if wc == nil {
+			return // cancelled
+		}
+		err = write(wc)
+		if cerr := wc.Close(); err == nil {
+			err = cerr
+		}
+		if err != nil {
+			dialog.ShowError(fmt.Errorf("could not write %s: %w", wc.URI().Name(), err), u.win)
+		}
+	}, u.win)
+	d.SetFileName(name)
+	d.SetFilter(storage.NewExtensionFileFilter([]string{ext}))
+	d.Show()
+}
+
+// renderChartPNG renders the whole chart for v, every row, with a title
+// and legend, offscreen.
+func renderChartPNG(v *view) ([]byte, error) {
+	if v == nil || v.measured == 0 {
+		return nil, fmt.Errorf("there are no measurements to chart")
+	}
+	chart := newBarChart(false)
+	data := buildChartData(v, bench.Cached, bench.Kinds, nil)
+	data.fullScale = true // an image has no tooltip to show a broken bar's value
+	chart.SetData(data)
+	res := v.doc.Result
+	title := newThemedText("DNS lookup times", theme.ColorNameForeground, theme.SizeNameSubHeadingText, 1, true)
+	sub := newSecondaryText(fmt.Sprintf(
+		"Querymark · %s · mean of %d rounds, ranked by cached lookups · whiskers show 95%% confidence intervals",
+		runTitle(res.Started), res.Settings.Rounds), theme.SizeNameCaptionText)
+	top := container.New(layout.NewCustomPaddedVBoxLayout(4), title, sub, legend(bench.Kinds))
+	content := container.New(layout.NewCustomPaddedLayout(16, 16, 16, 16), container.NewBorder(top, nil, nil, nil, chart))
+
+	c := software.NewCanvas()
+	c.SetPadded(false)
+	c.SetScale(2)
+	c.SetContent(content)
+	c.Resize(fyne.NewSize(pngWidth, content.MinSize().Height))
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, c.Capture()); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}

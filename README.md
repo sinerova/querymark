@@ -5,8 +5,18 @@ It is inspired by GRC's DNS Benchmark: it covers that tool's features and adds a
 
 It answers one question: **is there a DNS resolver that is meaningfully faster, more reliable or better behaved than the one you use now?**
 
-> **Status:** the measurement engine and the command-line tool (`querymark-cli`) work.
-> A cross-platform desktop app built with [Fyne](https://fyne.io), with dark mode and live charts, is next.
+Querymark comes as a desktop app (`querymark`, built with [Fyne](https://fyne.io)) and a command-line tool (`querymark-cli`). Both share one measurement engine.
+
+## The desktop app
+
+- **Results:** headline numbers (your DNS, the fastest resolver, how many are faster than yours with 95% confidence) and a ranked bar chart that fills in live as the benchmark runs. Every resolver gets a bar for each lookup kind, with a whisker for the 95% confidence interval. Hover a row, or click it and use the arrow keys, to see every number. Switch between all lookups and a single kind. A few very slow resolvers would squeeze every other bar, so by default the scale fits most of them and draws the slow ones broken; **Full scale** shows everything whole.
+- **Table:** every resolver and statistic, sortable by any column, with a details panel: min, mean, median, p95, p99, max, standard deviation, losses, handshake times, and the redirection, rebinding and DNSSEC checks.
+- **Conclusions:** what the run means, in plain English.
+- **Resolvers:** choose protocols and resolvers, add your own by address or URL, or import a list (GRC `.INI` files work).
+- **History:** every finished run is saved. Open an old one, or compare any two to see which resolvers got faster or slower.
+- Light and dark themes, following the OS or chosen in Settings. Export a report as CSV, JSON or text, or the chart as a PNG.
+
+Start a benchmark with **Run benchmark** or Ctrl+R (Cmd+R on macOS), or from the command line with `querymark -run`.
 
 ## What it measures
 
@@ -44,19 +54,30 @@ It runs Welch's t-test and only calls a resolver faster when the difference hold
 
 Querymark needs [Go](https://go.dev/dl/) 1.27 or later.
 
+**The command-line tool** is pure Go, with no cgo, so it builds and cross-compiles anywhere:
+
 ```sh
 go install github.com/sinerova/querymark/cmd/querymark-cli@latest
+GOOS=linux GOARCH=arm64 go build ./cmd/querymark-cli    # cross-compiling
 ```
 
-Or build from a clone:
+**The desktop app** uses Fyne, which needs cgo and a C compiler, so build it on the OS it is for:
+
+| OS | Prerequisites |
+|---|---|
+| Windows | a GCC toolchain, e.g. `winget install BrechtSanders.WinLibs.POSIX.UCRT` |
+| macOS | Xcode command-line tools: `xcode-select --install` |
+| Debian, Ubuntu | `sudo apt install gcc libgl1-mesa-dev xorg-dev libxkbcommon-dev libwayland-dev` |
+| Fedora | `sudo dnf install gcc libXcursor-devel libXrandr-devel mesa-libGL-devel libXi-devel libXinerama-devel libXxf86vm-devel libxkbcommon-devel wayland-devel` |
 
 ```sh
-go build ./cmd/querymark-cli
+go build ./cmd/querymark                                # then run ./querymark
+go build -ldflags -H=windowsgui ./cmd/querymark         # on Windows, without a console window
 ```
 
-The CLI is pure Go, with no CGO. It cross-compiles anywhere, for example `GOOS=linux GOARCH=arm64 go build ./cmd/querymark-cli`.
+To make an installable package with its icon (a Windows .exe, a macOS .app, a Linux tarball), use [`fyne package`](https://docs.fyne.io/started/packaging/) in `cmd/querymark`.
 
-## Usage
+## Command-line usage
 
 ```sh
 querymark-cli run                       # your resolvers + the built-in list
@@ -155,7 +176,9 @@ Uncached lookups use random labels, which no resolver can have cached. Querymark
 ## Project layout
 
 ```
+cmd/querymark        the desktop app
 cmd/querymark-cli    the command-line tool
+internal/gui         the app's windows, chart and theme (Fyne)
 internal/bench       benchmark engine: characterize, warm up, measure; event stream
 internal/transport   UDP (+TCP fallback), DoT, DoH, DoQ clients with precise timing
 internal/dnswire     DNS message codec (wraps golang.org/x/net/dns/dnsmessage)
@@ -169,7 +192,7 @@ internal/dnstest     fake resolvers for tests
 data                 built-in resolver and domain lists
 ```
 
-The engine has no UI dependencies. The CLI and the upcoming GUI are both thin layers over `bench.Start`, which streams events and offers live snapshots.
+The engine has no UI dependencies. The app and the CLI are both thin layers over `bench.Start`, which streams events and offers live snapshots, so the UI toolkit could be replaced without touching the measurements.
 
 ## Development
 
@@ -177,15 +200,15 @@ The engine has no UI dependencies. The CLI and the upcoming GUI are both thin la
 go test ./...                                  # unit tests, offline (fake resolvers on loopback)
 go test -race ./...                            # needs CGO and a C compiler
 go test -tags integration ./data/...           # checks the built-in resolvers against the real Internet
+QUERYMARK_SCREENSHOTS=shots go test -run TestScreenshots ./internal/gui/   # renders every tab, light and dark
 ```
+
+The app's tests run headless with Fyne's test driver, including a full benchmark of fake resolvers driven through the window.
 
 ## Roadmap
 
-- **Desktop app (Fyne):**
-  - live bar chart, sortable table and conclusions
-  - light and dark themes
-  - CSV, JSON and PNG export
 - **Custom list builder:** screen thousands of public resolvers to find the best ones for your location.
+- **Release packaging:** signed installers for Windows and macOS, and Linux packages.
 
 ## License
 

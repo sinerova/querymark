@@ -54,7 +54,9 @@ func TestSameQuestionCaseInsensitive(t *testing.T) {
 }
 
 func TestPadding(t *testing.T) {
-	for _, name := range []string{"a.co", "example.com", "a-much-longer-label-for-testing.example.org"} {
+	long := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa." +
+		"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.example.org"
+	for _, name := range []string{".", "a.co", "example.com", "a-much-longer-label-for-testing.example.org", long} {
 		msg, err := Query{Name: name, Type: TypeA, UDPSize: 1232, Pad: true}.Pack(nil)
 		if err != nil {
 			t.Fatal(err)
