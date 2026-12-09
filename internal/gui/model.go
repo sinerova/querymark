@@ -126,10 +126,14 @@ func kindHelp(k bench.Kind) string {
 // msText formats a duration in milliseconds.
 func msText(v float64) string { return fmt.Sprintf("%.1f ms", v) }
 
-// meanText formats a timing as "12.3 ±0.4", or a dash when unmeasured.
+// meanText formats a timing as "12.3 ±0.4", "12.3" for a single sample,
+// or a dash when unmeasured.
 func meanText(t *bench.Timing) string {
 	if t.N == 0 {
 		return "—"
+	}
+	if t.N == 1 {
+		return fmt.Sprintf("%.1f", t.Mean)
 	}
 	return fmt.Sprintf("%.1f ±%.1f", t.Mean, t.CI95)
 }

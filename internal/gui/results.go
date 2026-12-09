@@ -26,7 +26,7 @@ type resultsView struct {
 	root   fyne.CanvasObject
 	tiles  [4]*statTile
 	show   *segmented
-	legend *fyne.Container
+	legend fyne.CanvasObject
 	chart  *barChart
 	card   fyne.CanvasObject // the chart in its card
 	body   *fyne.Container   // the chart, or the empty state
@@ -43,7 +43,7 @@ type resultsView struct {
 func newResultsView(onRun func()) *resultsView {
 	r := &resultsView{
 		chart:  newBarChart(true),
-		legend: container.NewStack(),
+		legend: legend(bench.Kinds),
 		note:   newSecondaryText("", theme.SizeNameCaptionText),
 		empty:  newEmptyState(onRun),
 	}
@@ -91,19 +91,21 @@ func (r *resultsView) refresh() {
 	r.refreshTiles()
 	_, kinds := r.kind()
 	if len(kinds) > 1 {
-		r.legend.Objects = []fyne.CanvasObject{legend(kinds)}
+		r.legend.Show()
 	} else {
-		r.legend.Objects = nil // one series: the filter already names it
+		r.legend.Hide() // one series: the filter already names it
 	}
-	r.legend.Refresh()
 
 	if v == nil || v.measured == 0 {
 		r.empty.set(v)
-		r.body.Objects = []fyne.CanvasObject{r.empty.root}
-		r.body.Refresh()
+		if len(r.body.Objects) != 1 || r.body.Objects[0] != r.empty.root {
+			r.body.Objects = []fyne.CanvasObject{r.empty.root}
+			r.body.Refresh()
+		}
 		r.note.Hide() // emptying wrapped rich text can leave a stale line
 		return
 	}
+	r.empty.stop()
 	data := r.chartData()
 	r.chart.SetData(data)
 	if len(r.body.Objects) != 1 || r.body.Objects[0] != r.card {
@@ -260,6 +262,7 @@ type emptyState struct {
 	run         *widget.Button
 	activity    *widget.Activity
 	activityBox *fyne.Container
+	spinning    bool
 }
 
 func newEmptyState(onRun func()) *emptyState {
@@ -280,16 +283,26 @@ func newEmptyState(onRun func()) *emptyState {
 	return e
 }
 
+func (e *emptyState) stop() {
+	if e.spinning {
+		e.activity.Stop()
+		e.spinning = false
+	}
+}
+
 func (e *emptyState) set(v *view) {
 	if v != nil && v.live {
 		e.title.SetText("Checking resolvers…")
 		e.body.SetText("Querymark first checks that each resolver answers, and how it handles nonexistent names, private addresses and DNSSEC. Then it warms their caches and starts timing. Bars appear here as soon as timings arrive.")
 		e.run.Hide()
 		e.activityBox.Show()
-		e.activity.Start()
+		if !e.spinning {
+			e.activity.Start()
+			e.spinning = true
+		}
 		return
 	}
-	e.activity.Stop()
+	e.stop()
 	e.activityBox.Hide()
 	e.run.Show()
 	if v != nil {

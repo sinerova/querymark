@@ -75,16 +75,22 @@ func (c *conclusionsView) set(v *view) {
 		c.content.Add(heading("Faster than your DNS"))
 		c.content.Add(caption("Each of these answered cached lookups faster than your system's resolver, with 95% confidence (Welch's t-test)."))
 		grid := container.New(layout.NewGridLayoutWithColumns(4))
-		for _, h := range []string{"Resolver", "Cached mean", "Saving per lookup", "p-value"} {
-			grid.Add(widget.NewLabelWithStyle(h, fyne.TextAlignLeading, fyne.TextStyle{Bold: true}))
+		for i, h := range []string{"Resolver", "Cached mean", "Saving per lookup", "p-value"} {
+			align := fyne.TextAlignLeading
+			if i > 0 {
+				align = fyne.TextAlignTrailing
+			}
+			grid.Add(widget.NewLabelWithStyle(h, align, fyne.TextStyle{Bold: true}))
 		}
 		for _, f := range faster {
 			r := &res.Results[f.Index]
 			row := newRow(res, f.Index, 0)
-			grid.Add(widget.NewLabel(row.title + "  " + r.Resolver.Protocol.Label()))
-			grid.Add(widget.NewLabel(msText(r.Cached.Mean)))
-			grid.Add(widget.NewLabel(msText(f.Saving)))
-			grid.Add(widget.NewLabel(pText(f.P)))
+			name := widget.NewLabel(row.title + "  " + r.Resolver.Protocol.Label())
+			name.Truncation = fyne.TextTruncateEllipsis
+			grid.Add(name)
+			grid.Add(widget.NewLabelWithStyle(msText(r.Cached.Mean), fyne.TextAlignTrailing, fyne.TextStyle{}))
+			grid.Add(widget.NewLabelWithStyle(msText(f.Saving), fyne.TextAlignTrailing, fyne.TextStyle{}))
+			grid.Add(widget.NewLabelWithStyle(pText(f.P), fyne.TextAlignTrailing, fyne.TextStyle{}))
 		}
 		c.content.Add(grid)
 	}

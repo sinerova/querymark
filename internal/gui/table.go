@@ -85,14 +85,17 @@ var columns = []column{
 // tableView is the Table tab: every resolver and every statistic, sortable
 // by any column, with a details panel for the selected resolver.
 type tableView struct {
-	root     fyne.CanvasObject
-	table    *widget.Table
-	details  *fyne.Container
-	v        *view
-	rows     []*resolverRow
-	sortCol  int
-	desc     bool
-	selected string // key of the selected resolver
+	root         fyne.CanvasObject
+	table        *widget.Table
+	details      *fyne.Container
+	v            *view
+	rows         []*resolverRow
+	sortCol      int
+	desc         bool
+	selected     string // key of the selected resolver
+	selectedCol  int
+	syncing      bool
+	detailsEmpty bool
 }
 
 func newTableView() *tableView {
@@ -105,6 +108,9 @@ func newTableView() *tableView {
 			return l
 		},
 		func(id widget.TableCellID, o fyne.CanvasObject) {
+			if id.Row < 0 || id.Row >= len(t.rows) || id.Col < 0 || id.Col >= len(columns) {
+				return
+			}
 			l := o.(*widget.Label)
 			col := columns[id.Col]
 			l.Alignment = fyne.TextAlignLeading
@@ -146,8 +152,12 @@ func newTableView() *tableView {
 		t.table.SetColumnWidth(i, c.width)
 	}
 	t.table.OnSelected = func(id widget.TableCellID) {
+		if t.syncing {
+			return
+		}
 		if id.Row >= 0 && id.Row < len(t.rows) {
 			t.selected = t.rows[id.Row].key
+			t.selectedCol = id.Col
 			t.showDetails(t.rows[id.Row])
 		}
 	}
@@ -166,13 +176,7 @@ func (t *tableView) set(v *view) {
 	}
 	t.sort()
 	t.table.Refresh()
-	var sel *resolverRow
-	for _, r := range t.rows {
-		if r.key == t.selected {
-			sel = r
-		}
-	}
-	t.showDetails(sel)
+	t.showDetails(t.syncSelection())
 }
 
 func (t *tableView) sortBy(col int) {
@@ -183,6 +187,27 @@ func (t *tableView) sortBy(col int) {
 	}
 	t.sort()
 	t.table.Refresh()
+	t.syncSelection()
+}
+
+// syncSelection keeps the table's highlighted row aligned with t.selected
+// after sorting or live updates, returning the selected row if still present.
+func (t *tableView) syncSelection() *resolverRow {
+	if t.selected == "" {
+		return nil
+	}
+	for i, r := range t.rows {
+		if r.key == t.selected {
+			t.syncing = true
+			t.table.Select(widget.TableCellID{Row: i, Col: t.selectedCol})
+			t.syncing = false
+			return r
+		}
+	}
+	t.syncing = true
+	t.table.UnselectAll()
+	t.syncing = false
+	return nil
 }
 
 func (t *tableView) sort() {
@@ -212,12 +237,18 @@ func (t *tableView) sort() {
 // showDetails fills the details panel for row, or explains it when nil.
 func (t *tableView) showDetails(row *resolverRow) {
 	d := t.details
-	d.RemoveAll()
 	if row == nil {
+		if t.detailsEmpty {
+			return
+		}
+		d.RemoveAll()
 		d.Add(heading("Details"))
 		d.Add(caption("Select a resolver to see all of its statistics and checks. Click a column heading to sort by it."))
+		t.detailsEmpty = true
 		return
 	}
+	t.detailsEmpty = false
+	d.RemoveAll()
 	r := row.res
 	title := heading(row.title)
 	title.Wrapping = fyne.TextWrapWord

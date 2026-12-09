@@ -27,7 +27,9 @@ var icon []byte
 func main() {
 	// quic-go warns on stderr when it cannot enlarge socket buffers; the
 	// benchmark's traffic is far too light for that to matter.
-	os.Setenv("QUIC_GO_DISABLE_RECEIVE_BUFFER_WARNING", "true")
+	if os.Getenv("QUIC_GO_DISABLE_RECEIVE_BUFFER_WARNING") == "" {
+		os.Setenv("QUIC_GO_DISABLE_RECEIVE_BUFFER_WARNING", "true")
+	}
 
 	autorun := flag.Bool("run", false, "start a benchmark as soon as the window opens")
 	flag.Parse()

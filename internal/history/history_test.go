@@ -29,25 +29,31 @@ func TestSaveListResolve(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Save(dir, doc(newer)); err != nil {
+	p2, err := Save(dir, doc(newer))
+	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Save(dir, doc(newer)); err == nil {
-		t.Error("saving a run with the same start time twice should fail, not overwrite")
+	p2dup, err := Save(dir, doc(newer))
+	if err != nil {
+		t.Fatalf("saving a second run in the same second should disambiguate, got error: %v", err)
+	}
+	if p2dup == p2 {
+		t.Fatalf("second save overwrote %s", p2)
 	}
 	entries, err := List(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(entries) != 2 || !entries[0].Started.Equal(newer) || entries[0].ID != "2026-12-07T09-30-00Z" {
+	if len(entries) != 3 || !entries[0].Started.Equal(newer) || entries[0].ID != "2026-12-07T09-30-00Z-2" || entries[1].ID != "2026-12-07T09-30-00Z" {
 		t.Fatalf("entries = %+v", entries)
 	}
-	if entries[1].Best != "Cloudflare (1.1.1.1)" || entries[1].Measured != 1 {
-		t.Errorf("entry = %+v", entries[1])
+	if entries[2].Best != "Cloudflare (1.1.1.1)" || entries[2].Measured != 1 {
+		t.Errorf("entry = %+v", entries[2])
 	}
 	for ref, want := range map[string]string{
 		"latest":               entries[0].Path,
-		"latest~1":             p1,
+		"latest~1":             p2,
+		"latest~2":             p1,
 		"2026-12-01T08-00-00Z": p1,
 		p1:                     p1,
 	} {
@@ -56,7 +62,7 @@ func TestSaveListResolve(t *testing.T) {
 			t.Errorf("Resolve(%q) = %q, %v; want %q", ref, got, err, want)
 		}
 	}
-	for _, bad := range []string{"latest~2", "latest~x", "nope"} {
+	for _, bad := range []string{"latest~3", "latest~x", "latest~1abc", "latest~", "latest1", "nope"} {
 		if _, err := Resolve(dir, bad); err == nil {
 			t.Errorf("Resolve(%q) should fail", bad)
 		}

@@ -27,6 +27,7 @@ type catalog struct {
 	sysErr    error
 	builtin   []resolver.Resolver
 	custom    []resolver.Resolver
+	customSet map[string]bool // by spec
 	disabled  map[string]bool // by spec
 	protocols map[resolver.Protocol]bool
 }
@@ -37,10 +38,14 @@ func newCatalog(s settings, system []resolver.Resolver, sysErr error) *catalog {
 		system:    system,
 		sysErr:    sysErr,
 		builtin:   resolver.Builtin(),
+		customSet: make(map[string]bool),
 		disabled:  make(map[string]bool),
 		protocols: s.protocols(),
 	}
 	c.custom, _, _ = resolver.ParseList(strings.NewReader(s.p.String(prefCustom)))
+	for _, r := range c.custom {
+		c.customSet[r.Spec()] = true
+	}
 	for _, spec := range strings.Split(s.p.String(prefDisabled), "\n") {
 		if spec = strings.TrimSpace(spec); spec != "" {
 			c.disabled[spec] = true
@@ -75,7 +80,7 @@ func (c *catalog) all() []resolver.Resolver {
 // visible lists the resolvers whose protocol is switched on.
 func (c *catalog) visible() []resolver.Resolver {
 	var on []resolver.Protocol
-	for _, p := range allProtocols {
+	for _, p := range resolver.AllProtocols {
 		if c.protocols[p] {
 			on = append(on, p)
 		}
@@ -92,30 +97,40 @@ func (c *catalog) selected() []resolver.Resolver {
 }
 
 func (c *catalog) isCustom(spec string) bool {
-	return slices.ContainsFunc(c.custom, func(r resolver.Resolver) bool { return r.Spec() == spec })
+	return c.customSet[spec]
 }
 
-// addCustom adds resolvers, returning how many were new.
+// addCustom adds resolvers not already in the catalog, returning how many
+// were new. Existing resolvers in rs are re-enabled without duplicating them
+// into the custom list.
 func (c *catalog) addCustom(rs ...resolver.Resolver) int {
 	known := make(map[string]bool)
 	for _, r := range c.all() {
 		known[r.Spec()] = true
 	}
-	added := 0
+	var toAdd []resolver.Resolver
 	for _, r := range rs {
-		if !known[r.Spec()] {
-			known[r.Spec()] = true
-			added++
+		spec := r.Spec()
+		delete(c.disabled, spec)
+		if !known[spec] {
+			known[spec] = true
+			toAdd = append(toAdd, r)
 		}
-		delete(c.disabled, r.Spec())
 	}
-	c.custom = resolver.Merge(c.custom, rs...)
+	if len(toAdd) > 0 {
+		c.custom = resolver.Merge(c.custom, toAdd...)
+		for _, r := range toAdd {
+			c.customSet[r.Spec()] = true
+		}
+	}
 	c.save()
-	return added
+	return len(toAdd)
 }
 
 func (c *catalog) removeCustom(spec string) {
 	c.custom = slices.DeleteFunc(c.custom, func(r resolver.Resolver) bool { return r.Spec() == spec })
+	delete(c.customSet, spec)
+	delete(c.disabled, spec)
 	c.save()
 }
 
@@ -124,6 +139,17 @@ func (c *catalog) setEnabled(spec string, on bool) {
 		delete(c.disabled, spec)
 	} else {
 		c.disabled[spec] = true
+	}
+	c.save()
+}
+
+func (c *catalog) setManyEnabled(specs []string, on bool) {
+	for _, spec := range specs {
+		if on {
+			delete(c.disabled, spec)
+		} else {
+			c.disabled[spec] = true
+		}
 	}
 	c.save()
 }
@@ -171,7 +197,7 @@ func newResolversView(u *ui, c *catalog) *resolversView {
 	r.summary.Wrapping = fyne.TextWrapWord
 
 	protos := container.NewHBox()
-	for _, p := range allProtocols {
+	for _, p := range resolver.AllProtocols {
 		check := widget.NewCheck(protocolName(p), nil)
 		check.SetChecked(c.protocols[p])
 		check.OnChanged = func(on bool) {
@@ -236,15 +262,23 @@ func (r *resolversView) setStatuses(v *view) {
 }
 
 func (r *resolversView) refresh() {
+	all := r.c.all()
 	r.entries = r.entries[:0]
-	for _, res := range r.c.visible() {
-		if r.query == "" || strings.Contains(strings.ToLower(res.Name+" "+res.Spec()), r.query) {
+	sel := 0
+	for _, res := range all {
+		if !r.c.protocols[res.Protocol] {
+			continue
+		}
+		spec := res.Spec()
+		if !r.c.disabled[spec] {
+			sel++
+		}
+		if r.query == "" || strings.Contains(strings.ToLower(res.Name+" "+spec), r.query) {
 			r.entries = append(r.entries, res)
 		}
 	}
 	r.list.Refresh()
-	sel := len(r.c.selected())
-	total := len(r.c.all())
+	total := len(all)
 	text := fmt.Sprintf("%d of %d resolvers selected. A full run takes up to about %s.",
 		sel, total, durationText(estimate(sel, r.u.settings.rounds(), r.u.settings.interval())))
 	if len(r.c.system) == 0 {
@@ -258,9 +292,11 @@ func (r *resolversView) refresh() {
 }
 
 func (r *resolversView) setAll(on bool) {
-	for _, res := range r.entries {
-		r.c.setEnabled(res.Spec(), on)
+	specs := make([]string, len(r.entries))
+	for i, res := range r.entries {
+		specs[i] = res.Spec()
 	}
+	r.c.setManyEnabled(specs, on)
 	r.refresh()
 }
 
@@ -275,7 +311,7 @@ func (r *resolversView) add() {
 		r.addError.Show()
 		return
 	}
-	res.Name = strings.TrimSpace(r.addName.Text)
+	res.Name = strings.Join(strings.Fields(r.addName.Text), " ")
 	r.c.addCustom(res)
 	r.addSpec.SetText("")
 	r.addName.SetText("")
@@ -365,6 +401,20 @@ func (r *resolversView) statusText(spec string) string {
 	return shortState(row)
 }
 
+var detailPrefixes = []struct {
+	prefix string
+	short  string
+}{
+	{"blocked by a firewall", "Blocked by a firewall"},
+	{"network unreachable", "No route"},
+	{"host unreachable", "Host unreachable"},
+	{"connection refused", "Connection refused"},
+	{"connection reset", "Connection reset"},
+	{"timed out", "Timed out"},
+	{"TLS certificate", "Certificate problem"},
+	{"cannot look up", "Name lookup failed"},
+}
+
 // shortState says in a word or two why a resolver was not measured. The
 // Table tab's details give the full story.
 func shortState(row *resolverRow) string {
@@ -372,18 +422,9 @@ func shortState(row *resolverRow) string {
 	if st.Sidelined {
 		return "Sidelined"
 	}
-	for prefix, short := range map[string]string{
-		"blocked by a firewall": "Blocked by a firewall",
-		"network unreachable":   "No route",
-		"host unreachable":      "Host unreachable",
-		"connection refused":    "Connection refused",
-		"connection reset":      "Connection reset",
-		"timed out":             "Timed out",
-		"TLS certificate":       "Certificate problem",
-		"cannot look up":        "Name lookup failed",
-	} {
-		if strings.HasPrefix(st.Detail, prefix) {
-			return short
+	for _, d := range detailPrefixes {
+		if strings.HasPrefix(st.Detail, d.prefix) {
+			return d.short
 		}
 	}
 	switch st.State {

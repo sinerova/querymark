@@ -69,16 +69,13 @@ func (s settings) protocols() map[resolver.Protocol]bool {
 
 func (s settings) setProtocols(m map[resolver.Protocol]bool) {
 	var list []string
-	for _, p := range allProtocols {
+	for _, p := range resolver.AllProtocols {
 		if m[p] {
 			list = append(list, string(p))
 		}
 	}
 	s.p.SetString(prefProtocols, strings.Join(list, ","))
 }
-
-// allProtocols lists the protocols in display order.
-var allProtocols = []resolver.Protocol{resolver.UDP4, resolver.UDP6, resolver.DoT, resolver.DoH, resolver.DoQ}
 
 func protocolName(p resolver.Protocol) string {
 	switch p {
@@ -135,6 +132,7 @@ func (u *ui) showSettings() {
 	modes := []ThemeMode{ModeSystem, ModeLight, ModeDark}
 	themeSel := widget.NewRadioGroup(themes, nil)
 	themeSel.Horizontal = true
+	themeSel.Required = true
 	themeSel.SetSelected(themes[slices.Index(modes, s.themeMode())])
 
 	rounds, getRounds := selectChoice([]choice{
@@ -165,7 +163,9 @@ func (u *ui) showSettings() {
 		if !ok {
 			return
 		}
-		s.p.SetString(prefTheme, string(modes[slices.Index(themes, themeSel.Selected)]))
+		if idx := slices.Index(themes, themeSel.Selected); idx >= 0 {
+			s.p.SetString(prefTheme, string(modes[idx]))
+		}
 		s.p.SetInt(prefRounds, getRounds())
 		s.p.SetInt(prefInterval, getInterval())
 		s.p.SetInt(prefTimeout, getTimeout())

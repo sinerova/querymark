@@ -45,6 +45,9 @@ const paddingBlock = 128
 
 const optionCodePadding = 12 // RFC 7830
 
+// zeroPad backs EDNS(0) padding options without per-query heap allocations.
+var zeroPad [paddingBlock]byte
+
 // ErrShortMessage is returned for messages too short to hold a header.
 var ErrShortMessage = errors.New("dnswire: message too short")
 
@@ -71,14 +74,18 @@ func (q Query) Pack(buf []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	msg, err := q.pack(buf, name, -1)
-	if err != nil || !q.Pad || q.UDPSize == 0 {
-		return msg, err
+	pad := -1
+	if q.Pad && q.UDPSize > 0 {
+		// Uncompressed wire length of a single-question query with OPT + padding:
+		// 12-byte header + wire name + 4-byte qtype/qclass + 11-byte OPT header + 4-byte option header.
+		wireNameLen := int(name.Length) + 1
+		if name.Length == 1 && name.Data[0] == '.' {
+			wireNameLen = 1
+		}
+		total := HeaderLen + wireNameLen + 4 + 11 + 4
+		pad = (paddingBlock - total%paddingBlock) % paddingBlock
 	}
-	// The padding option adds a 4-byte option header plus its data.
-	total := len(msg) + 4
-	pad := (paddingBlock - total%paddingBlock) % paddingBlock
-	return q.pack(msg, name, pad)
+	return q.pack(buf, name, pad)
 }
 
 func (q Query) pack(buf []byte, name dnsmessage.Name, pad int) ([]byte, error) {
@@ -104,7 +111,7 @@ func (q Query) pack(buf []byte, name dnsmessage.Name, pad int) ([]byte, error) {
 		}
 		var opt dnsmessage.OPTResource
 		if pad >= 0 {
-			opt.Options = []dnsmessage.Option{{Code: optionCodePadding, Data: make([]byte, pad)}}
+			opt.Options = []dnsmessage.Option{{Code: optionCodePadding, Data: zeroPad[:pad]}}
 		}
 		if err := b.OPTResource(rh, opt); err != nil {
 			return nil, err

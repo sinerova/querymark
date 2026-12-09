@@ -58,11 +58,14 @@ func (b *bench) characterize(ctx context.Context, i int) Status {
 	_, err = tr.Connect(cctx)
 	cancel()
 	if err != nil {
+		_ = tr.Close()
+		b.transports[i] = nil
 		return Status{State: StateError, Detail: describeErr(err)}
 	}
 
 	st := b.checkAlive(ctx, i)
 	if st.State != StateOK {
+		_ = tr.Close()
 		return st
 	}
 	st.Redirects = b.checkRedirects(ctx, i)

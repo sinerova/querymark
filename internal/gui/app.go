@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
 	"time"
 
 	"fyne.io/fyne/v2"
@@ -52,9 +53,13 @@ type ui struct {
 	resolvers   *resolversView
 	history     *historyView
 
-	current *view
-	cancel  context.CancelFunc // set while a run is in progress
-	started time.Time
+	current        *view
+	cancel         context.CancelFunc // set while a run is in progress
+	stopping       bool
+	closed         bool
+	started        time.Time
+	tableDirty     bool
+	resolversDirty bool
 
 	onFinish func() // called when a run ends; for tests
 }
@@ -97,11 +102,29 @@ func newUI(a fyne.App, version string, system []resolver.Resolver, sysErr error)
 		container.NewTabItem("Resolvers", page(u.resolvers.root)),
 		container.NewTabItem("History", page(u.history.root)),
 	)
+	u.tabs.OnSelected = func(*container.TabItem) {
+		if u.current == nil {
+			return
+		}
+		switch u.tabs.SelectedIndex() {
+		case tabTable:
+			if u.tableDirty {
+				u.tableDirty = false
+				u.table.set(u.current)
+			}
+		case tabResolvers:
+			if u.resolversDirty {
+				u.resolversDirty = false
+				u.resolvers.setStatuses(u.current)
+			}
+		}
+	}
 	u.win.SetContent(container.NewBorder(u.header.root, nil, nil, nil, u.tabs))
 	u.win.Resize(fyne.NewSize(1240, 820))
 	run := &desktop.CustomShortcut{KeyName: fyne.KeyR, Modifier: fyne.KeyModifierShortcutDefault}
 	u.win.Canvas().AddShortcut(run, func(fyne.Shortcut) { u.toggleRun() })
 	u.win.SetOnClosed(func() {
+		u.closed = true
 		if u.cancel != nil {
 			u.cancel()
 		}
@@ -120,17 +143,28 @@ func (u *ui) applyTheme() {
 	u.app.Settings().SetTheme(newTheme(u.settings.themeMode()))
 }
 
-// showDoc shows a run in every tab.
+// showDoc shows a run in every tab. During a live run, hidden Table and
+// Resolvers tabs are marked dirty and refreshed when selected.
 func (u *ui) showDoc(doc *report.Document, live bool) {
 	wasLive := u.current != nil && u.current.live
 	v := newView(doc, live)
 	u.current = v
 	u.results.set(v)
-	u.table.set(v)
+	if !live || u.tabs.SelectedIndex() == tabTable {
+		u.tableDirty = false
+		u.table.set(v)
+	} else {
+		u.tableDirty = true
+	}
 	if !live || !wasLive {
 		u.conclusions.set(v)
 	}
-	u.resolvers.setStatuses(v)
+	if !live || u.tabs.SelectedIndex() == tabResolvers {
+		u.resolversDirty = false
+		u.resolvers.setStatuses(v)
+	} else {
+		u.resolversDirty = true
+	}
 	if !live {
 		u.header.idle(doc)
 	}
@@ -169,8 +203,9 @@ func (u *ui) startRun() {
 		dialog.ShowError(err, u.win)
 		return
 	}
-	u.cancel, u.started = cancel, time.Now()
+	u.cancel, u.stopping, u.started = cancel, false, time.Now()
 	u.header.setRunning(true)
+	u.history.setRunning(true)
 	u.header.setStatus(fmt.Sprintf("Step 1 of 3 · Checking %d resolvers", len(list)), 0)
 	u.showDoc(report.NewDocument(u.version, run.Snapshot()), true)
 	u.tabs.SelectIndex(tabResults)
@@ -178,7 +213,8 @@ func (u *ui) startRun() {
 }
 
 func (u *ui) stopRun() {
-	if u.cancel != nil {
+	if u.cancel != nil && !u.stopping {
+		u.stopping = true
 		u.cancel()
 		u.header.run.Disable()
 		u.header.setStatus("Stopping…", -1)
@@ -197,14 +233,14 @@ func (u *ui) pump(run *bench.Run, n int) {
 		last = time.Now()
 		doc := report.NewDocument(u.version, run.Snapshot())
 		fyne.Do(func() {
-			if u.cancel != nil {
+			if u.cancel != nil && !u.stopping && !u.closed {
 				u.showDoc(doc, true)
 			}
 		})
 	}
 	status := func(text string, frac float64) {
 		fyne.Do(func() {
-			if u.cancel != nil {
+			if u.cancel != nil && !u.stopping && !u.closed {
 				u.header.setStatus(text, frac)
 			}
 		})
@@ -248,7 +284,10 @@ func (u *ui) pump(run *bench.Run, n int) {
 			doc := report.NewDocument(u.version, e.Result)
 			var saveErr error
 			if e.Err == nil {
-				if dir, err := history.Dir(); err == nil {
+				dir, err := history.Dir()
+				if err != nil {
+					saveErr = err
+				} else {
 					_, saveErr = history.Save(dir, doc)
 				}
 			}
@@ -259,12 +298,23 @@ func (u *ui) pump(run *bench.Run, n int) {
 
 func (u *ui) finishRun(doc *report.Document, err, saveErr error) {
 	u.cancel = nil
+	u.stopping = false
+	if u.closed {
+		if u.onFinish != nil {
+			u.onFinish()
+		}
+		return
+	}
 	u.header.setRunning(false)
+	u.history.setRunning(false)
 	u.showDoc(doc, false)
 	u.history.reload()
 	switch {
-	case err == nil:
+	case err == nil && saveErr == nil:
 		u.header.setStatus(fmt.Sprintf("Finished in %s and saved to History · %d of %d resolvers measured",
+			durationText(time.Since(u.started)), len(doc.Analysis.Ranking), len(doc.Result.Results)), -1)
+	case err == nil:
+		u.header.setStatus(fmt.Sprintf("Finished in %s (not saved to History) · %d of %d resolvers measured",
 			durationText(time.Since(u.started)), len(doc.Analysis.Ranking), len(doc.Result.Results)), -1)
 	case errors.Is(err, context.Canceled):
 		u.header.setStatus("Stopped early: these results are partial and were not saved", -1)
@@ -346,7 +396,11 @@ func (h *header) setStatus(text string, frac float64) {
 // idle describes the run on show, or the app's state before any run.
 func (h *header) idle(doc *report.Document) {
 	if doc == nil {
-		h.setStatus("Ready. Press Run benchmark to start, or Ctrl+R.", -1)
+		shortcut := "Ctrl+R"
+		if runtime.GOOS == "darwin" {
+			shortcut = "Cmd+R"
+		}
+		h.setStatus("Ready. Press Run benchmark to start, or "+shortcut+".", -1)
 		return
 	}
 	res := doc.Result
