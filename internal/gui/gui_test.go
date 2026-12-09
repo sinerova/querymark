@@ -410,6 +410,135 @@ func TestCatalog(t *testing.T) {
 	if !c2.isCustom("quic://dns.example") || !c2.disabled["1.1.1.1"] || c2.protocols[resolver.DoQ] {
 		t.Errorf("catalog did not persist: custom %v, disabled %v, protocols %v", c2.custom, c2.disabled, c2.protocols)
 	}
+
+	// Re-adding a built-in resolver re-enables it without duplicating it into custom.
+	cf, _ := resolver.ParseSpec("1.1.1.1")
+	if added := c2.addCustom(cf); added != 0 {
+		t.Errorf("adding built-in returned added=%d, want 0", added)
+	}
+	if c2.isCustom("1.1.1.1") {
+		t.Error("built-in resolver should not be marked custom")
+	}
+	if c2.disabled["1.1.1.1"] {
+		t.Error("re-adding disabled resolver should re-enable it")
+	}
+	// Removing a disabled custom resolver also cleans up its disabled entry.
+	c2.setEnabled("quic://dns.example", false)
+	c2.removeCustom("quic://dns.example")
+	if c2.isCustom("quic://dns.example") || c2.disabled["quic://dns.example"] {
+		t.Errorf("removeCustom left stale state: custom=%v disabled=%v", c2.isCustom("quic://dns.example"), c2.disabled["quic://dns.example"])
+	}
+}
+
+func TestChartEdgeCases(t *testing.T) {
+	test.NewTempApp(t).Settings().SetTheme(newTheme(ModeLight))
+	// Layout called directly on a freshly created renderer before Refresh must not panic.
+	c := newBarChart(false)
+	c.data = buildChartData(newView(sampleDoc(), false), bench.Cached, bench.Kinds, nil)
+	rend := c.body.CreateRenderer()
+	rend.Layout(fyne.NewSize(900, 400))
+	if len(c.body.rend.rows) != len(c.data.rows) {
+		t.Fatalf("renderer rows = %d, want %d", len(c.body.rend.rows), len(c.data.rows))
+	}
+
+	// Scale with >=75% zero-mean rows must fall back to max instead of returning 0.
+	d := chartData{kinds: []bench.Kind{bench.Cached}, valueKind: bench.Cached}
+	for i := range 10 {
+		mean := 0.0
+		if i == 9 {
+			mean = 25.0
+		}
+		d.rows = append(d.rows, chartRow{key: fmt.Sprint(i), rank: i + 1, title: fmt.Sprint(i),
+			mean: [3]float64{mean}, n: [3]int{10}})
+	}
+	if sc := d.scale(); sc != 25.0 {
+		t.Errorf("scale with zero-majority rows = %v, want 25.0", sc)
+	}
+
+	// Single-sample meanText omits ±0.0.
+	single := &bench.Timing{Summary: stats.Summary{N: 1, Mean: 12.3, CI95: 0}}
+	if got := meanText(single); got != "12.3" {
+		t.Errorf("meanText(N=1) = %q, want %q", got, "12.3")
+	}
+}
+
+func TestHistoryLabelsAndDelete(t *testing.T) {
+	isolate(t)
+	a := test.NewTempApp(t)
+	dir, err := history.Dir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := time.Date(2026, 12, 7, 10, 15, 0, 0, time.UTC)
+	saveDoc := func(ts time.Time) string {
+		d := sampleDoc()
+		d.Result.Started = ts
+		p, err := history.Save(dir, d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	p1 := saveDoc(base)
+	p2 := saveDoc(base.Add(20 * time.Second)) // same minute
+	_ = saveDoc(base.Add(20 * time.Second))   // same second
+
+	u := newUI(a, "test", nil, nil)
+	if len(u.history.labels) != 3 {
+		t.Fatalf("got %d history labels, want 3", len(u.history.labels))
+	}
+	seen := make(map[string]bool)
+	for _, l := range u.history.labels {
+		if seen[l] {
+			t.Errorf("duplicate history label %q in %v", l, u.history.labels)
+		}
+		seen[l] = true
+	}
+	if u.history.selA.Selected == "" || u.history.selB.Selected == "" || u.history.selA.Selected == u.history.selB.Selected {
+		t.Errorf("selected = %q vs %q", u.history.selA.Selected, u.history.selB.Selected)
+	}
+	// Each picker must exclude the other picker's selected run.
+	if slices.Contains(u.history.selA.Options, u.history.selB.Selected) {
+		t.Errorf("selA.Options contains selB.Selected (%q): %v", u.history.selB.Selected, u.history.selA.Options)
+	}
+	if slices.Contains(u.history.selB.Options, u.history.selA.Selected) {
+		t.Errorf("selB.Options contains selA.Selected (%q): %v", u.history.selA.Selected, u.history.selB.Options)
+	}
+	// Attempting to select B's run in A must be rejected.
+	prevA := u.history.selA.Selected
+	u.history.selA.SetSelected(u.history.selB.Selected)
+	if u.history.selA.Selected != prevA {
+		t.Errorf("selA allowed selecting same run as selB: got %q, want %q", u.history.selA.Selected, prevA)
+	}
+
+	// Changing A updates B's options to exclude the new A and include the old A.
+	u.history.selA.SetSelected(u.history.labels[2]) // p1
+	if slices.Contains(u.history.selB.Options, u.history.labels[2]) || !slices.Contains(u.history.selB.Options, prevA) {
+		t.Errorf("selB.Options did not update after selA changed: %v", u.history.selB.Options)
+	}
+
+	// Deleting runs drops below 2: dropdowns clear and disable.
+	_ = os.Remove(p1)
+	_ = os.Remove(p2)
+	u.history.reload()
+	if len(u.history.entries) != 1 || u.history.selA.Selected != "" || u.history.selB.Selected != "" || !u.history.selA.Disabled() || !u.history.selB.Disabled() {
+		t.Errorf("after delete: entries=%d selA=%q (disabled=%v) selB=%q (disabled=%v)",
+			len(u.history.entries), u.history.selA.Selected, u.history.selA.Disabled(), u.history.selB.Selected, u.history.selB.Disabled())
+	}
+}
+
+func TestEmptyActivityStopsOnResults(t *testing.T) {
+	test.NewTempApp(t).Settings().SetTheme(newTheme(ModeLight))
+	rv := newResultsView(func() {})
+	emptyLive := report.NewDocument("test", &bench.Result{Started: time.Now()})
+	rv.set(newView(emptyLive, true))
+	if !rv.empty.spinning {
+		t.Fatal("expected activity spinner to start for live empty run")
+	}
+	rv.set(newView(sampleDoc(), true))
+	if rv.empty.spinning {
+		t.Error("activity spinner must stop once measured rows replace empty state")
+	}
 }
 
 // TestScreenshots renders every tab, in light and dark, to PNG files for a

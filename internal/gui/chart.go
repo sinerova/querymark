@@ -39,6 +39,14 @@ type chartData struct {
 	// fullScale fits the scale to the slowest bar. Otherwise the scale fits
 	// most rows, and the few slow bars past it are drawn broken.
 	fullScale bool
+
+	// Cached scale/max values, invalidated if rows/kinds/fullScale change.
+	cacheReady bool
+	cacheFull  bool
+	cacheRows  int
+	cacheKinds int
+	cacheMax   float64
+	cacheScale float64
 }
 
 // chartRow is one resolver in the chart.
@@ -54,37 +62,10 @@ type chartRow struct {
 	note     string  // a notable trait, e.g. redirection
 }
 
-// scale is the value the axis must reach. A long tail of slow resolvers
-// would squeeze every other bar into a sliver, so unless fullScale is set
-// the scale fits three quarters of the rows with room to spare, and bars
-// past it are drawn broken.
-func (d *chartData) scale() float64 {
-	m := d.max()
-	if d.fullScale || len(d.rows) < 8 {
-		return m
+func (d *chartData) ensureScale() {
+	if d.cacheReady && d.cacheFull == d.fullScale && d.cacheRows == len(d.rows) && d.cacheKinds == len(d.kinds) {
+		return
 	}
-	extents := make([]float64, 0, len(d.rows))
-	for _, r := range d.rows {
-		e := 0.0
-		for _, k := range d.kinds {
-			if r.n[k] > 0 {
-				e = math.Max(e, r.mean[k])
-			}
-		}
-		extents = append(extents, e)
-	}
-	slices.Sort(extents)
-	target := extents[(len(extents)-1)*3/4] * 1.25
-	if m <= target*1.4 {
-		return m
-	}
-	return target
-}
-
-// clips reports whether some bars run past the scale.
-func (d *chartData) clips() bool { return d.scale() < d.max() }
-
-func (d *chartData) max() float64 {
 	m := 0.0
 	for _, r := range d.rows {
 		for _, k := range d.kinds {
@@ -93,7 +74,50 @@ func (d *chartData) max() float64 {
 			}
 		}
 	}
-	return m
+	sc := m
+	if !d.fullScale && len(d.rows) >= 8 && m > 0 {
+		extents := make([]float64, 0, len(d.rows))
+		for _, r := range d.rows {
+			e := 0.0
+			for _, k := range d.kinds {
+				if r.n[k] > 0 {
+					e = math.Max(e, r.mean[k])
+				}
+			}
+			extents = append(extents, e)
+		}
+		slices.Sort(extents)
+		target := extents[(len(extents)-1)*3/4] * 1.25
+		if target > 0 && m > target*1.4 {
+			sc = target
+		}
+	}
+	d.cacheReady = true
+	d.cacheFull = d.fullScale
+	d.cacheRows = len(d.rows)
+	d.cacheKinds = len(d.kinds)
+	d.cacheMax = m
+	d.cacheScale = sc
+}
+
+// scale is the value the axis must reach. A long tail of slow resolvers
+// would squeeze every other bar into a sliver, so unless fullScale is set
+// the scale fits three quarters of the rows with room to spare, and bars
+// past it are drawn broken.
+func (d *chartData) scale() float64 {
+	d.ensureScale()
+	return d.cacheScale
+}
+
+// clips reports whether some bars run past the scale.
+func (d *chartData) clips() bool {
+	d.ensureScale()
+	return d.cacheScale < d.cacheMax
+}
+
+func (d *chartData) max() float64 {
+	d.ensureScale()
+	return d.cacheMax
 }
 
 // chartGeom is the chart's horizontal layout for one width. The axis and
@@ -175,6 +199,7 @@ type barChart struct {
 	body   *chartBody
 	scroll *container.Scroll // nil when the chart is rendered whole, for export
 	tip    *chartTip
+	tipPos fyne.Position // last anchor in body coordinates
 }
 
 func newBarChart(scrolling bool) *barChart {
@@ -212,7 +237,7 @@ func (c *barChart) SetData(d chartData) {
 	if c.body.hover < 0 {
 		c.tip.Hide()
 	} else if c.tip.box.Visible() {
-		c.tip.set(&d.rows[c.body.hover], c.data.kinds, len(d.rows))
+		c.showTip(c.body.hover, c.tipPos)
 	}
 	c.axis.Refresh()
 	c.body.Refresh()
@@ -238,7 +263,7 @@ func (r *barChartRenderer) Layout(size fyne.Size) {
 	r.c.axis.Move(fyne.NewPos(0, 0))
 	r.c.axis.Resize(fyne.NewSize(size.Width, chartAxisH))
 	r.content.Move(fyne.NewPos(0, chartAxisH))
-	r.content.Resize(fyne.NewSize(size.Width, size.Height-chartAxisH))
+	r.content.Resize(fyne.NewSize(size.Width, max(size.Height-chartAxisH, 0)))
 }
 
 func (r *barChartRenderer) MinSize() fyne.Size {
@@ -255,6 +280,9 @@ func (r *barChartRenderer) Objects() []fyne.CanvasObject {
 func (r *barChartRenderer) Refresh() {
 	r.c.axis.Refresh()
 	r.c.body.Refresh()
+	if r.c.tip.box.Visible() && r.c.body.hover >= 0 && r.c.body.hover < len(r.c.data.rows) {
+		r.c.showTip(r.c.body.hover, r.c.tipPos)
+	}
 }
 
 func (r *barChartRenderer) Destroy() {}
@@ -265,7 +293,8 @@ func (c *barChart) showTip(i int, pos fyne.Position) {
 		c.tip.Hide()
 		return
 	}
-	c.tip.set(&c.data.rows[i], c.data.kinds, len(c.data.rows))
+	c.tipPos = pos
+	c.tip.set(&c.data.rows[i], len(c.data.rows))
 	size := c.tip.box.Size()
 	at := fyne.NewPos(pos.X-c.scroll.Offset.X, pos.Y-c.scroll.Offset.Y+chartAxisH)
 	x, y := at.X+16, at.Y+14
@@ -331,20 +360,21 @@ func (r *chartAxisRenderer) Layout(size fyne.Size) {
 			t.Text += " ms"
 		}
 		t.TextSize, t.Color = textSize, ink
-		w := t.MinSize().Width
-		x := g.x(v) - w/2
+		ts := t.MinSize()
+		x := g.x(v) - ts.Width/2
 		if i == 0 {
 			x = g.x(v) - 3
 		}
-		t.Move(fyne.NewPos(min(x, g.plotX1+chartGap-w), size.Height-t.MinSize().Height-3))
-		t.Resize(t.MinSize())
+		t.Move(fyne.NewPos(min(x, g.plotX1+chartGap-ts.Width), size.Height-ts.Height-3))
+		t.Resize(ts)
 	}
 	r.heading.Text = kindLabel(d.valueKind)
 	r.heading.TextSize, r.heading.Color = textSize, ink
 	r.heading.TextStyle = fyne.TextStyle{Bold: true}
 	r.heading.Alignment = fyne.TextAlignTrailing
-	r.heading.Move(fyne.NewPos(g.valueX1-chartValueW, size.Height-r.heading.MinSize().Height-3))
-	r.heading.Resize(fyne.NewSize(chartValueW, r.heading.MinSize().Height))
+	hs := r.heading.MinSize()
+	r.heading.Move(fyne.NewPos(g.valueX1-chartValueW, size.Height-hs.Height-3))
+	r.heading.Resize(fyne.NewSize(chartValueW, hs.Height))
 	if len(d.rows) == 0 {
 		r.objects = nil
 		return
@@ -516,6 +546,12 @@ type rowObjects struct {
 	rank, title, subtitle *canvas.Text
 	badge                 *canvas.Rectangle
 	badgeText, value      *canvas.Text
+
+	// Cached text truncation to skip repeated shaping when layout inputs match.
+	rawTitle, rawSub   string
+	titleMaxW, subMaxW float32
+	titleFont, subFont float32
+	titleSize, subSize fyne.Size
 }
 
 func newRowObjects() *rowObjects {
@@ -542,15 +578,32 @@ func newRowObjects() *rowObjects {
 	return o
 }
 
-func (o *rowObjects) objects() []fyne.CanvasObject {
-	objs := []fyne.CanvasObject{o.bg}
+func (o *rowObjects) appendVisible(dst []fyne.CanvasObject) []fyne.CanvasObject {
+	dst = append(dst, o.bg)
 	for k := range 3 {
-		objs = append(objs, o.bars[k], o.stubs[k])
+		if !o.bars[k].Hidden {
+			dst = append(dst, o.bars[k])
+		}
+		if !o.stubs[k].Hidden {
+			dst = append(dst, o.stubs[k])
+		}
 	}
 	for k := range 3 {
-		objs = append(objs, o.whisker[k], o.capL[k], o.capR[k])
+		if !o.whisker[k].Hidden {
+			dst = append(dst, o.whisker[k])
+		}
+		if !o.capL[k].Hidden {
+			dst = append(dst, o.capL[k])
+		}
+		if !o.capR[k].Hidden {
+			dst = append(dst, o.capR[k])
+		}
 	}
-	return append(objs, o.rank, o.title, o.badge, o.badgeText, o.subtitle, o.value)
+	dst = append(dst, o.rank, o.title)
+	if !o.badge.Hidden {
+		dst = append(dst, o.badge, o.badgeText)
+	}
+	return append(dst, o.subtitle, o.value)
 }
 
 type chartBodyRenderer struct {
@@ -571,18 +624,31 @@ func (r *chartBodyRenderer) Objects() []fyne.CanvasObject { return r.objects }
 
 func (r *chartBodyRenderer) Destroy() {}
 
-func (r *chartBodyRenderer) Refresh() {
-	n := len(r.b.chart.data.rows)
+func (r *chartBodyRenderer) ensureRows(n int) {
+	if cap(r.rows) >= n && len(r.rows) < n {
+		old := len(r.rows)
+		r.rows = r.rows[:n]
+		for i := old; i < n; i++ {
+			if r.rows[i] == nil {
+				r.rows[i] = newRowObjects()
+			}
+		}
+		return
+	}
 	for len(r.rows) < n {
 		r.rows = append(r.rows, newRowObjects())
 	}
 	r.rows = r.rows[:n]
+}
+
+func (r *chartBodyRenderer) Refresh() {
 	r.Layout(r.b.Size())
 	canvas.Refresh(r.b)
 }
 
 func (r *chartBodyRenderer) Layout(size fyne.Size) {
 	d := &r.b.chart.data
+	r.ensureRows(len(d.rows))
 	g := newGeom(size.Width, len(d.kinds), d.scale())
 	r.geom = g
 	th := r.b.Theme()
@@ -617,6 +683,19 @@ func (r *chartBodyRenderer) Layout(size fyne.Size) {
 	whiskerInk := withAlpha(ink, 0x99)
 	radius := min(float32(4), g.barH/2)
 
+	// Measure shared font metrics once per layout rather than per row.
+	titleH := fyne.MeasureText("Ag", textSize, fyne.TextStyle{}).Height
+	subH := fyne.MeasureText("Ag", smallSize, fyne.TextStyle{}).Height
+	badgeTextSz := fyne.MeasureText("Your DNS", smallSize, fyne.TextStyle{Bold: true})
+	badgeWFull := badgeTextSz.Width + 12
+	badgeH := badgeTextSz.Height + 2
+	badgeFill := th.Color(theme.ColorNameSelection, v)
+	labelW := g.labelX1 - g.labelX0
+	var seriesInk [3]color.Color
+	for _, k := range d.kinds {
+		seriesInk[k] = th.Color(seriesColor(k), v)
+	}
+
 	for i := range d.rows {
 		row := &d.rows[i]
 		o := r.rows[i]
@@ -629,32 +708,37 @@ func (r *chartBodyRenderer) Layout(size fyne.Size) {
 		o.rank.Text, o.rank.TextSize, o.rank.Color = strconv.Itoa(row.rank), smallSize, ink2
 		o.title.TextSize, o.title.Color = textSize, ink
 		o.subtitle.TextSize, o.subtitle.Color = smallSize, ink2
-		titleH := fyne.MeasureText("Ag", textSize, fyne.TextStyle{}).Height
-		subH := fyne.MeasureText("Ag", smallSize, fyne.TextStyle{}).Height
 		top := y0 + (chartRowH-titleH-subH)/2
-		labelW := g.labelX1 - g.labelX0
 		badgeW := float32(0)
 		if row.system {
 			o.badgeText.TextSize, o.badgeText.Color = smallSize, ink
 			o.badgeText.TextStyle = fyne.TextStyle{Bold: true}
-			badgeW = o.badgeText.MinSize().Width + 12
+			badgeW = badgeWFull
 		}
-		o.title.Text = ellipsize(row.title, textSize, fyne.TextStyle{}, labelW-badgeW-6*sign(badgeW))
+		titleMaxW := labelW - badgeW - 6*sign(badgeW)
+		if o.rawTitle != row.title || o.titleMaxW != titleMaxW || o.titleFont != textSize {
+			o.title.Text = ellipsize(row.title, textSize, fyne.TextStyle{}, titleMaxW)
+			o.titleSize = o.title.MinSize()
+			o.rawTitle, o.titleMaxW, o.titleFont = row.title, titleMaxW, textSize
+		}
 		o.title.Move(fyne.NewPos(g.labelX0, top))
-		o.title.Resize(o.title.MinSize())
+		o.title.Resize(o.titleSize)
 		o.badge.Hidden, o.badgeText.Hidden = !row.system, !row.system
 		if row.system {
-			bx := g.labelX0 + o.title.MinSize().Width + 6
-			bh := o.badgeText.MinSize().Height + 2
-			o.badge.FillColor = th.Color(theme.ColorNameSelection, v)
-			o.badge.Move(fyne.NewPos(bx, top+(titleH-bh)/2))
-			o.badge.Resize(fyne.NewSize(badgeW, bh))
-			o.badgeText.Move(fyne.NewPos(bx+6, top+(titleH-bh)/2+1))
-			o.badgeText.Resize(o.badgeText.MinSize())
+			bx := g.labelX0 + o.titleSize.Width + 6
+			o.badge.FillColor = badgeFill
+			o.badge.Move(fyne.NewPos(bx, top+(titleH-badgeH)/2))
+			o.badge.Resize(fyne.NewSize(badgeW, badgeH))
+			o.badgeText.Move(fyne.NewPos(bx+6, top+(titleH-badgeH)/2+1))
+			o.badgeText.Resize(badgeTextSz)
 		}
-		o.subtitle.Text = ellipsize(row.subtitle, smallSize, fyne.TextStyle{}, labelW)
+		if o.rawSub != row.subtitle || o.subMaxW != labelW || o.subFont != smallSize {
+			o.subtitle.Text = ellipsize(row.subtitle, smallSize, fyne.TextStyle{}, labelW)
+			o.subSize = o.subtitle.MinSize()
+			o.rawSub, o.subMaxW, o.subFont = row.subtitle, labelW, smallSize
+		}
 		o.subtitle.Move(fyne.NewPos(g.labelX0, top+titleH))
-		o.subtitle.Resize(o.subtitle.MinSize())
+		o.subtitle.Resize(o.subSize)
 		o.rank.Move(fyne.NewPos(chartPadX, top+(titleH-subH)/2+1))
 		o.rank.Resize(fyne.NewSize(chartRankW, subH))
 
@@ -673,9 +757,10 @@ func (r *chartBodyRenderer) Layout(size fyne.Size) {
 			by := gy + float32(j)*(g.barH+g.barGap)
 			bar := o.bars[k]
 			w := max(g.x(row.mean[k])-g.plotX0, 2)
-			bar.FillColor = th.Color(seriesColor(k), v)
+			bar.FillColor = seriesInk[k]
 			rad := min(radius, w/2)
-			if row.mean[k] > g.max {
+			broken := row.mean[k] > g.max
+			if broken {
 				// Past the scale: a gap breaks the bar near its end, and
 				// the cut end is square, not rounded like a data end.
 				const stubW, gapW = 6, 2
@@ -692,21 +777,26 @@ func (r *chartBodyRenderer) Layout(size fyne.Size) {
 			bar.Resize(fyne.NewSize(w, g.barH))
 			bar.Hidden = false
 
-			if row.n[k] < 2 || row.ci[k] <= 0 {
+			if broken || row.n[k] < 2 || row.ci[k] <= 0 {
 				continue
 			}
-			xl, xr := g.x(row.mean[k]-row.ci[k]), g.x(row.mean[k]+row.ci[k])
+			loVal, hiVal := row.mean[k]-row.ci[k], row.mean[k]+row.ci[k]
+			xl, xr := g.x(loVal), g.x(hiVal)
 			if xr-xl < 4 {
 				continue // too narrow to read; the tooltip has it
 			}
 			cy := by + g.barH/2
 			capH := min(g.barH/2+1, 5)
-			for _, l := range []*canvas.Line{o.whisker[k], o.capL[k], o.capR[k]} {
-				l.StrokeColor, l.StrokeWidth, l.Hidden = whiskerInk, 1, false
-			}
+			o.whisker[k].StrokeColor, o.whisker[k].StrokeWidth, o.whisker[k].Hidden = whiskerInk, 1, false
 			o.whisker[k].Position1, o.whisker[k].Position2 = fyne.NewPos(xl, cy), fyne.NewPos(xr, cy)
-			o.capL[k].Position1, o.capL[k].Position2 = fyne.NewPos(xl, cy-capH), fyne.NewPos(xl, cy+capH)
-			o.capR[k].Position1, o.capR[k].Position2 = fyne.NewPos(xr, cy-capH), fyne.NewPos(xr, cy+capH)
+			if loVal >= 0 {
+				o.capL[k].StrokeColor, o.capL[k].StrokeWidth, o.capL[k].Hidden = whiskerInk, 1, false
+				o.capL[k].Position1, o.capL[k].Position2 = fyne.NewPos(xl, cy-capH), fyne.NewPos(xl, cy+capH)
+			}
+			if hiVal <= g.max {
+				o.capR[k].StrokeColor, o.capR[k].StrokeWidth, o.capR[k].Hidden = whiskerInk, 1, false
+				o.capR[k].Position1, o.capR[k].Position2 = fyne.NewPos(xr, cy-capH), fyne.NewPos(xr, cy+capH)
+			}
 		}
 
 		// The value column: one number, the mean the rows are ranked by.
@@ -718,7 +808,7 @@ func (r *chartBodyRenderer) Layout(size fyne.Size) {
 		o.value.Move(fyne.NewPos(g.valueX1-chartValueW, y0+(chartRowH-titleH)/2))
 		o.value.Resize(fyne.NewSize(chartValueW, titleH))
 
-		r.objects = append(r.objects, o.objects()...)
+		r.objects = o.appendVisible(r.objects)
 	}
 }
 
@@ -786,7 +876,7 @@ func (t *chartTip) Hide() {
 }
 
 // set fills the tooltip for row and sizes it.
-func (t *chartTip) set(row *chartRow, kinds []bench.Kind, total int) {
+func (t *chartTip) set(row *chartRow, total int) {
 	th, v := theme.Current(), variant()
 	ink, ink2 := th.Color(theme.ColorNameForeground, v), th.Color(colorTextSecondary, v)
 	textSize, smallSize := th.Size(theme.SizeNameText), th.Size(theme.SizeNameCaptionText)
@@ -808,9 +898,9 @@ func (t *chartTip) set(row *chartRow, kinds []bench.Kind, total int) {
 	y += place(t.title, pad, row.title, textSize, ink).Height
 	y += place(t.subtitle, pad, row.subtitle, smallSize, ink2).Height + 8
 
+	lineH := fyne.MeasureText("Ag", textSize, fyne.TextStyle{Bold: true}).Height
 	for k := range 3 {
 		kind := bench.Kind(k)
-		lineH := fyne.MeasureText("Ag", textSize, fyne.TextStyle{Bold: true}).Height
 		key := t.keys[k]
 		key.FillColor = th.Color(seriesColor(kind), v)
 		key.CornerRadius = 1
@@ -819,7 +909,11 @@ func (t *chartTip) set(row *chartRow, kinds []bench.Kind, total int) {
 		val, label := "—", "no answers · "+kindLabel(kind)
 		if row.n[k] > 0 {
 			val = msText(row.mean[k])
-			label = fmt.Sprintf("±%.1f · %s", row.ci[k], kindLabel(kind))
+			if row.n[k] > 1 {
+				label = fmt.Sprintf("±%.1f · %s", row.ci[k], kindLabel(kind))
+			} else {
+				label = kindLabel(kind)
+			}
 		}
 		s := place(t.values[k], pad+keyW+8, val, textSize, ink)
 		ls := place(t.labels[k], pad+keyW+8+s.Width+6, label, smallSize, ink2)

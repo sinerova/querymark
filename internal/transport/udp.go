@@ -7,6 +7,8 @@ import (
 	"net/netip"
 	"sync"
 	"time"
+
+	"github.com/sinerova/querymark/internal/dnswire"
 )
 
 // udpTransport sends plain DNS over one connected UDP socket, matching
@@ -129,6 +131,7 @@ func exchangeTCP(ctx context.Context, addr netip.AddrPort, query []byte) ([]byte
 	if err := writeFramed(conn, query); err != nil {
 		return nil, 0, err
 	}
+	wantID := dnswire.ID(query)
 	for {
 		msg, err := readFramed(conn)
 		if err != nil {
@@ -137,7 +140,7 @@ func exchangeTCP(ctx context.Context, addr netip.AddrPort, query []byte) ([]byte
 			}
 			return nil, 0, err
 		}
-		if len(msg) >= 2 && msg[0] == query[0] && msg[1] == query[1] {
+		if len(msg) >= dnswire.HeaderLen && dnswire.ID(msg) == wantID && dnswire.SameQuestion(query, msg) {
 			return msg, time.Since(start), nil
 		}
 	}

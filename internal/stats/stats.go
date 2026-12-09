@@ -8,6 +8,7 @@ package stats
 import (
 	"math"
 	"slices"
+	"sync"
 )
 
 // Summary describes a sample of timings.
@@ -46,9 +47,29 @@ func Summarize(xs []float64) Summary {
 		StdDev: sd,
 	}
 	if n > 1 {
-		s.CI95 = StudentTQuantile(0.975, float64(n-1)) * sd / math.Sqrt(float64(n))
+		s.CI95 = studentT975(n-1) * sd / math.Sqrt(float64(n))
 	}
 	return s
+}
+
+// t975Cache caches StudentTQuantile(0.975, df) for common integer degrees of
+// freedom so repeated Summarize calls during live snapshots do not redo the
+// incomplete-beta bisection.
+var (
+	t975Once  sync.Once
+	t975Table [257]float64
+)
+
+func studentT975(df int) float64 {
+	if df >= 1 && df < len(t975Table) {
+		t975Once.Do(func() {
+			for i := 1; i < len(t975Table); i++ {
+				t975Table[i] = StudentTQuantile(0.975, float64(i))
+			}
+		})
+		return t975Table[df]
+	}
+	return StudentTQuantile(0.975, float64(df))
 }
 
 // Percentile returns the p-th percentile (0–100) of an ascending sorted
@@ -141,7 +162,15 @@ func StudentTQuantile(p, df float64) float64 {
 	if p <= 0 || p >= 1 || df <= 0 {
 		return math.NaN()
 	}
+	if p == 0.5 {
+		return 0
+	}
 	lo, hi := -1e4, 1e4
+	if p > 0.5 {
+		lo = 0
+	} else {
+		hi = 0
+	}
 	for range 200 {
 		mid := (lo + hi) / 2
 		if StudentTCDF(mid, df) < p {

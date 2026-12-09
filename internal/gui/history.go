@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"slices"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
@@ -23,16 +24,21 @@ type historyView struct {
 	u        *ui
 	dir      string
 	entries  []history.Entry
+	labels   []string // unique dropdown labels aligned with entries
 	list     *widget.List
 	selected int
+	running  bool
 	open     *widget.Button
 	remove   *widget.Button
 	empty    *secondaryText
 
 	selA, selB *widget.Select
+	lastA      string
+	lastB      string
 	summary    *secondaryText
 	table      *widget.Table
 	deltas     []analysis.Delta
+	docCache   map[string]*report.Document
 }
 
 var compareColumns = []struct {
@@ -49,7 +55,12 @@ var compareColumns = []struct {
 }
 
 func newHistoryView(u *ui) *historyView {
-	h := &historyView{u: u, selected: -1, summary: newSecondaryText("", theme.SizeNameText)}
+	h := &historyView{
+		u:        u,
+		selected: -1,
+		summary:  newSecondaryText("", theme.SizeNameText),
+		docCache: make(map[string]*report.Document),
+	}
 	h.dir, _ = history.Dir()
 	h.summary.Wrapping = fyne.TextWrapWord
 	h.empty = caption("No saved runs yet. Every finished run is saved here automatically.")
@@ -63,6 +74,9 @@ func newHistoryView(u *ui) *historyView {
 			return container.New(layout.NewCustomPaddedVBoxLayout(0), title, sub)
 		},
 		func(id widget.ListItemID, o fyne.CanvasObject) {
+			if id < 0 || id >= len(h.entries) {
+				return
+			}
 			e := h.entries[id]
 			box := o.(*fyne.Container)
 			box.Objects[0].(*widget.Label).SetText(runTitle(e.Started))
@@ -75,7 +89,9 @@ func newHistoryView(u *ui) *historyView {
 	)
 	h.list.OnSelected = func(id widget.ListItemID) {
 		h.selected = id
-		h.open.Enable()
+		if !h.running {
+			h.open.Enable()
+		}
 		h.remove.Enable()
 	}
 	h.open = widget.NewButtonWithIcon("Open", theme.FolderOpenIcon(), h.openSelected)
@@ -87,8 +103,8 @@ func newHistoryView(u *ui) *historyView {
 		container.NewHBox(h.open, h.remove),
 		nil, nil, h.list)
 
-	h.selA = widget.NewSelect(nil, func(string) { h.compare() })
-	h.selB = widget.NewSelect(nil, func(string) { h.compare() })
+	h.selA = widget.NewSelect(nil, h.onSelectA)
+	h.selB = widget.NewSelect(nil, h.onSelectB)
 	h.selA.PlaceHolder, h.selB.PlaceHolder = "Earlier run", "Later run"
 	pickers := container.NewGridWithColumns(2,
 		container.NewBorder(nil, nil, widget.NewLabel("A"), nil, h.selA),
@@ -101,6 +117,9 @@ func newHistoryView(u *ui) *historyView {
 			return l
 		},
 		func(id widget.TableCellID, o fyne.CanvasObject) {
+			if id.Row < 0 || id.Row >= len(h.deltas) || id.Col < 0 || id.Col >= len(compareColumns) {
+				return
+			}
 			l := o.(*widget.Label)
 			l.Alignment = fyne.TextAlignLeading
 			if compareColumns[id.Col].numeric {
@@ -114,12 +133,13 @@ func newHistoryView(u *ui) *historyView {
 		return widget.NewLabelWithStyle("", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
 	}
 	h.table.UpdateHeader = func(id widget.TableCellID, o fyne.CanvasObject) {
-		if id.Col >= 0 {
+		if id.Col >= 0 && id.Col < len(compareColumns) {
 			l := o.(*widget.Label)
-			l.SetText(compareColumns[id.Col].title)
+			l.Alignment = fyne.TextAlignLeading
 			if compareColumns[id.Col].numeric {
 				l.Alignment = fyne.TextAlignTrailing
 			}
+			l.SetText(compareColumns[id.Col].title)
 		}
 	}
 	for i, c := range compareColumns {
@@ -137,6 +157,15 @@ func newHistoryView(u *ui) *historyView {
 	return h
 }
 
+func (h *historyView) setRunning(running bool) {
+	h.running = running
+	if running || h.selected < 0 {
+		h.open.Disable()
+	} else {
+		h.open.Enable()
+	}
+}
+
 // reload re-reads the saved runs.
 func (h *historyView) reload() {
 	entries, _ := history.List(h.dir)
@@ -152,38 +181,117 @@ func (h *historyView) reload() {
 		h.empty.Hide()
 	}
 
-	labels := make([]string, len(entries))
-	for i := range entries {
-		labels[i] = h.label(i)
-	}
+	labels := buildHistoryLabels(entries)
+	h.labels = labels
 	a, b := h.selA.Selected, h.selB.Selected
-	h.selA.Options, h.selB.Options = labels, labels
 	h.selA.ClearSelected()
 	h.selB.ClearSelected()
-	switch {
-	case len(entries) >= 2 && (a == "" || b == ""):
-		a, b = labels[1], labels[0]
-	case len(entries) < 2:
+	if len(entries) < 2 {
 		a, b = "", ""
+		h.selA.Disable()
+		h.selB.Disable()
+	} else {
+		h.selA.Enable()
+		h.selB.Enable()
+		if !slices.Contains(labels, a) || !slices.Contains(labels, b) || a == b {
+			a, b = labels[1], labels[0]
+		}
 	}
+	h.lastA, h.lastB = a, b
 	h.selA.Selected, h.selB.Selected = a, b
-	h.selA.Refresh()
-	h.selB.Refresh()
+	h.syncCompareOptions()
 	h.compare()
 }
 
-func (h *historyView) label(i int) string {
-	e := h.entries[i]
-	return fmt.Sprintf("%s (%d measured)", runTitle(e.Started), e.Measured)
+func (h *historyView) onSelectA(selected string) {
+	if selected != "" && selected == h.selB.Selected {
+		h.selA.Selected = h.lastA
+		h.selA.Refresh()
+		return
+	}
+	h.lastA = selected
+	h.syncCompareOptions()
+	h.compare()
+}
+
+func (h *historyView) onSelectB(selected string) {
+	if selected != "" && selected == h.selA.Selected {
+		h.selB.Selected = h.lastB
+		h.selB.Refresh()
+		return
+	}
+	h.lastB = selected
+	h.syncCompareOptions()
+	h.compare()
+}
+
+// syncCompareOptions keeps each picker's options mutually exclusive with the
+// other's selection so the same run cannot be chosen for both A and B.
+func (h *historyView) syncCompareOptions() {
+	if len(h.labels) < 2 {
+		h.selA.SetOptions(nil)
+		h.selB.SetOptions(nil)
+		return
+	}
+	h.selA.SetOptions(excludeLabel(h.labels, h.selB.Selected))
+	h.selB.SetOptions(excludeLabel(h.labels, h.selA.Selected))
+}
+
+func excludeLabel(labels []string, skip string) []string {
+	out := make([]string, 0, len(labels))
+	for _, l := range labels {
+		if l != skip {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+// buildHistoryLabels generates unique dropdown labels for entries, adding
+// seconds (and the file ID if needed) whenever two runs share the same label.
+func buildHistoryLabels(entries []history.Entry) []string {
+	labels := make([]string, len(entries))
+	counts := make(map[string]int, len(entries))
+	for i, e := range entries {
+		labels[i] = fmt.Sprintf("%s (%d measured)", runTitle(e.Started), e.Measured)
+		counts[labels[i]]++
+	}
+	secCounts := make(map[string]int)
+	for i, e := range entries {
+		if counts[labels[i]] > 1 {
+			labels[i] = fmt.Sprintf("%s (%d measured)", e.Started.Local().Format("Mon Jan 2 2006, 15:04:05"), e.Measured)
+			secCounts[labels[i]]++
+		}
+	}
+	for i, e := range entries {
+		if secCounts[labels[i]] > 1 {
+			labels[i] = fmt.Sprintf("%s [%s]", labels[i], e.ID)
+		}
+	}
+	return labels
 }
 
 func (h *historyView) indexOf(label string) int {
-	for i := range h.entries {
-		if h.label(i) == label {
-			return i
-		}
+	if label == "" {
+		return -1
 	}
-	return -1
+	return slices.Index(h.labels, label)
+}
+
+func (h *historyView) loadDoc(path string) (*report.Document, error) {
+	if doc, ok := h.docCache[path]; ok {
+		return doc, nil
+	}
+	doc, err := history.Load(path)
+	if err != nil {
+		return nil, err
+	}
+	// Keep the cache bounded so memory does not grow unboundedly.
+	if len(h.docCache) >= 8 {
+		clear(h.docCache)
+	}
+	h.docCache[path] = doc
+	return doc, nil
 }
 
 func (h *historyView) compare() {
@@ -197,8 +305,8 @@ func (h *historyView) compare() {
 	case ia == ib:
 		h.summary.SetText("Choose two different runs.")
 	default:
-		a, errA := history.Load(h.entries[ia].Path)
-		b, errB := history.Load(h.entries[ib].Path)
+		a, errA := h.loadDoc(h.entries[ia].Path)
+		b, errB := h.loadDoc(h.entries[ib].Path)
 		if errA != nil || errB != nil {
 			h.summary.SetText("One of these runs could not be read.")
 			break
@@ -266,16 +374,16 @@ func deltaCell(d analysis.Delta, col int) string {
 }
 
 func (h *historyView) openSelected() {
-	if h.selected < 0 || h.selected >= len(h.entries) {
+	if h.running || h.u.cancel != nil || h.selected < 0 || h.selected >= len(h.entries) {
 		return
 	}
-	doc, err := history.Load(h.entries[h.selected].Path)
+	doc, err := h.loadDoc(h.entries[h.selected].Path)
 	if err != nil {
 		dialog.ShowError(err, h.u.win)
 		return
 	}
 	h.u.showDoc(doc, false)
-	h.u.tabs.SelectIndex(0)
+	h.u.tabs.SelectIndex(tabResults)
 }
 
 func (h *historyView) deleteSelected() {
@@ -289,6 +397,7 @@ func (h *historyView) deleteSelected() {
 			if !ok {
 				return
 			}
+			delete(h.docCache, e.Path)
 			if err := os.Remove(e.Path); err != nil {
 				dialog.ShowError(err, h.u.win)
 			}
@@ -301,7 +410,7 @@ func (h *historyView) latest() *report.Document {
 	if len(h.entries) == 0 {
 		return nil
 	}
-	doc, err := history.Load(h.entries[0].Path)
+	doc, err := h.loadDoc(h.entries[0].Path)
 	if err != nil {
 		return nil
 	}

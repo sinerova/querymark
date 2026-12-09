@@ -24,6 +24,9 @@ type dohTransport struct {
 	url    string
 	tr     *http.Transport
 	client *http.Client
+
+	mu     sync.Mutex
+	closed bool
 	recorder
 }
 
@@ -100,6 +103,12 @@ func (c *connTrace) clientTrace() *httptrace.ClientTrace {
 }
 
 func (t *dohTransport) Exchange(ctx context.Context, query []byte) ([]byte, time.Duration, error) {
+	t.mu.Lock()
+	closed := t.closed
+	t.mu.Unlock()
+	if closed {
+		return nil, 0, ErrClosed
+	}
 	msg := slices.Clone(query)
 	dnswire.SetID(msg, 0) // RFC 8484 §4.1: use ID 0 for cache friendliness
 	var trace connTrace
@@ -110,6 +119,7 @@ func (t *dohTransport) Exchange(ctx context.Context, query []byte) ([]byte, time
 	}
 	req.Header.Set("Content-Type", "application/dns-message")
 	req.Header.Set("Accept", "application/dns-message")
+	reqStart := time.Now()
 	resp, err := t.client.Do(req)
 	if err != nil {
 		return nil, 0, err
@@ -132,10 +142,16 @@ func (t *dohTransport) Exchange(ctx context.Context, query []byte) ([]byte, time
 	if len(body) > maxMessage || !dnswire.SameQuestion(msg, body) {
 		return nil, 0, ErrMismatch
 	}
+	if start.IsZero() {
+		start = reqStart
+	}
 	return body, end.Sub(start), nil
 }
 
 func (t *dohTransport) Close() error {
+	t.mu.Lock()
+	t.closed = true
+	t.mu.Unlock()
 	t.tr.CloseIdleConnections()
 	return nil
 }

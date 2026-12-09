@@ -65,6 +65,7 @@ func TestParseSpecErrors(t *testing.T) {
 	for _, in := range []string{
 		"", "dns.google", "ftp://x", "tls://", "tls://name@not-an-ip",
 		"tls://host/path", "quic://host/x", "1.1.1.1:0", "fe80::1%eth0", "tls://h:99999",
+		"tls://dns.example@[fe80::1%25eth0]",
 	} {
 		if r, err := ParseSpec(in); err == nil {
 			t.Errorf("ParseSpec(%q) = %+v, want error", in, r)

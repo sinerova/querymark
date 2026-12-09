@@ -85,6 +85,9 @@ func timing(t bench.Timing) string {
 	if t.N == 0 {
 		return "-"
 	}
+	if t.N == 1 {
+		return fmt.Sprintf("%.1f", t.Mean)
+	}
 	return fmt.Sprintf("%.1f ±%.1f", t.Mean, t.CI95)
 }
 
@@ -121,10 +124,14 @@ func marker(s analysis.Severity) string {
 }
 
 func trim(s string, n int) string {
-	if len(s) <= n {
+	runes := []rune(s)
+	if len(runes) <= n {
 		return s
 	}
-	return s[:n-1] + "…"
+	if n <= 1 {
+		return "…"
+	}
+	return string(runes[:n-1]) + "…"
 }
 
 // errWriter remembers the first write error so formatting code stays flat.

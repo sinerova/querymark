@@ -398,7 +398,6 @@ func (b *bench) closeTransports() {
 // snapshot deep-copies the result and computes summaries on the copy.
 func (b *bench) snapshot() *Result {
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	res := *b.res
 	res.Results = slices.Clone(b.res.Results)
 	for i := range res.Results {
@@ -413,6 +412,14 @@ func (b *bench) snapshot() *Result {
 		for _, k := range Kinds {
 			t := r.Timing(k)
 			t.Samples = slices.Clone(t.Samples)
+		}
+	}
+	b.mu.Unlock()
+
+	for i := range res.Results {
+		r := &res.Results[i]
+		for _, k := range Kinds {
+			t := r.Timing(k)
 			t.Summary = stats.Summarize(t.Samples)
 		}
 	}

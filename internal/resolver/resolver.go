@@ -257,6 +257,9 @@ func ParseSpec(s string) (Resolver, error) {
 		if ipErr != nil {
 			return Resolver{}, fmt.Errorf("resolver %q: %q after @ must be an IP address", s, host)
 		}
+		if ip.Zone() != "" {
+			return Resolver{}, fmt.Errorf("resolver %q: zoned addresses are not supported", s)
+		}
 		name := u.User.Username()
 		if name == "" {
 			return Resolver{}, fmt.Errorf("resolver %q: empty server name before @", s)
