@@ -280,7 +280,7 @@ func (r *resolversView) refresh() {
 	r.list.Refresh()
 	total := len(all)
 	text := fmt.Sprintf("%d of %d resolvers selected. A full run takes up to about %s.",
-		sel, total, durationText(estimate(sel, r.u.settings.rounds(), r.u.settings.interval())))
+		sel, total, durationText(bench.Estimate(sel, r.u.settings.rounds(), r.u.settings.interval())))
 	if len(r.c.system) == 0 {
 		text += " This computer's own resolvers could not be found"
 		if r.c.sysErr != nil {

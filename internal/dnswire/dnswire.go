@@ -6,11 +6,11 @@
 package dnswire
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"net/netip"
-	"strings"
 
 	"golang.org/x/net/dns/dnsmessage"
 )
@@ -68,7 +68,8 @@ type Query struct {
 	Pad bool
 }
 
-// Pack encodes q, appending to buf[:0].
+// Pack encodes q, appending to buf[:0]. It does not allocate when buf has
+// room for the message.
 func (q Query) Pack(buf []byte) ([]byte, error) {
 	name, err := newName(q.Name)
 	if err != nil {
@@ -94,7 +95,8 @@ func (q Query) pack(buf []byte, name dnsmessage.Name, pad int) ([]byte, error) {
 		RecursionDesired: true,
 		CheckingDisabled: q.CD,
 	})
-	b.EnableCompression()
+	// No compression: a query holds a single name, so there is nothing to
+	// compress, and the compression map would cost an allocation.
 	if err := b.StartQuestions(); err != nil {
 		return nil, err
 	}
@@ -120,17 +122,28 @@ func (q Query) pack(buf []byte, name dnsmessage.Name, pad int) ([]byte, error) {
 	return b.Finish()
 }
 
+// newName returns s as a fully qualified name. It builds the name in place
+// rather than appending a dot to s, so it does not allocate.
 func newName(s string) (dnsmessage.Name, error) {
+	var n dnsmessage.Name
 	if s == "" {
-		return dnsmessage.Name{}, errors.New("dnswire: empty name")
+		return n, errors.New("dnswire: empty name")
 	}
-	if !strings.HasSuffix(s, ".") {
-		s += "."
+	fqdn := s[len(s)-1] == '.'
+	size := len(s)
+	if !fqdn {
+		size++
 	}
-	n, err := dnsmessage.NewName(s)
-	if err != nil {
+	if size > len(n.Data) {
+		if !fqdn {
+			s += "."
+		}
+		_, err := dnsmessage.NewName(s) // fails: the name is too long
 		return n, fmt.Errorf("dnswire: invalid name %q: %w", s, err)
 	}
+	copy(n.Data[:], s)
+	n.Data[size-1] = '.'
+	n.Length = uint8(size)
 	return n, nil
 }
 
@@ -178,77 +191,104 @@ type Response struct {
 // Parse decodes a DNS response. Answer records other than A, AAAA and CNAME
 // are skipped.
 func Parse(msg []byte) (*Response, error) {
+	r := new(Response)
+	if err := parse(msg, r, true); err != nil {
+		return nil, err
+	}
+	return r, nil
+}
+
+// CheckRCode validates msg exactly as Parse does and returns its response
+// code. Unlike Parse it does not allocate, so it suits callers that only
+// need to know how a query went.
+func CheckRCode(msg []byte) (RCode, error) {
+	var r Response
+	if err := parse(msg, &r, false); err != nil {
+		return 0, err
+	}
+	return r.RCode, nil
+}
+
+// parse validates msg and fills in r's header fields. If full is set, it
+// also records the question and the A, AAAA and CNAME answers. Validation
+// does not depend on full, so Parse and CheckRCode always agree.
+func parse(msg []byte, r *Response, full bool) error {
 	if len(msg) < HeaderLen {
-		return nil, ErrShortMessage
+		return ErrShortMessage
 	}
 	var p dnsmessage.Parser
 	h, err := p.Start(msg)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	r := &Response{
-		ID:                 h.ID,
-		RCode:              h.RCode,
-		Response:           h.Response,
-		Authoritative:      h.Authoritative,
-		Truncated:          h.Truncated,
-		RecursionAvailable: h.RecursionAvailable,
-		AuthenticData:      h.AuthenticData,
-	}
+	r.ID = h.ID
+	r.RCode = h.RCode
+	r.Response = h.Response
+	r.Authoritative = h.Authoritative
+	r.Truncated = h.Truncated
+	r.RecursionAvailable = h.RecursionAvailable
+	r.AuthenticData = h.AuthenticData
+
 	q, err := p.Question()
 	switch {
 	case err == nil:
-		r.QName = q.Name.String()
-		r.QType = q.Type
+		if full {
+			r.QName = q.Name.String()
+			r.QType = q.Type
+		}
 		if err := p.SkipAllQuestions(); err != nil {
-			return nil, err
+			return err
 		}
 	case errors.Is(err, dnsmessage.ErrSectionDone):
 		// Some servers send error responses with no question.
 	default:
-		return nil, err
+		return err
 	}
 	// A truncated response may legitimately end before its answers.
 	if r.Truncated {
-		return r, nil
+		return nil
 	}
 	for {
 		ah, err := p.AnswerHeader()
 		if errors.Is(err, dnsmessage.ErrSectionDone) {
-			break
+			return nil
 		}
 		if err != nil {
-			return nil, err
+			return err
 		}
-		a := Answer{Name: ah.Name.String(), Type: ah.Type, TTL: ah.TTL}
+		a := Answer{Type: ah.Type, TTL: ah.TTL}
 		switch ah.Type {
 		case dnsmessage.TypeA:
 			rr, err := p.AResource()
 			if err != nil {
-				return nil, err
+				return err
 			}
 			a.IP = netip.AddrFrom4(rr.A)
 		case dnsmessage.TypeAAAA:
 			rr, err := p.AAAAResource()
 			if err != nil {
-				return nil, err
+				return err
 			}
 			a.IP = netip.AddrFrom16(rr.AAAA)
 		case dnsmessage.TypeCNAME:
 			rr, err := p.CNAMEResource()
 			if err != nil {
-				return nil, err
+				return err
 			}
-			a.Target = rr.CNAME.String()
+			if full {
+				a.Target = rr.CNAME.String()
+			}
 		default:
 			if err := p.SkipAnswer(); err != nil {
-				return nil, err
+				return err
 			}
 			continue
 		}
-		r.Answers = append(r.Answers, a)
+		if full {
+			a.Name = ah.Name.String()
+			r.Answers = append(r.Answers, a)
+		}
 	}
-	return r, nil
 }
 
 // IPs returns the addresses from all A and AAAA answers.
@@ -275,7 +315,7 @@ func SameQuestion(a, b []byte) bool {
 		return false
 	}
 	return qa.Type == qb.Type && qa.Class == qb.Class &&
-		strings.EqualFold(qa.Name.String(), qb.Name.String())
+		bytes.EqualFold(qa.Name.Data[:qa.Name.Length], qb.Name.Data[:qb.Name.Length])
 }
 
 func firstQuestion(msg []byte) (dnsmessage.Question, bool) {

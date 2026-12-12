@@ -8,15 +8,20 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/sinerova/querymark/internal/dnswire"
 	"github.com/sinerova/querymark/internal/transport"
 )
 
-// aliveAttempts is how many different domains are tried before a resolver
-// is declared dead. Each is retried once on timeout.
+// aliveAttempts is how many different domains are looked up, at once, to
+// tell whether a resolver works.
 const aliveAttempts = 3
+
+// connectGap spaces out connections to encrypted resolvers, so that dozens
+// of simultaneous TLS and QUIC handshakes do not slow one another down.
+const connectGap = 10 * time.Millisecond
 
 // rebindTargets are the private addresses used for the rebinding test:
 // loopback and the three RFC 1918 ranges, plus IPv6 loopback and ULA.
@@ -49,6 +54,11 @@ func (b *bench) characterize(ctx context.Context, i int) Status {
 		b.res.Results[i].Resolver.Resolved = ip
 		b.mu.Unlock()
 	}
+	if res.Protocol.Encrypted() {
+		if err := b.connectPacer.wait(ctx); err != nil {
+			return Status{State: StatePending}
+		}
+	}
 	tr, err := transport.New(res, b.cfg.Transport)
 	if err != nil {
 		return Status{State: StateError, Detail: err.Error()}
@@ -68,28 +78,46 @@ func (b *bench) characterize(ctx context.Context, i int) Status {
 		_ = tr.Close()
 		return st
 	}
-	st.Redirects = b.checkRedirects(ctx, i)
-	st.Rebinding = b.checkRebinding(ctx, i)
+	// The other checks are independent of one another: run them at once.
+	var wg sync.WaitGroup
+	wg.Go(func() { st.Redirects = b.checkRedirects(ctx, i) })
+	wg.Go(func() { st.Rebinding = b.checkRebinding(ctx, i) })
 	if b.cfg.DNSSEC {
-		st.DNSSEC = b.checkDNSSEC(ctx, i)
+		wg.Go(func() { st.DNSSEC = b.checkDNSSEC(ctx, i) })
 	}
+	wg.Wait()
 	return st
 }
 
+// checkAlive looks up a few popular domains at once. The first that
+// resolves shows the resolver works and stops the others.
 func (b *bench) checkAlive(ctx context.Context, i int) Status {
+	actx, stop := context.WithCancel(ctx)
+	defer stop()
+	resps := make([]*dnswire.Response, aliveAttempts)
+	errs := make([]error, aliveAttempts)
+	parallel(aliveAttempts, func(k int) {
+		resps[k], errs[k] = b.ask(actx, i, b.cfg.Domains[k%len(b.cfg.Domains)], dnswire.TypeA, false)
+		if errs[k] == nil && resolves(resps[k]) {
+			stop()
+		}
+	})
+	if ctx.Err() != nil {
+		return Status{State: StatePending}
+	}
 	var refused, noRecursion, invalid int
 	var lastErr error
-	for k := range aliveAttempts {
-		name := b.cfg.Domains[k%len(b.cfg.Domains)]
-		resp, err := b.ask(ctx, i, name, dnswire.TypeA, false)
-		switch {
-		case ctx.Err() != nil:
-			return Status{State: StatePending}
+	for k, resp := range resps {
+		switch err := errs[k]; {
 		case errors.Is(err, errInvalidReply), errors.Is(err, transport.ErrMismatch):
 			invalid++
 		case err != nil:
-			lastErr = err
-		case resp.RCode == dnswire.RCodeSuccess && (len(resp.Answers) > 0 || resp.RecursionAvailable):
+			// A network error, such as a refused connection, says
+			// more than a timeout.
+			if lastErr == nil || errors.Is(lastErr, context.DeadlineExceeded) {
+				lastErr = err
+			}
+		case resolves(resp):
 			return Status{State: StateOK}
 		case resp.RCode == dnswire.RCodeRefused:
 			refused++
@@ -114,6 +142,11 @@ func (b *bench) checkAlive(ctx context.Context, i int) Status {
 	return st
 }
 
+// resolves reports whether resp shows a working recursive resolver.
+func resolves(resp *dnswire.Response) bool {
+	return resp.RCode == dnswire.RCodeSuccess && (len(resp.Answers) > 0 || resp.RecursionAvailable)
+}
+
 // checkRedirects looks up three kinds of nonexistent name. A resolver that
 // answers them with an address is hijacking NXDOMAIN responses.
 func (b *bench) checkRedirects(ctx context.Context, i int) Redirects {
@@ -122,19 +155,22 @@ func (b *bench) checkRedirects(ctx context.Context, i int) Redirects {
 		name string
 		flag *bool
 	}{
-		{randomLabel(12) + "." + randomTLD(), &r.BadDomains},
-		{randomLabel(12) + ".com", &r.DotCom},
-		{"www." + randomLabel(12) + ".com", &r.WWW},
+		{randomName(12, randomTLD()), &r.BadDomains},
+		{randomName(12, "com"), &r.DotCom},
+		{"www." + randomName(12, "com"), &r.WWW},
 	}
+	resps := make([]*dnswire.Response, len(probes))
+	parallel(len(probes), func(k int) {
+		resps[k], _ = b.ask(ctx, i, probes[k].name, dnswire.TypeA, false)
+	})
 	replies := 0
-	for _, p := range probes {
-		resp, err := b.ask(ctx, i, p.name, dnswire.TypeA, false)
-		if err != nil {
+	for k, resp := range resps {
+		if resp == nil {
 			continue
 		}
 		replies++
 		if ips := resp.IPs(); resp.RCode == dnswire.RCodeSuccess && len(ips) > 0 {
-			*p.flag = true
+			*probes[k].flag = true
 			r.To = ips[0]
 		}
 	}
@@ -151,19 +187,23 @@ func (b *bench) checkRebinding(ctx context.Context, i int) Rebinding {
 		r.Unknown = true
 		return r
 	}
-	for _, target := range rebindTargets {
+	resps := make([]*dnswire.Response, len(rebindTargets))
+	parallel(len(rebindTargets), func(k int) {
+		target := rebindTargets[k]
 		qtype := dnswire.TypeA
 		if target.Is6() {
 			qtype = dnswire.TypeAAAA
 		}
-		resp, err := b.ask(ctx, i, rebindName(target, b.cfg.RebindZone), qtype, false)
-		if ctx.Err() != nil {
-			r.Unknown = true
-			return r
-		}
+		resps[k], _ = b.ask(ctx, i, rebindName(target, b.cfg.RebindZone), qtype, false)
+	})
+	if ctx.Err() != nil {
+		r.Unknown = true
+		return r
+	}
+	for k, target := range rebindTargets {
 		// A resolver that withholds the address, by any means, protects
 		// the client.
-		leaked := err == nil && slices.Contains(resp.IPs(), target)
+		leaked := resps[k] != nil && slices.Contains(resps[k].IPs(), target)
 		r.Results = append(r.Results, RebindResult{Target: target, Blocked: !leaked})
 	}
 	return r
@@ -182,20 +222,35 @@ func rebindName(ip netip.Addr, zone string) string {
 
 // checkDNSSEC tests validation. A validating resolver may need to fetch a
 // whole chain of keys before it can reject a broken signature, so these
-// lookups get a longer timeout than timed queries, and no reply at all
+// lookups get a longer deadline than other queries, and no reply at all
 // counts as inconclusive rather than as "does not validate".
 func (b *bench) checkDNSSEC(ctx context.Context, i int) *DNSSEC {
-	timeout := max(3*b.cfg.Timeout, 5*time.Second)
+	limit := max(3*b.cfg.Timeout, dnssecTimeoutFloor)
+	var bogus, signed *dnswire.Response
+	var bogusErr error
+	var wg sync.WaitGroup
+	wg.Go(func() { bogus, bogusErr = b.askWithin(ctx, i, b.cfg.DNSSECBogus, dnswire.TypeA, true, limit) })
+	wg.Go(func() { signed, _ = b.askWithin(ctx, i, b.cfg.DNSSECSigned, dnswire.TypeA, true, limit) })
+	wg.Wait()
 	d := &DNSSEC{}
-	if resp, err := b.askWithin(ctx, i, b.cfg.DNSSECBogus, dnswire.TypeA, true, timeout); err == nil {
-		d.RejectsBogus = resp.RCode == dnswire.RCodeServerFailure
+	if bogusErr == nil {
+		d.RejectsBogus = bogus.RCode == dnswire.RCodeServerFailure
 	} else {
 		d.Unknown = ctx.Err() == nil
 	}
-	if resp, err := b.askWithin(ctx, i, b.cfg.DNSSECSigned, dnswire.TypeA, true, timeout); err == nil {
-		d.SetsAD = resp.AuthenticData
+	if signed != nil {
+		d.SetsAD = signed.AuthenticData
 	}
 	return d
+}
+
+// parallel runs f(0), …, f(n-1) concurrently and waits for them all.
+func parallel(n int, f func(k int)) {
+	var wg sync.WaitGroup
+	for k := range n {
+		wg.Go(func() { f(k) })
+	}
+	wg.Wait()
 }
 
 type bootEntry struct {

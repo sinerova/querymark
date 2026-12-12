@@ -15,13 +15,26 @@ import (
 // Defaults for Config fields left zero.
 const (
 	DefaultRounds              = 50
-	DefaultInterval            = 20 * time.Millisecond
+	DefaultInterval            = 2 * time.Millisecond
 	DefaultTimeout             = 1500 * time.Millisecond
 	DefaultMaxInFlight         = 128
 	DefaultConnectivityTimeout = 20 * time.Second
 	DefaultRebindZone          = "sslip.io"
 	DefaultDNSSECBogus         = "dnssec-failed.org"
 	DefaultDNSSECSigned        = "ietf.org"
+)
+
+// Pacing limits. They are variables so that tests can change them while
+// no run is in progress.
+var (
+	// minResolverGap paces warm-up and measurement queries to any one
+	// resolver: they go out a pass over all the resolvers apart, and a pass
+	// takes at least this long. That keeps each resolver to about 20
+	// queries a second, however many share the interval.
+	minResolverGap = 50 * time.Millisecond
+	// dnssecTimeoutFloor is the least time the DNSSEC test waits for a
+	// reply.
+	dnssecTimeoutFloor = 5 * time.Second
 )
 
 // Config configures a benchmark run.
@@ -32,14 +45,18 @@ type Config struct {
 	Domains []string
 	// Rounds is how many times each resolver is timed for each lookup kind.
 	Rounds int
-	// Interval is the pause between queries during measurement, across
-	// all resolvers. Characterization and warm-up go four times faster.
-	// Pacing keeps the benchmark from congesting the local network, which
-	// would skew the very timings it measures.
+	// Interval is the minimum gap between queries during measurement,
+	// across all resolvers. Characterization and warm-up go four times
+	// faster. With few resolvers a per-resolver limit sets the pace
+	// instead, of about 20 warm-up or measurement queries a second to
+	// each. Pacing keeps the benchmark from congesting the local network,
+	// which would skew the very timings it measures. A negative Interval
+	// turns pacing off, and the per-resolver limit with it.
 	Interval time.Duration
 	// Timeout is how long to wait for each reply.
 	Timeout time.Duration
-	// MaxInFlight caps concurrent outstanding queries.
+	// MaxInFlight caps concurrent outstanding queries during warm-up and
+	// measurement, and the number of resolvers characterized at once.
 	MaxInFlight int
 	// DNSSEC enables the DNSSEC validation test.
 	DNSSEC bool
@@ -101,4 +118,20 @@ func (c *Config) withDefaults() {
 			return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
 		}
 	}
+}
+
+// characterizeEstimate allows for characterization in Estimate. Timeouts
+// rather than pacing bound it: a resolver that answers some checks but not
+// others takes longest.
+const characterizeEstimate = 10 * time.Second
+
+// Estimate is a rough upper bound on how long a run of resolvers takes
+// with the given rounds and interval (zero or negative: no pacing), using
+// the built-in domains. Warm-up and measurement are paced, so they
+// dominate large runs.
+func Estimate(resolvers, rounds int, interval time.Duration) time.Duration {
+	domains := min(rounds, len(data.Domains()))
+	warm := time.Duration(resolvers*domains) * spacing(interval/4, resolvers)
+	measure := time.Duration(resolvers*len(Kinds)*rounds) * spacing(interval, resolvers)
+	return characterizeEstimate + warm + measure
 }

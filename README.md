@@ -143,7 +143,7 @@ Conclusions:
 | `-list file` | | add resolvers from a file (repeatable) |
 | `-no-builtin`, `-no-system` | | skip the built-in list or the system's resolvers |
 | `-rounds` | 50 | times each resolver is timed per lookup kind |
-| `-interval` | 20ms | pause between queries; larger is gentler on the network |
+| `-interval` | 2ms | pause between queries; larger is gentler on the network |
 | `-timeout` | 1.5s | per-query timeout |
 | `-dnssec` | off | test DNSSEC validation |
 | `-domains file` | built in | popular domains for the cached and uncached tests |
@@ -187,10 +187,11 @@ Codes 0 to 8 match GRC's DNS Benchmark, so existing scripts keep working.
 
 1. **Characterize.** Resolvers given by name are looked up once and pinned to that address, so the lookup itself is never timed. Then each resolver is connected to and run through the health, redirection, rebinding and DNSSEC checks.
 2. **Warm up.** Each popular domain used by the cached test is looked up once, so the cached test really hits the cache.
-3. **Measure.** The run is a series of rounds. Each round sends every resolver one cached, one uncached and one dotcom query, in a fresh random order.
-   - Queries are paced across all resolvers, 20 ms apart by default, so the benchmark doesn't congest your own link and skew its results.
+3. **Measure.** The run is a series of rounds. Each round sends every resolver one cached, one uncached and one dotcom query: one kind to every resolver, then the next, in a fresh random order.
+   - Queries are paced across all resolvers, 2 ms apart by default, and no resolver gets more than about 20 a second, so the benchmark doesn't congest your own link or trip rate limits and skew its results.
+   - Queries go out on schedule without waiting for earlier replies, so a slow resolver never holds up the others.
    - Interleaving means a passing network hiccup hits every resolver alike.
-   - Resolvers that stop answering are sidelined.
+   - Resolvers that stop answering for several seconds are sidelined.
    - If nothing answers for 20 seconds, the run stops and reports lost connectivity.
 
 Uncached lookups use random labels, which no resolver can have cached. Querymark sends **no telemetry**, and saved runs stay on your machine in `querymark/runs` under your user configuration directory.

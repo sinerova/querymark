@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sinerova/querymark/data"
 	"github.com/sinerova/querymark/internal/dnstest"
 	"github.com/sinerova/querymark/internal/dnswire"
 	"github.com/sinerova/querymark/internal/resolver"
@@ -82,12 +83,14 @@ func TestBenchmark(t *testing.T) {
 		t.Fatal(err)
 	}
 	var phases []Phase
+	var clock phaseClock
 	statuses := 0
 	var last Event
 	for ev := range run.Events() {
 		switch e := ev.(type) {
 		case PhaseEvent:
 			phases = append(phases, e.Phase)
+			clock.mark(e.Phase)
 		case StatusEvent:
 			statuses++
 		}
@@ -97,6 +100,7 @@ func TestBenchmark(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Wait: %v", err)
 	}
+	clock.log(t)
 	if d, ok := last.(DoneEvent); !ok || d.Result == nil {
 		t.Errorf("last event = %#v, want DoneEvent", last)
 	}
@@ -164,6 +168,23 @@ func TestBenchmark(t *testing.T) {
 	}
 	if d := by["fast"].Status.DNSSEC; d == nil || d.Validates() || d.SetsAD {
 		t.Errorf("fast DNSSEC = %+v", d)
+	}
+}
+
+// phaseClock times a run's phases from the arrival of its PhaseEvents.
+type phaseClock struct {
+	phases []Phase
+	at     []time.Time
+}
+
+func (c *phaseClock) mark(p Phase) {
+	c.phases = append(c.phases, p)
+	c.at = append(c.at, time.Now())
+}
+
+func (c *phaseClock) log(t *testing.T) {
+	for k := 0; k+1 < len(c.phases); k++ {
+		t.Logf("%-12s %v", c.phases[k], c.at[k+1].Sub(c.at[k]).Round(time.Millisecond))
 	}
 }
 
@@ -241,6 +262,8 @@ func TestConnectivityLost(t *testing.T) {
 	cfg := testConfig(plain(dnstest.UDP(t, h), "flaky"))
 	cfg.DNSSEC = false
 	cfg.Timeout = 100 * time.Millisecond
+	// Sidelining needs a quarter of this; the watchdog, all of it.
+	cfg.ConnectivityTimeout = time.Second
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	res, err := Benchmark(ctx, cfg)
@@ -310,6 +333,32 @@ func TestSlowDNSSECValidation(t *testing.T) {
 	}
 }
 
+func TestEstimate(t *testing.T) {
+	if n := len(data.Domains()); n < 50 {
+		t.Fatalf("test assumes at least 50 built-in domains, have %d", n)
+	}
+	for _, tt := range []struct {
+		resolvers, rounds int
+		interval          time.Duration
+		want              time.Duration
+	}{
+		// 80 resolvers at 2 ms: the interval sets the pace of measurement
+		// (12,000 queries, 24 s); the per-resolver limit, 50 ms / 80, that
+		// of warm-up (4,000 queries, 2.5 s).
+		{80, 50, 2 * time.Millisecond, 10*time.Second + 2500*time.Millisecond + 24*time.Second},
+		// 5 resolvers: the per-resolver limit sets both paces, 10 ms.
+		{5, 50, 2 * time.Millisecond, 10*time.Second + 2500*time.Millisecond + 7500*time.Millisecond},
+		// Fewer rounds than domains: only as many domains are warmed up.
+		{10, 10, 20 * time.Millisecond, 10*time.Second + 500*time.Millisecond + 6*time.Second},
+		// No pacing.
+		{80, 50, -1, 10 * time.Second},
+	} {
+		if got := Estimate(tt.resolvers, tt.rounds, tt.interval); got != tt.want {
+			t.Errorf("Estimate(%d, %d, %v) = %v, want %v", tt.resolvers, tt.rounds, tt.interval, got, tt.want)
+		}
+	}
+}
+
 func TestRebindName(t *testing.T) {
 	for ip, want := range map[string]string{
 		"10.0.0.1": "10-0-0-1.z", "::1": "--1.z", "fd00::1": "fd00--1.z",
@@ -329,5 +378,148 @@ func TestRebindName(t *testing.T) {
 		if err != nil || len(r.IPs()) != 1 || r.IPs()[0] != ip {
 			t.Errorf("%s: %+v %v", ip, r, err)
 		}
+	}
+}
+
+// TestSidelining checks that a resolver is sidelined only after a streak of
+// lost queries that is long both in number and in time: a quarter of the
+// connectivity timeout.
+func TestSidelining(t *testing.T) {
+	cfg := testConfig(plain(netip.MustParseAddrPort("192.0.2.53:53"), "r"))
+	cfg.ConnectivityTimeout = 8 * time.Second // sidelining takes 2 s of losses
+	b := newBench(cfg)
+	ctx := context.Background()
+	lose := func() { b.record(ctx, 0, Cached, 0, 0, context.DeadlineExceeded) }
+	sidelined := func() bool { return b.res.Results[0].Status.Sidelined }
+
+	// Many losses in quick succession, as a passing outage brings at a
+	// fast pace.
+	for range 3 * sidelineAfter {
+		lose()
+	}
+	if sidelined() {
+		t.Fatalf("sidelined after %d losses in a moment", 3*sidelineAfter)
+	}
+
+	// An answer ends the streak. A new one that has lasted long enough,
+	// but is one loss short, does not sideline it either.
+	b.record(ctx, 0, Cached, dnswire.RCodeSuccess, time.Millisecond, nil)
+	lose()
+	b.streaks[0].since = time.Now().Add(-cfg.ConnectivityTimeout / 4)
+	for range sidelineAfter - 2 {
+		lose()
+	}
+	if sidelined() {
+		t.Fatalf("sidelined after %d losses; an answer should have reset the count", sidelineAfter-1)
+	}
+	lose()
+	if !sidelined() {
+		t.Fatalf("not sidelined after %d losses over %v", sidelineAfter, cfg.ConnectivityTimeout/4)
+	}
+	select {
+	case ev := <-b.events:
+		if st, ok := ev.(StatusEvent); !ok || st.Index != 0 || !st.Status.Sidelined {
+			t.Errorf("event = %#v, want a StatusEvent for the sidelined resolver", ev)
+		}
+	default:
+		t.Error("no StatusEvent for the sidelined resolver")
+	}
+}
+
+// TestScheduleCatchUp checks how far a paced sender catches up: when it
+// falls up to maxLag behind, the slots it missed go at once, so that the
+// long-run rate holds; further behind, as after the computer sleeps, the
+// schedule restarts from now rather than bursting.
+func TestScheduleCatchUp(t *testing.T) {
+	const interval = time.Millisecond
+	now := time.Now()
+	if d := (&schedule{}).delay(now); d != 0 {
+		t.Errorf("unpaced delay = %v, want 0", d)
+	}
+	for _, tt := range []struct {
+		lag  time.Duration
+		want int // slots that go at once
+	}{
+		{0, 1},
+		{maxLag / 2, 6},
+		{maxLag, 11},
+		{maxLag + time.Nanosecond, 1},
+		{time.Hour, 1},
+	} {
+		s := schedule{interval: interval, next: now.Add(-tt.lag)}
+		n := 0
+		d := s.delay(now)
+		for ; d <= 0; d = s.delay(now) {
+			n++
+		}
+		// After the slots that go at once, the schedule resumes its pace.
+		if n != tt.want || d != interval {
+			t.Errorf("%v behind: %d slots at once, then one %v later; want %d, then %v",
+				tt.lag, n, d, tt.want, interval)
+		}
+	}
+}
+
+// TestAskHedges checks the hedged characterization query: a second
+// attempt goes out when the first has had no reply within the query
+// timeout, and whichever reply comes first wins.
+func TestAskHedges(t *testing.T) {
+	const timeout = 50 * time.Millisecond
+	ip1, ip2 := netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("192.0.2.2")
+	// attempt scripts the fake resolver's reply to one attempt.
+	type attempt struct {
+		delay time.Duration
+		ip    netip.Addr // none drops the query
+	}
+	for _, tt := range []struct {
+		name     string
+		attempts [2]attempt
+		limit    time.Duration
+		want     netip.Addr // none expects a timeout
+	}{
+		{"first lost", [2]attempt{{}, {0, ip2}}, time.Second, ip2},
+		{"first slow, second lost", [2]attempt{{3 * timeout, ip1}, {}}, time.Second, ip1},
+		{"first slow, second slower", [2]attempt{{3 * timeout, ip1}, {5 * timeout, ip2}}, time.Second, ip1},
+		{"both lost", [2]attempt{}, 4 * timeout, netip.Addr{}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			var n atomic.Int32
+			ap := dnstest.UDP(t, func(q []byte) []byte {
+				k := int(n.Add(1)) - 1
+				if k >= len(tt.attempts) || !tt.attempts[k].ip.IsValid() {
+					return nil
+				}
+				time.Sleep(tt.attempts[k].delay)
+				resp, _ := dnswire.Reply(q, dnswire.ReplyOptions{IPs: []netip.Addr{tt.attempts[k].ip}})
+				return resp
+			})
+			cfg := testConfig(plain(ap, "r"))
+			cfg.Interval = -1 // no pacing
+			cfg.Timeout = timeout
+			b := newBench(cfg)
+			tr, err := transport.New(cfg.Resolvers[0], cfg.Transport)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { tr.Close() })
+			b.transports[0] = tr
+
+			start := time.Now()
+			resp, err := b.askWithin(context.Background(), 0, "a.test", dnswire.TypeA, false, tt.limit)
+			elapsed := time.Since(start)
+			if !tt.want.IsValid() {
+				if !errors.Is(err, context.DeadlineExceeded) || elapsed < tt.limit {
+					t.Errorf("err = %v after %v, want deadline exceeded after %v", err, elapsed, tt.limit)
+				}
+			} else if err != nil || len(resp.IPs()) != 1 || resp.IPs()[0] != tt.want {
+				t.Errorf("got %+v, %v; want the reply with %v", resp, err, tt.want)
+			} else if elapsed >= tt.limit/2 {
+				t.Errorf("took %v; the first reply should not wait for the %v limit", elapsed, tt.limit)
+			}
+			if got := n.Load(); got != 2 {
+				t.Errorf("resolver got %d queries, want 2: the first and the hedge", got)
+			}
+		})
 	}
 }

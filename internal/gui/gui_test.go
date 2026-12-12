@@ -386,6 +386,35 @@ func TestRunEndToEnd(t *testing.T) {
 	}
 }
 
+func TestSettingsMigration(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		stored int // ms; 0 for none
+		want   time.Duration
+	}{
+		{"fresh", 0, bench.DefaultInterval},
+		{"old default", 20, bench.DefaultInterval},
+		{"chosen", 3, 3 * time.Millisecond},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s := settings{test.NewTempApp(t).Preferences()}
+			if tt.stored != 0 {
+				s.p.SetInt(prefInterval, tt.stored)
+			}
+			s.migrate()
+			if got := s.interval(); got != tt.want {
+				t.Errorf("interval = %v, want %v", got, tt.want)
+			}
+			// Choosing 20 ms after the upgrade sticks.
+			s.p.SetInt(prefInterval, 20)
+			s.migrate()
+			if got := s.interval(); got != 20*time.Millisecond {
+				t.Errorf("after choosing 20 ms: interval = %v", got)
+			}
+		})
+	}
+}
+
 func TestCatalog(t *testing.T) {
 	a := test.NewTempApp(t)
 	sys := []resolver.Resolver{{Protocol: resolver.UDP4, IP: netip.MustParseAddr("1.1.1.1"), Port: 53, System: true}}

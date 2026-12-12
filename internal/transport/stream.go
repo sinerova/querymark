@@ -26,6 +26,7 @@ type streamTransport struct {
 type streamConn struct {
 	conn    net.Conn
 	wmu     sync.Mutex
+	wbuf    []byte // frames each write; guarded by wmu
 	pending pendingSet
 	done    chan struct{} // closed when the connection dies
 	once    sync.Once
@@ -120,13 +121,13 @@ func (sc *streamConn) readLoop() {
 		if err != nil {
 			return
 		}
-		sc.pending.deliver(msg, time.Now())
+		sc.pending.deliver(msg, time.Now(), false)
 	}
 }
 
 func (sc *streamConn) exchange(ctx context.Context, query []byte) ([]byte, time.Duration, error) {
 	id, p := sc.pending.add(query)
-	defer sc.pending.remove(id)
+	defer sc.pending.remove(id, p)
 	sc.wmu.Lock()
 	if dl, ok := ctx.Deadline(); ok {
 		_ = sc.conn.SetWriteDeadline(dl)
@@ -134,20 +135,23 @@ func (sc *streamConn) exchange(ctx context.Context, query []byte) ([]byte, time.
 		_ = sc.conn.SetWriteDeadline(time.Time{})
 	}
 	start := time.Now()
-	err := writeFramed(sc.conn, p.query)
+	var err error
+	if sc.wbuf, err = appendFramed(sc.wbuf[:0], p.query); err == nil {
+		_, err = sc.conn.Write(sc.wbuf)
+	}
 	sc.wmu.Unlock()
 	if err != nil {
 		sc.kill()
 		return nil, 0, errConnLost
 	}
 	select {
-	case r := <-p.ch:
-		return r.msg, r.at.Sub(start), nil
+	case <-p.done:
+		return p.msg, p.at.Sub(start), nil
 	case <-sc.done:
 		// The reader may have delivered just before the connection died.
 		select {
-		case r := <-p.ch:
-			return r.msg, r.at.Sub(start), nil
+		case <-p.done:
+			return p.msg, p.at.Sub(start), nil
 		default:
 		}
 		return nil, 0, errConnLost
