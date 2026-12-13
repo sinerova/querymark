@@ -33,13 +33,23 @@ type Transport interface {
 	// on demand, so calling Connect is optional.
 	Connect(ctx context.Context) (ConnInfo, error)
 	// Exchange sends query and waits for the matching response. The
-	// transport sets the message ID itself. rtt runs from sending the
-	// query to receiving the response and excludes connection setup.
+	// transport sets the message ID itself and does not keep query after
+	// Exchange returns, so callers may reuse its buffer. rtt runs from
+	// sending the query to receiving the response and excludes connection
+	// setup.
 	Exchange(ctx context.Context, query []byte) (resp []byte, rtt time.Duration, err error)
 	// Stats returns connection counters and handshake times so far.
 	Stats() ConnStats
 	// Close releases the connection.
 	Close() error
+}
+
+// TimeoutExchanger is implemented by transports that can bound an exchange
+// by a timeout more cheaply than through a context deadline.
+type TimeoutExchanger interface {
+	// ExchangeTimeout is Exchange, also limited to timeout from the call.
+	// When the time is up, it returns context.DeadlineExceeded.
+	ExchangeTimeout(ctx context.Context, query []byte, timeout time.Duration) (resp []byte, rtt time.Duration, err error)
 }
 
 // ConnInfo describes an established connection.
@@ -147,12 +157,10 @@ func (r *recorder) Stats() ConnStats {
 // pending is an in-flight query on a multiplexed connection.
 type pending struct {
 	query []byte
-	ch    chan reply // buffered, capacity 1
-}
-
-type reply struct {
-	msg []byte
-	at  time.Time
+	done  chan struct{} // closed once msg and at hold the reply
+	msg   []byte
+	at    time.Time // when the reply arrived
+	buf   [128]byte // holds query if it fits, saving an allocation
 }
 
 // pendingSet tracks in-flight queries by message ID.
@@ -164,8 +172,8 @@ type pendingSet struct {
 // add registers a copy of query under a fresh random ID, which it writes
 // into the copy.
 func (s *pendingSet) add(query []byte) (uint16, *pending) {
-	msg := slices.Clone(query)
-	p := &pending{query: msg, ch: make(chan reply, 1)}
+	p := &pending{done: make(chan struct{})}
+	p.query = append(p.buf[:0], query...)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.m == nil {
@@ -174,22 +182,29 @@ func (s *pendingSet) add(query []byte) (uint16, *pending) {
 	for {
 		id := uint16(rand.Uint32())
 		if _, used := s.m[id]; !used {
-			dnswire.SetID(msg, id)
+			dnswire.SetID(p.query, id)
 			s.m[id] = p
 			return id, p
 		}
 	}
 }
 
-func (s *pendingSet) remove(id uint16) {
+// remove withdraws p, registered under id. A reply that claimed p has
+// freed id already, and another query may hold it by now: that one stays.
+func (s *pendingSet) remove(id uint16, p *pending) {
 	s.mu.Lock()
-	delete(s.m, id)
+	if s.m[id] == p {
+		delete(s.m, id)
+	}
 	s.mu.Unlock()
 }
 
 // deliver hands msg to the query waiting for its ID, if the question
-// matches. It reports whether the message was claimed.
-func (s *pendingSet) deliver(msg []byte, at time.Time) bool {
+// matches, and reports whether it did. With clone set, the query gets a
+// copy of msg, so the caller may reuse its buffer; otherwise a claimed msg
+// belongs to the query and the caller must leave it alone. Either way,
+// unclaimed messages cost nothing.
+func (s *pendingSet) deliver(msg []byte, at time.Time, clone bool) bool {
 	id := dnswire.ID(msg)
 	s.mu.Lock()
 	p := s.m[id]
@@ -199,20 +214,31 @@ func (s *pendingSet) deliver(msg []byte, at time.Time) bool {
 	}
 	delete(s.m, id)
 	s.mu.Unlock()
-	p.ch <- reply{msg: slices.Clone(msg), at: at}
+	if clone {
+		msg = slices.Clone(msg)
+	}
+	p.msg, p.at = msg, at
+	close(p.done)
 	return true
 }
 
-// writeFramed writes msg with the 2-byte length prefix used by DNS over
-// TCP, TLS and QUIC, in a single Write.
-func writeFramed(w io.Writer, msg []byte) error {
+// appendFramed appends msg to dst with the 2-byte length prefix used by
+// DNS over TCP, TLS and QUIC.
+func appendFramed(dst, msg []byte) ([]byte, error) {
 	if len(msg) > maxMessage {
-		return fmt.Errorf("transport: message too large (%d bytes)", len(msg))
+		return dst, fmt.Errorf("transport: message too large (%d bytes)", len(msg))
 	}
-	buf := make([]byte, 2+len(msg))
-	binary.BigEndian.PutUint16(buf, uint16(len(msg)))
-	copy(buf[2:], msg)
-	_, err := w.Write(buf)
+	dst = binary.BigEndian.AppendUint16(dst, uint16(len(msg)))
+	return append(dst, msg...), nil
+}
+
+// writeFramed writes msg with its length prefix in a single Write.
+func writeFramed(w io.Writer, msg []byte) error {
+	buf, err := appendFramed(make([]byte, 0, 2+len(msg)), msg)
+	if err != nil {
+		return err
+	}
+	_, err = w.Write(buf)
 	return err
 }
 

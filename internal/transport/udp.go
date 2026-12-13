@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"os"
 	"sync"
 	"time"
 
@@ -49,7 +50,13 @@ func (t *udpTransport) socket() (*net.UDPConn, error) {
 }
 
 func (t *udpTransport) readLoop(conn *net.UDPConn) {
-	buf := make([]byte, maxMessage)
+	// Replies fit in 4 KiB: Querymark's queries advertise an EDNS(0)
+	// payload size of 1232 bytes, and a larger answer comes back truncated
+	// and is retried over TCP. Only a server that ignores the advertised
+	// size can send more. Linux and macOS then cut the datagram short,
+	// which makes the reply invalid; Windows reports an error instead, so
+	// the query times out.
+	buf := make([]byte, 4096)
 	failures := 0
 	for {
 		n, err := conn.Read(buf)
@@ -68,36 +75,80 @@ func (t *udpTransport) readLoop(conn *net.UDPConn) {
 			continue
 		}
 		failures = 0
-		if n >= 12 {
-			t.pending.deliver(buf[:n], at)
+		if n >= dnswire.HeaderLen {
+			// buf is reused for the next read: deliver a copy.
+			t.pending.deliver(buf[:n], at, true)
 		}
 	}
 }
 
+var _ TimeoutExchanger = (*udpTransport)(nil)
+
 func (t *udpTransport) Exchange(ctx context.Context, query []byte) ([]byte, time.Duration, error) {
+	return t.exchange(ctx, query, nil, time.Time{})
+}
+
+// ExchangeTimeout waits on a pooled timer rather than a context deadline,
+// which would cost several allocations per query. Sending a datagram never
+// blocks on ctx, so only the wait for the reply needs the timer.
+func (t *udpTransport) ExchangeTimeout(ctx context.Context, query []byte, timeout time.Duration) ([]byte, time.Duration, error) {
+	deadline := time.Now().Add(timeout)
+	timer := getTimer(timeout)
+	defer putTimer(timer)
+	return t.exchange(ctx, query, timer.C, deadline)
+}
+
+// exchange sends query and waits for the reply until ctx ends or, if
+// expired is not nil, until it fires, which means deadline has passed.
+func (t *udpTransport) exchange(ctx context.Context, query []byte, expired <-chan time.Time, deadline time.Time) ([]byte, time.Duration, error) {
 	conn, err := t.socket()
 	if err != nil {
 		return nil, 0, err
 	}
 	id, p := t.pending.add(query)
-	defer t.pending.remove(id)
+	defer t.pending.remove(id, p)
 	start := time.Now()
 	if _, err := conn.Write(p.query); err != nil {
 		return nil, 0, err
 	}
 	select {
-	case r := <-p.ch:
-		rtt := r.at.Sub(start)
-		if !truncated(r.msg) {
-			return r.msg, rtt, nil
+	case <-p.done:
+		rtt := p.at.Sub(start)
+		if !truncated(p.msg) {
+			return p.msg, rtt, nil
 		}
 		// The answer does not fit in UDP: ask again over TCP, as a stub
 		// resolver would, and count the whole cost.
+		if !deadline.IsZero() {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithDeadline(ctx, deadline)
+			defer cancel()
+		}
 		resp, tcpRTT, err := exchangeTCP(ctx, t.addr, query)
 		return resp, rtt + tcpRTT, err
+	case <-expired:
+		return nil, 0, context.DeadlineExceeded
 	case <-ctx.Done():
 		return nil, 0, ctx.Err()
 	}
+}
+
+// timers holds stopped timers for reuse. Since Go 1.23, a timer that has
+// been stopped or reset never delivers a stale expiry, so a reused timer
+// fires only for its new duration.
+var timers sync.Pool
+
+func getTimer(d time.Duration) *time.Timer {
+	if t, ok := timers.Get().(*time.Timer); ok {
+		t.Reset(d)
+		return t
+	}
+	return time.NewTimer(d)
+}
+
+func putTimer(t *time.Timer) {
+	t.Stop()
+	timers.Put(t)
 }
 
 func (t *udpTransport) Stats() ConnStats { return ConnStats{} }
@@ -137,6 +188,11 @@ func exchangeTCP(ctx context.Context, addr netip.AddrPort, query []byte) ([]byte
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil, 0, ctx.Err()
+			}
+			// The connection's deadline is ctx's, which can pass a
+			// moment before ctx reports it.
+			if errors.Is(err, os.ErrDeadlineExceeded) {
+				return nil, 0, context.DeadlineExceeded
 			}
 			return nil, 0, err
 		}

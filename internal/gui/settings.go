@@ -17,6 +17,7 @@ import (
 
 // Preference keys.
 const (
+	prefVersion   = "settings_version"
 	prefTheme     = "theme"
 	prefRounds    = "rounds"
 	prefInterval  = "interval_ms"
@@ -30,6 +31,22 @@ const (
 
 // settings reads and writes the app's preferences.
 type settings struct{ p fyne.Preferences }
+
+// migrate upgrades preferences saved by earlier versions, once.
+//
+// Version 1 lowered the default query interval from 20 ms to 2 ms. The
+// settings dialog saves every value, so a stored 20 ms was most likely the
+// old default rather than a choice: it moves to the new default. Choosing
+// 20 ms from now on sticks.
+func (s settings) migrate() {
+	if s.p.Int(prefVersion) >= 1 {
+		return
+	}
+	if s.p.IntWithFallback(prefInterval, 0) == 20 {
+		s.p.SetInt(prefInterval, int(bench.DefaultInterval/time.Millisecond))
+	}
+	s.p.SetInt(prefVersion, 1)
+}
 
 func (s settings) themeMode() ThemeMode {
 	switch m := ThemeMode(s.p.StringWithFallback(prefTheme, string(ModeSystem))); m {
@@ -139,7 +156,8 @@ func (u *ui) showSettings() {
 		{"10 (quick look)", 10}, {"25", 25}, {"50 (default)", 50}, {"100", 100}, {"250 (thorough)", 250},
 	}, s.rounds(), "")
 	interval, getInterval := selectChoice([]choice{
-		{"10 ms", 10}, {"20 ms (default)", 20}, {"50 ms", 50}, {"100 ms (gentle on slow links)", 100},
+		{"1 ms", 1}, {"2 ms (default)", 2}, {"5 ms", 5}, {"10 ms", 10}, {"20 ms", 20},
+		{"100 ms (gentle on slow links)", 100},
 	}, int(s.interval()/time.Millisecond), " ms")
 	timeout, getTimeout := selectChoice([]choice{
 		{"1 s", 1000}, {"1.5 s (default)", 1500}, {"2 s", 2000}, {"3 s", 3000}, {"5 s", 5000},
@@ -153,7 +171,7 @@ func (u *ui) showSettings() {
 	items := []*widget.FormItem{
 		{Text: "Appearance", Widget: themeSel},
 		{Text: "Rounds", Widget: rounds, HintText: "Timed lookups of each kind per resolver. More rounds give tighter confidence intervals."},
-		{Text: "Query interval", Widget: interval, HintText: "Pause between queries. Pacing keeps the test from congesting your own connection."},
+		{Text: "Query interval", Widget: interval, HintText: "Pause between queries, across all resolvers; each resolver gets about 20 a second at most. Pacing keeps the test from congesting your own connection."},
 		{Text: "Timeout", Widget: timeout, HintText: "How long to wait for each reply before counting it as lost."},
 		{Text: "Checks", Widget: dnssec},
 		{Text: "", Widget: system},
@@ -176,15 +194,4 @@ func (u *ui) showSettings() {
 	}, u.win)
 	d.Resize(fyne.NewSize(640, 520))
 	d.Show()
-}
-
-// estimate is a rough upper bound on how long a run takes: measurement is
-// paced, so it dominates.
-func estimate(resolvers, rounds int, interval time.Duration) time.Duration {
-	if interval <= 0 {
-		interval = time.Millisecond
-	}
-	measure := time.Duration(resolvers*rounds*len(bench.Kinds)) * interval
-	warm := time.Duration(resolvers*min(rounds, 50)) * interval / 4
-	return measure + warm + 10*time.Second
 }

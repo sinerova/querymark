@@ -14,11 +14,10 @@ import (
 )
 
 const (
-	// sidelineAfter consecutive lost queries drop a resolver from the
-	// measurement phase.
+	// sidelineAfter consecutive lost queries, spanning at least a quarter
+	// of the connectivity timeout, drop a resolver from the measurement
+	// phase.
 	sidelineAfter = 10
-	// characterizeConcurrency caps resolvers characterized at once.
-	characterizeConcurrency = 32
 	// progressEvery throttles progress events.
 	progressEvery = 100 * time.Millisecond
 )
@@ -39,15 +38,33 @@ func Start(ctx context.Context, cfg Config) (*Run, error) {
 	if len(cfg.Resolvers) == 0 {
 		return nil, ErrNoResolvers
 	}
+	b := newBench(cfg)
+	run := &Run{b: b, events: b.events, done: make(chan struct{})}
+	go func() {
+		run.result, run.err = b.run(ctx)
+		run.events <- DoneEvent{Result: run.result, Err: run.err}
+		close(run.events)
+		close(run.done)
+	}()
+	return run, nil
+}
+
+// newBench prepares a benchmark of cfg's resolvers.
+func newBench(cfg Config) *bench {
 	cfg.withDefaults()
 	n := len(cfg.Resolvers)
+	var connect time.Duration
+	if cfg.Interval > 0 {
+		connect = connectGap
+	}
 	b := &bench{
 		cfg:          cfg,
+		events:       make(chan Event, 2*n+64),
 		transports:   make([]transport.Transport, n),
-		consecLost:   make([]int, n),
+		streaks:      make([]streak, n),
 		boot:         make(map[string]*bootEntry),
-		charPacer:    &pacer{interval: cfg.Interval / 4},
-		measurePacer: &pacer{interval: cfg.Interval},
+		charPacer:    newPacer(cfg.Interval / 4),
+		connectPacer: newPacer(connect),
 		res: &Result{
 			Started: time.Now(),
 			Settings: Settings{
@@ -63,15 +80,7 @@ func Start(ctx context.Context, cfg Config) (*Run, error) {
 	for i, r := range cfg.Resolvers {
 		b.res.Results[i] = ResolverResult{Resolver: r, Status: Status{State: StatePending}}
 	}
-	run := &Run{b: b, events: make(chan Event, 2*n+64), done: make(chan struct{})}
-	b.events = run.events
-	go func() {
-		run.result, run.err = b.run(ctx)
-		run.events <- DoneEvent{Result: run.result, Err: run.err}
-		close(run.events)
-		close(run.done)
-	}()
-	return run, nil
+	return b
 }
 
 // Benchmark runs a benchmark to completion, discarding events.
@@ -104,11 +113,13 @@ type bench struct {
 	events     chan Event
 	transports []transport.Transport
 
-	charPacer, measurePacer *pacer
+	// charPacer spaces characterization queries; connectPacer spaces
+	// connections to encrypted resolvers.
+	charPacer, connectPacer *pacer
 
-	mu         sync.Mutex // guards res and consecLost
-	res        *Result
-	consecLost []int
+	mu      sync.Mutex // guards res and streaks
+	res     *Result
+	streaks []streak
 
 	bootMu sync.Mutex
 	boot   map[string]*bootEntry
@@ -146,7 +157,7 @@ func (b *bench) run(ctx context.Context) (*Result, error) {
 
 func (b *bench) characterizeAll(ctx context.Context) {
 	n := len(b.res.Results)
-	sem := make(chan struct{}, characterizeConcurrency)
+	sem := make(chan struct{}, b.cfg.MaxInFlight)
 	var wg sync.WaitGroup
 	var done atomic.Int64
 	for i := range n {
@@ -187,93 +198,76 @@ func (b *bench) usable() []int {
 }
 
 // warmUp looks up every domain the cached test will use once per resolver,
-// so the cached test measures answers from cache.
+// so the cached test measures answers from cache. It goes four times
+// faster than measurement, with the same limit for each resolver.
 func (b *bench) warmUp(ctx context.Context, live []int) {
-	nd := min(b.cfg.Rounds, len(b.cfg.Domains))
-	type job struct{ i, d int }
-	jobs := make([]job, 0, len(live)*nd)
-	for _, i := range live {
-		for d := range nd {
-			jobs = append(jobs, job{i, d})
-		}
-	}
-	rand.Shuffle(len(jobs), func(x, y int) { jobs[x], jobs[y] = jobs[y], jobs[x] })
-	sem := make(chan struct{}, b.cfg.MaxInFlight)
-	var wg sync.WaitGroup
+	domains := b.cfg.Domains[:min(b.cfg.Rounds, len(b.cfg.Domains))]
+	total := len(live) * len(domains)
 	var done atomic.Int64
-	for _, j := range jobs {
-		if b.charPacer.wait(ctx) != nil {
-			break
+	d := b.dispatch(ctx, spacing(b.cfg.Interval/4, len(live)), func(job, dnswire.RCode, time.Duration, error) {
+		b.progress(PhaseWarmUp, int(done.Add(1)), total)
+	})
+	defer d.close()
+	order := slices.Clone(live)
+	for _, name := range domains {
+		shuffle(order)
+		for _, i := range order {
+			if !d.send(ctx, job{i: i, name: name}) {
+				return
+			}
 		}
-		select {
-		case sem <- struct{}{}:
-		case <-ctx.Done():
-		}
-		if ctx.Err() != nil {
-			break
-		}
-		wg.Go(func() {
-			defer func() { <-sem }()
-			_, _, _ = b.exchange(ctx, j.i, b.cfg.Domains[j.d], dnswire.TypeA, false)
-			b.progress(PhaseWarmUp, int(done.Add(1)), len(jobs))
-		})
 	}
-	wg.Wait()
 }
 
-// measure runs the timed rounds. Each round queries every live resolver
-// once per lookup kind, in a fresh random order, so that changing network
-// conditions affect all resolvers alike.
+// measure runs the timed rounds. Each round sends every live resolver one
+// lookup of each kind: one kind to all the resolvers, then the next, with
+// kinds and resolvers in a fresh random order each round. Changing network
+// conditions so affect all resolvers alike, and a resolver's own queries
+// are a whole pass over the others apart.
 func (b *bench) measure(ctx context.Context, live []int) error {
 	mctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	b.lastAnswer.Store(time.Now().UnixNano())
 	go b.watchdog(mctx, cancel)
 
-	type job struct {
-		i    int
-		kind Kind
+	b.mu.Lock()
+	for _, i := range live {
+		for _, k := range Kinds {
+			b.res.Results[i].Timing(k).Samples = make([]float64, 0, b.cfg.Rounds)
+		}
 	}
+	b.mu.Unlock()
+
 	total := len(live) * len(Kinds) * b.cfg.Rounds
 	var done atomic.Int64
-	sem := make(chan struct{}, b.cfg.MaxInFlight)
-	var wg sync.WaitGroup
-	jobs := make([]job, 0, len(live)*len(Kinds))
+	d := b.dispatch(mctx, 0, func(j job, rcode dnswire.RCode, rtt time.Duration, err error) {
+		if mctx.Err() != nil {
+			return // cancelled, not lost: do not count it
+		}
+		b.record(mctx, j.i, j.kind, rcode, rtt, err)
+		b.progress(PhaseMeasure, int(done.Add(1)), total)
+	})
+	order, kinds := slices.Clone(live), slices.Clone(Kinds)
 rounds:
 	for round := range b.cfg.Rounds {
-		jobs = jobs[:0]
-		for _, i := range live {
-			for _, k := range Kinds {
-				jobs = append(jobs, job{i, k})
-			}
-		}
-		rand.Shuffle(len(jobs), func(x, y int) { jobs[x], jobs[y] = jobs[y], jobs[x] })
-		for _, j := range jobs {
-			if b.sidelined(j.i) {
-				b.progress(PhaseMeasure, int(done.Add(1)), total)
-				continue
-			}
-			if b.measurePacer.wait(mctx) != nil {
-				break rounds
-			}
-			select {
-			case sem <- struct{}{}:
-			case <-mctx.Done():
-				break rounds
-			}
-			name := b.queryName(j.kind, round)
-			wg.Go(func() {
-				defer func() { <-sem }()
-				resp, rtt, err := b.exchange(mctx, j.i, name, dnswire.TypeA, false)
-				if mctx.Err() != nil {
-					return // cancelled, not lost: do not count it
+		shuffle(order)
+		shuffle(kinds)
+		// Pace for the resolvers still measured, so that sidelining
+		// some does not speed up the queries to the rest.
+		d.interval = spacing(b.cfg.Interval, b.active(live))
+		for _, k := range kinds {
+			for _, i := range order {
+				if b.sidelined(i) {
+					b.progress(PhaseMeasure, int(done.Add(1)), total)
+					continue
 				}
-				b.record(mctx, j.i, j.kind, resp, rtt, err)
-				b.progress(PhaseMeasure, int(done.Add(1)), total)
-			})
+				if !d.send(mctx, job{i: i, kind: k, name: b.queryName(k, round)}) {
+					break rounds
+				}
+			}
 		}
 	}
-	wg.Wait()
+	d.close()
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
@@ -281,10 +275,8 @@ rounds:
 		return err // ErrConnectivityLost from the watchdog
 	}
 	// Every resolver going silent means the connection went down.
-	for _, i := range live {
-		if !b.sidelined(i) {
-			return nil
-		}
+	if b.active(live) > 0 {
+		return nil
 	}
 	return ErrConnectivityLost
 }
@@ -293,9 +285,9 @@ func (b *bench) queryName(k Kind, round int) string {
 	d := b.cfg.Domains
 	switch k {
 	case Uncached:
-		return randomLabel(12) + "." + d[rand.IntN(len(d))]
+		return randomName(12, d[rand.IntN(len(d))])
 	case DotCom:
-		return randomLabel(12) + ".com"
+		return randomName(12, "com")
 	}
 	return d[round%min(b.cfg.Rounds, len(d))]
 }
@@ -323,26 +315,57 @@ func (b *bench) sidelined(i int) bool {
 	return b.res.Results[i].Status.Sidelined
 }
 
-func (b *bench) record(ctx context.Context, i int, k Kind, resp *dnswire.Response, rtt time.Duration, err error) {
+// active counts the resolvers in live that are not sidelined.
+func (b *bench) active(live []int) int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	n := 0
+	for _, i := range live {
+		if !b.res.Results[i].Status.Sidelined {
+			n++
+		}
+	}
+	return n
+}
+
+// streak is a resolver's current run of lost queries.
+type streak struct {
+	lost  int
+	since time.Time // when the first of them was found lost
+}
+
+// lose counts a query found lost at now. It reports whether the streak has
+// grown long enough, both in queries and in time, to sideline the
+// resolver. A passing outage, however many queries it costs at a fast
+// pace, is not reason enough to give up on one.
+func (s *streak) lose(now time.Time, span time.Duration) bool {
+	if s.lost == 0 {
+		s.since = now
+	}
+	s.lost++
+	return s.lost >= sidelineAfter && now.Sub(s.since) >= span
+}
+
+func (b *bench) record(ctx context.Context, i int, k Kind, rcode dnswire.RCode, rtt time.Duration, err error) {
+	now := time.Now()
 	var sideline *Status
 	b.mu.Lock()
 	r := &b.res.Results[i]
 	t := r.Timing(k)
 	t.Sent++
-	switch classify(resp, err) {
+	switch classify(rcode, err) {
 	case answered:
 		t.Answered++
 		t.Samples = append(t.Samples, ms(rtt))
-		b.consecLost[i] = 0
-		b.lastAnswer.Store(time.Now().UnixNano())
+		b.streaks[i] = streak{}
+		b.lastAnswer.Store(now.UnixNano())
 	case failed:
 		t.Failed++
-		b.consecLost[i] = 0
-		b.lastAnswer.Store(time.Now().UnixNano())
+		b.streaks[i] = streak{}
+		b.lastAnswer.Store(now.UnixNano())
 	case lost:
 		t.Lost++
-		b.consecLost[i]++
-		if b.consecLost[i] >= sidelineAfter && !r.Status.Sidelined {
+		if b.streaks[i].lose(now, b.cfg.ConnectivityTimeout/4) && !r.Status.Sidelined {
 			r.Status.Sidelined = true
 			st := r.Status
 			sideline = &st

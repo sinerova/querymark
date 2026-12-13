@@ -109,6 +109,9 @@ func (t *dohTransport) Exchange(ctx context.Context, query []byte) ([]byte, time
 	if closed {
 		return nil, 0, ErrClosed
 	}
+	// Send a copy: the HTTP client may still read the request body after
+	// Do returns, when a request is cancelled, and Exchange must not hold
+	// on to the caller's buffer.
 	msg := slices.Clone(query)
 	dnswire.SetID(msg, 0) // RFC 8484 §4.1: use ID 0 for cache friendliness
 	var trace connTrace

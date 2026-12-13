@@ -28,7 +28,7 @@ func cmdRun(args []string, stdout, stderr io.Writer) error {
 		rounds      = flags.Int("rounds", bench.DefaultRounds, "times each resolver is timed per lookup kind")
 		interval    = flags.Duration("interval", bench.DefaultInterval, "pause between queries; larger is gentler on the network")
 		timeout     = flags.Duration("timeout", bench.DefaultTimeout, "how long to wait for each reply")
-		inflight    = flags.Int("inflight", bench.DefaultMaxInFlight, "maximum concurrent queries")
+		inflight    = flags.Int("inflight", bench.DefaultMaxInFlight, "maximum concurrent queries during warm-up and measurement,\nand resolvers characterized at once")
 		dnssec      = flags.Bool("dnssec", false, "also test whether resolvers validate DNSSEC")
 		format      = flags.String("format", "table", "report `format`: table, csv or json")
 		out         = flags.String("out", "", "write the report to `file` instead of standard output")

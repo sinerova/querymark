@@ -5,7 +5,6 @@ import (
 	"crypto/tls"
 	"errors"
 	"net/netip"
-	"slices"
 	"sync"
 	"time"
 
@@ -68,12 +67,19 @@ func (t *doqTransport) connection(ctx context.Context) (*quic.Conn, error) {
 }
 
 func (t *doqTransport) Exchange(ctx context.Context, query []byte) ([]byte, time.Duration, error) {
+	// Frame a copy of the query in a single allocation, and clear its ID
+	// as RFC 9250 §4.2.1 requires.
+	framed, err := appendFramed(make([]byte, 0, 2+len(query)), query)
+	if err != nil {
+		return nil, 0, err
+	}
+	dnswire.SetID(framed[2:], 0)
 	for attempt := 0; ; attempt++ {
 		conn, err := t.connection(ctx)
 		if err != nil {
 			return nil, 0, err
 		}
-		resp, rtt, err := t.exchange(ctx, conn, query)
+		resp, rtt, err := t.exchange(ctx, conn, framed)
 		// Retry once if the connection timed out or was closed by the
 		// server while idle.
 		if err != nil && attempt == 0 && ctx.Err() == nil && conn.Context().Err() != nil {
@@ -83,7 +89,8 @@ func (t *doqTransport) Exchange(ctx context.Context, query []byte) ([]byte, time
 	}
 }
 
-func (t *doqTransport) exchange(ctx context.Context, conn *quic.Conn, query []byte) ([]byte, time.Duration, error) {
+// exchange sends one framed query on a new stream of conn.
+func (t *doqTransport) exchange(ctx context.Context, conn *quic.Conn, framed []byte) ([]byte, time.Duration, error) {
 	stream, err := conn.OpenStreamSync(ctx)
 	if err != nil {
 		return nil, 0, err
@@ -96,10 +103,8 @@ func (t *doqTransport) exchange(ctx context.Context, conn *quic.Conn, query []by
 	// Always release the receive side when done, even if the server sends FIN
 	// separately from the response payload or an error occurs before ctx ends.
 	defer stream.CancelRead(doqNoError)
-	msg := slices.Clone(query)
-	dnswire.SetID(msg, 0) // RFC 9250 §4.2.1: the ID must be 0
 	start := time.Now()
-	if err := writeFramed(stream, msg); err != nil {
+	if _, err := stream.Write(framed); err != nil {
 		stream.CancelWrite(doqRequestCancelled)
 		return nil, 0, ctxErr(ctx, err)
 	}
@@ -113,7 +118,7 @@ func (t *doqTransport) exchange(ctx context.Context, conn *quic.Conn, query []by
 	if err != nil {
 		return nil, 0, ctxErr(ctx, err)
 	}
-	if !dnswire.SameQuestion(msg, resp) {
+	if !dnswire.SameQuestion(framed[2:], resp) {
 		return nil, 0, ErrMismatch
 	}
 	return resp, at.Sub(start), nil

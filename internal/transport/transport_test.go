@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -26,7 +27,7 @@ var servers = []server{
 	{resolver.DoQ, dnstest.DoQ},
 }
 
-func newTransport(t *testing.T, proto resolver.Protocol, ap netip.AddrPort) Transport {
+func newTransport(t testing.TB, proto resolver.Protocol, ap netip.AddrPort) Transport {
 	t.Helper()
 	r := resolver.Resolver{Protocol: proto, IP: ap.Addr(), Port: ap.Port()}
 	if proto.Encrypted() {
@@ -205,6 +206,107 @@ func TestUDPTruncationFallsBackToTCP(t *testing.T) {
 	r, err := dnswire.Parse(resp)
 	if err != nil || r.Truncated || len(r.IPs()) != 1 || r.IPs()[0] != ip {
 		t.Fatalf("got %+v, %v", r, err)
+	}
+}
+
+// TestUDPExchangeTimeout covers the UDP transport's timeout fast path.
+func TestUDPExchangeTimeout(t *testing.T) {
+	ip := netip.MustParseAddr("192.0.2.1")
+	answer := func(q []byte) []byte {
+		resp, _ := dnswire.Reply(q, dnswire.ReplyOptions{IPs: []netip.Addr{ip}})
+		return resp
+	}
+	truncate := func(q []byte) []byte {
+		resp, _ := dnswire.Reply(q, dnswire.ReplyOptions{Truncated: true})
+		return resp
+	}
+	// exchange runs one ExchangeTimeout and checks its outcome: the answer
+	// if want is nil, otherwise want, within about the time given.
+	exchange := func(t *testing.T, ctx context.Context, tr Transport, timeout time.Duration, want error, within time.Duration) {
+		t.Helper()
+		start := time.Now()
+		resp, _, err := tr.(TimeoutExchanger).ExchangeTimeout(ctx, query(t, "example.com"), timeout)
+		elapsed := time.Since(start)
+		if want != nil {
+			if !errors.Is(err, want) {
+				t.Fatalf("err = %v, want %v", err, want)
+			}
+		} else if r, perr := dnswire.Parse(resp); err != nil || perr != nil || r.Truncated || len(r.IPs()) != 1 || r.IPs()[0] != ip {
+			t.Fatalf("got %+v, %v, %v; want the answer", r, err, perr)
+		}
+		if elapsed > within+500*time.Millisecond {
+			t.Errorf("took %v, want about %v", elapsed, within)
+		}
+	}
+
+	t.Run("lost, then answered", func(t *testing.T) {
+		t.Parallel()
+		var drop atomic.Bool
+		drop.Store(true)
+		tr := newTransport(t, resolver.UDP4, dnstest.UDP(t, func(q []byte) []byte {
+			if drop.Load() {
+				return nil
+			}
+			return answer(q)
+		}))
+		exchange(t, context.Background(), tr, 50*time.Millisecond, context.DeadlineExceeded, 50*time.Millisecond)
+		// The transport, and the pooled timer, serve the next queries.
+		drop.Store(false)
+		for range 3 {
+			exchange(t, context.Background(), tr, 5*time.Second, nil, 0)
+		}
+		// A reused timer fires for its new duration. The backstop turns
+		// one that never fires into a failure rather than a hang.
+		drop.Store(true)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		exchange(t, ctx, tr, 50*time.Millisecond, context.DeadlineExceeded, 50*time.Millisecond)
+	})
+	t.Run("cancelled", func(t *testing.T) {
+		t.Parallel()
+		tr := newTransport(t, resolver.UDP4, dnstest.UDP(t, func([]byte) []byte { return nil }))
+		ctx, cancel := context.WithCancel(context.Background())
+		time.AfterFunc(20*time.Millisecond, cancel)
+		exchange(t, ctx, tr, time.Minute, context.Canceled, 20*time.Millisecond)
+	})
+	t.Run("truncated", func(t *testing.T) {
+		t.Parallel()
+		udp := dnstest.UDP(t, truncate)
+		dnstest.TCP(t, udp, answer)
+		exchange(t, context.Background(), newTransport(t, resolver.UDP4, udp), 5*time.Second, nil, 0)
+	})
+	t.Run("truncated, TCP silent", func(t *testing.T) {
+		t.Parallel()
+		// The timeout covers the TCP retry too.
+		udp := dnstest.UDP(t, truncate)
+		dnstest.TCP(t, udp, func([]byte) []byte { return nil })
+		exchange(t, context.Background(), newTransport(t, resolver.UDP4, udp), 100*time.Millisecond, context.DeadlineExceeded, 100*time.Millisecond)
+	})
+}
+
+// TestPendingRemove checks that a query withdrawing after its reply leaves
+// its ID to whichever query has taken it since.
+func TestPendingRemove(t *testing.T) {
+	var s pendingSet
+	id, first := s.add(query(t, "example.com"))
+	reply := slices.Clone(first.query)
+	reply[2] |= 0x80 // QR: a response
+	if !s.deliver(reply, time.Now(), true) {
+		t.Fatal("the reply was not claimed")
+	}
+	// Before the first query withdraws, a second draws the freed ID.
+	second := &pending{query: first.query, done: make(chan struct{})}
+	s.mu.Lock()
+	s.m[id] = second
+	s.mu.Unlock()
+	s.remove(id, first)
+	if !s.deliver(reply, time.Now(), true) {
+		t.Fatal("the first query's withdrawal took the second's ID")
+	}
+	select {
+	case <-second.done:
+	default:
+		t.Fatal("the second query did not get its reply")
 	}
 }
 

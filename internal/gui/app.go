@@ -82,6 +82,7 @@ func Run(a fyne.App, version string, opts Options) {
 
 func newUI(a fyne.App, version string, system []resolver.Resolver, sysErr error) *ui {
 	u := &ui{app: a, version: version, settings: settings{a.Preferences()}}
+	u.settings.migrate()
 	u.applyTheme()
 	u.catalog = newCatalog(u.settings, system, sysErr)
 	u.win = a.NewWindow("Querymark")
