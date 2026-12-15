@@ -25,7 +25,7 @@ const pngWidth = 1100
 
 func (u *ui) showExportMenu(anchor fyne.CanvasObject) {
 	if u.current == nil || u.current.live {
-		dialog.ShowInformation("Nothing to export", "Run a benchmark, or open a saved run from the History tab, first.", u.win)
+		dialog.ShowInformation("Nothing to export", "Run a benchmark, or open a saved run from History, first.", u.win)
 		return
 	}
 	menu := fyne.NewMenu("",
@@ -35,7 +35,7 @@ func (u *ui) showExportMenu(anchor fyne.CanvasObject) {
 		fyne.NewMenuItemSeparator(),
 		fyne.NewMenuItem("Chart as PNG image…", u.exportPNG),
 	)
-	widget.ShowPopUpMenuAtRelativePosition(menu, u.win.Canvas(), fyne.NewPos(0, anchor.Size().Height), anchor)
+	widget.ShowPopUpMenuAtRelativePosition(menu, u.win.Canvas(), fyne.NewPos(anchor.Size().Width+4, 0), anchor)
 }
 
 // exportName suggests a file name for an export of the run on show.
@@ -94,12 +94,12 @@ func renderChartPNG(v *view) ([]byte, error) {
 	data.fullScale = true // an image has no tooltip to show a broken bar's value
 	chart.SetData(data)
 	res := v.doc.Result
-	title := newThemedText("DNS lookup times", theme.ColorNameForeground, theme.SizeNameSubHeadingText, 1, true)
-	sub := newSecondaryText(fmt.Sprintf(
-		"Querymark · %s · mean of %d rounds, ranked by cached lookups · whiskers show 95%% confidence intervals",
-		runTitle(res.Started), res.Settings.Rounds), theme.SizeNameCaptionText)
-	top := container.New(layout.NewCustomPaddedVBoxLayout(4), title, sub, legend(bench.Kinds))
-	content := container.New(layout.NewCustomPaddedLayout(16, 16, 16, 16), container.NewBorder(top, nil, nil, nil, chart))
+	title := newThemedText("DNS lookup times", theme.ColorNameForeground, theme.SizeNameSubHeadingText, fyne.TextStyle{Bold: true})
+	meta := monoText(fmt.Sprintf("Querymark %s · %s · %d/%d measured · mean of %d rounds, ranked by cached lookups · whiskers: 95%% CI",
+		v.doc.Version, runTitle(res.Started), v.measured, len(v.rows), res.Settings.Rounds), colorTextSecondary, theme.SizeNameCaptionText)
+	top := container.New(layout.NewCustomPaddedVBoxLayout(6), title, meta, spacer(2), legend(bench.Kinds), spacer(6))
+	content := onFill(colorSurface, container.New(layout.NewCustomPaddedLayout(22, 18, 24, 24),
+		newFlushBorder(top, nil, nil, nil, chart)))
 
 	c := software.NewCanvas()
 	c.SetPadded(false)

@@ -7,7 +7,9 @@ import (
 	"time"
 
 	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/dialog"
+	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 
 	"github.com/sinerova/querymark/internal/bench"
@@ -142,15 +144,18 @@ func selectChoice(cs []choice, current int, unit string) (*widget.Select, func()
 	}
 }
 
-// showSettings opens the settings dialog.
+// appearances are the Appearance choices, in the order shown.
+var appearances = []ThemeMode{ModeSystem, ModeLight, ModeDark}
+
+// showSettings opens the settings dialog. Choosing an appearance previews
+// it at once; Cancel puts the saved one back.
 func (u *ui) showSettings() {
 	s := u.settings
-	themes := []string{"Follow the system", "Light", "Dark"}
-	modes := []ThemeMode{ModeSystem, ModeLight, ModeDark}
-	themeSel := widget.NewRadioGroup(themes, nil)
-	themeSel.Horizontal = true
-	themeSel.Required = true
-	themeSel.SetSelected(themes[slices.Index(modes, s.themeMode())])
+	saved := slices.Index(appearances, s.themeMode())
+	appearance := newSegmented([]string{"System", "Light", "Dark"}, func(i int) {
+		u.app.Settings().SetTheme(newTheme(appearances[i]))
+	})
+	appearance.selected = saved // without previewing it
 
 	rounds, getRounds := selectChoice([]choice{
 		{"10 (quick look)", 10}, {"25", 25}, {"50 (default)", 50}, {"100", 100}, {"250 (thorough)", 250},
@@ -167,23 +172,28 @@ func (u *ui) showSettings() {
 	system := widget.NewCheck("Include this computer's own resolvers", nil)
 	system.SetChecked(s.includeSystem())
 
+	form := widget.NewForm(
+		&widget.FormItem{Text: "Appearance", Widget: container.NewHBox(appearance)},
+		&widget.FormItem{Text: "Rounds", Widget: rounds, HintText: "Timed lookups of each kind per resolver. More rounds give tighter confidence intervals."},
+		&widget.FormItem{Text: "Query interval", Widget: interval, HintText: "Pause between queries, across all resolvers; each gets about 20 a second at most, so the test does not congest your connection."},
+		&widget.FormItem{Text: "Timeout", Widget: timeout, HintText: "How long to wait for each reply before counting it as lost."},
+		&widget.FormItem{Text: "Checks", Widget: dnssec},
+		&widget.FormItem{Widget: system},
+	)
 	dir, _ := history.Dir()
-	items := []*widget.FormItem{
-		{Text: "Appearance", Widget: themeSel},
-		{Text: "Rounds", Widget: rounds, HintText: "Timed lookups of each kind per resolver. More rounds give tighter confidence intervals."},
-		{Text: "Query interval", Widget: interval, HintText: "Pause between queries, across all resolvers; each resolver gets about 20 a second at most. Pacing keeps the test from congesting your own connection."},
-		{Text: "Timeout", Widget: timeout, HintText: "How long to wait for each reply before counting it as lost."},
-		{Text: "Checks", Widget: dnssec},
-		{Text: "", Widget: system},
-		{Text: "About", Widget: caption(fmt.Sprintf("Querymark %s · MIT License\nSaved runs: %s", u.version, dir))},
-	}
-	d := dialog.NewForm("Settings", "Save", "Cancel", items, func(ok bool) {
+	about := newSecondaryText(fmt.Sprintf("Querymark %s · MIT License\nSaved runs: %s", u.version, dir), theme.SizeNameCaptionText)
+	about.seg.Style.TextStyle.Monospace = true
+	about.Wrapping = fyne.TextWrapBreak
+	content := container.NewVBox(form, newHairline(false), about)
+
+	d := dialog.NewCustomConfirm("Settings", "Save", "Cancel", content, func(ok bool) {
 		if !ok {
+			if appearance.selected != saved {
+				u.applyTheme()
+			}
 			return
 		}
-		if idx := slices.Index(themes, themeSel.Selected); idx >= 0 {
-			s.p.SetString(prefTheme, string(modes[idx]))
-		}
+		s.p.SetString(prefTheme, string(appearances[appearance.selected]))
 		s.p.SetInt(prefRounds, getRounds())
 		s.p.SetInt(prefInterval, getInterval())
 		s.p.SetInt(prefTimeout, getTimeout())
@@ -192,6 +202,6 @@ func (u *ui) showSettings() {
 		u.applyTheme()
 		u.resolvers.refresh()
 	}, u.win)
-	d.Resize(fyne.NewSize(640, 520))
+	d.Resize(fyne.NewSize(620, d.MinSize().Height))
 	d.Show()
 }

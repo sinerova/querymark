@@ -1,11 +1,11 @@
 package gui
 
 import (
-	"fmt"
 	"image/color"
 	"math"
 	"slices"
 	"strconv"
+	"strings"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/canvas"
@@ -15,109 +15,152 @@ import (
 	"fyne.io/fyne/v2/widget"
 
 	"github.com/sinerova/querymark/internal/bench"
+	"github.com/sinerova/querymark/internal/stats"
 )
 
 // Chart geometry, in device-independent pixels.
 const (
-	chartPadX     = 12 // left margin
-	chartRankW    = 26 // rank column
-	chartGap      = 16 // between the label, plot and value columns
-	chartValueW   = 72 // value column
-	chartPadRight = 18 // room for the overlay scroll bar
-	chartRowH     = 44
-	chartAxisH    = 24
-	chartPadY     = 4
+	chartPadX     = 10 // left margin
+	chartRankW    = 24 // rank column
+	chartGap      = 14 // between the label, plot and value columns
+	chartValueW   = 76 // value column
+	chartPadRight = 16 // room for the overlay scroll bar
+	chartRowH     = 38
+	chartAxisH    = 26
+	chartPadY     = 2
+)
+
+// Mark sizes: three stacked bars per row when showing every lookup kind,
+// or one distribution when showing a single kind.
+const (
+	stackBarH   = 5
+	stackBarGap = 2
+	rangeTrackH = 12
+	rangeBarH   = 6
 )
 
 // chartData is what the chart shows.
 type chartData struct {
 	rows []chartRow
 	// kinds are drawn top to bottom in each row; each keeps its own color.
+	// A single kind is drawn as a distribution.
 	kinds []bench.Kind
 	// valueKind is printed in the value column and orders the rows.
 	valueKind bench.Kind
-	// fullScale fits the scale to the slowest bar. Otherwise the scale fits
+	// fullScale fits the scale to the slowest row. Otherwise the scale fits
 	// most rows, and the few slow bars past it are drawn broken.
 	fullScale bool
 
-	// Cached scale/max values, invalidated if rows/kinds/fullScale change.
-	cacheReady bool
-	cacheFull  bool
-	cacheRows  int
-	cacheKinds int
-	cacheMax   float64
-	cacheScale float64
+	// The scale, worked out once per data set.
+	scaled          bool
+	maxVal, scaleTo float64
 }
 
 // chartRow is one resolver in the chart.
 type chartRow struct {
-	key      string // stable identity, to keep hover across updates
-	rank     int
-	title    string
-	subtitle string
-	system   bool
-	mean, ci [3]float64 // per bench.Kind, in ms
-	n        [3]int
-	answered float64 // fraction of queries answered
-	note     string  // a notable trait, e.g. redirection
+	key       string // stable identity, to keep the selection across updates
+	rank      int
+	title     string
+	address   string // under the title; empty when the title is the address
+	proto     string
+	system    bool
+	t         [3]stats.Summary // per bench.Kind, in ms
+	value     string           // valueKind's mean, formatted
+	delta     string           // valueKind's difference from the user's DNS, or ""
+	deltaTone tone
 }
 
+// extent is how far a row's marks reach.
+func (d *chartData) extent(r *chartRow) float64 {
+	e := 0.0
+	for _, k := range d.kinds {
+		if t := &r.t[k]; t.N > 0 {
+			e = math.Max(e, t.Mean)
+			if len(d.kinds) == 1 {
+				e = math.Max(e, t.P95)
+			}
+		}
+	}
+	return e
+}
+
+// ensureScale works out the scale. A long tail of slow resolvers would
+// squeeze every other row into a sliver, so unless fullScale is set the
+// scale fits three quarters of the rows with room to spare, and marks
+// past it are drawn broken.
 func (d *chartData) ensureScale() {
-	if d.cacheReady && d.cacheFull == d.fullScale && d.cacheRows == len(d.rows) && d.cacheKinds == len(d.kinds) {
+	if d.scaled {
 		return
 	}
-	m := 0.0
-	for _, r := range d.rows {
-		for _, k := range d.kinds {
-			if r.n[k] > 0 {
-				m = math.Max(m, r.mean[k])
-			}
-		}
+	d.scaled = true
+	extents := make([]float64, 0, len(d.rows))
+	for i := range d.rows {
+		e := d.extent(&d.rows[i])
+		d.maxVal = math.Max(d.maxVal, e)
+		extents = append(extents, e)
 	}
-	sc := m
-	if !d.fullScale && len(d.rows) >= 8 && m > 0 {
-		extents := make([]float64, 0, len(d.rows))
-		for _, r := range d.rows {
-			e := 0.0
-			for _, k := range d.kinds {
-				if r.n[k] > 0 {
-					e = math.Max(e, r.mean[k])
-				}
-			}
-			extents = append(extents, e)
-		}
-		slices.Sort(extents)
-		target := extents[(len(extents)-1)*3/4] * 1.25
-		if target > 0 && m > target*1.4 {
-			sc = target
-		}
+	d.scaleTo = d.maxVal
+	if d.fullScale || len(extents) < 8 || d.maxVal <= 0 {
+		return
 	}
-	d.cacheReady = true
-	d.cacheFull = d.fullScale
-	d.cacheRows = len(d.rows)
-	d.cacheKinds = len(d.kinds)
-	d.cacheMax = m
-	d.cacheScale = sc
+	slices.Sort(extents)
+	if target := extents[(len(extents)-1)*3/4] * 1.25; target > 0 && d.maxVal > target*1.4 {
+		d.scaleTo = target
+	}
 }
 
-// scale is the value the axis must reach. A long tail of slow resolvers
-// would squeeze every other bar into a sliver, so unless fullScale is set
-// the scale fits three quarters of the rows with room to spare, and bars
-// past it are drawn broken.
+// scale is the value the axis must reach.
 func (d *chartData) scale() float64 {
 	d.ensureScale()
-	return d.cacheScale
+	return d.scaleTo
 }
 
-// clips reports whether some bars run past the scale.
-func (d *chartData) clips() bool {
-	d.ensureScale()
-	return d.cacheScale < d.cacheMax
-}
+// clips reports whether some marks run past the scale.
+func (d *chartData) clips() bool { return d.scale() < d.max() }
 
 func (d *chartData) max() float64 {
 	d.ensureScale()
-	return d.cacheMax
+	return d.maxVal
+}
+
+// buildChartData lays out v for the chart: rows ranked by kind, each
+// drawing kinds. arrange, if set, may reorder or drop rows once they are
+// ranked, so rank numbers never change with it.
+func buildChartData(v *view, kind bench.Kind, kinds []bench.Kind, arrange func([]*resolverRow) []*resolverRow) chartData {
+	rows := v.ranked(kind)
+	rank := make(map[*resolverRow]int, len(rows))
+	for i, row := range rows {
+		rank[row] = i + 1
+	}
+	if arrange != nil {
+		rows = arrange(rows)
+	}
+	base := v.baseline()
+	d := chartData{kinds: kinds, valueKind: kind, rows: make([]chartRow, 0, len(rows))}
+	for _, row := range rows {
+		cr := chartRow{
+			key:     row.key,
+			rank:    rank[row],
+			title:   row.title,
+			address: row.address(),
+			proto:   row.res.Resolver.Protocol.Label(),
+			system:  row.res.Resolver.System,
+		}
+		for _, k := range bench.Kinds {
+			cr.t[k] = row.res.Timing(k).Summary
+		}
+		if t := cr.t[kind]; t.N > 0 {
+			cr.value = msText(t.Mean)
+			if base != nil && base.index != row.index && base.res.Timing(kind).N > 0 {
+				cr.delta = deltaText(t.Mean - base.res.Timing(kind).Mean)
+				if dv, ok := v.deltaVsBaseline(row); ok && kind == bench.Cached && dv.faster {
+					cr.deltaTone = toneGood
+				}
+			}
+		}
+		d.rows = append(d.rows, cr)
+	}
+	return d
 }
 
 // chartGeom is the chart's horizontal layout for one width. The axis and
@@ -129,27 +172,21 @@ type chartGeom struct {
 	valueX1          float32 // right edge of the value column
 	max              float64
 	ticks            []float64
-	barH, barGap     float32
 }
 
-func newGeom(width float32, kinds int, dataMax float64) chartGeom {
+func newGeom(width float32, dataMax float64) chartGeom {
 	var g chartGeom
 	g.rankX1 = chartPadX + chartRankW
 	g.labelX0 = g.rankX1 + 10
-	g.labelX1 = g.labelX0 + clamp(width*0.26, 150, 260)
+	g.labelX1 = g.labelX0 + clamp(width*0.24, 170, 280)
 	g.valueX1 = width - chartPadRight
 	g.plotX0 = g.labelX1 + chartGap
 	g.plotX1 = max(g.valueX1-chartValueW-chartGap, g.plotX0+40)
 	g.ticks, g.max = niceTicks(dataMax, int((g.plotX1-g.plotX0)/80))
-	if kinds > 1 {
-		g.barH, g.barGap = 6, 2
-	} else {
-		g.barH = 14
-	}
 	return g
 }
 
-// x maps a value in ms to a horizontal position.
+// x maps a value in ms to a horizontal position, clamped to the plot.
 func (g *chartGeom) x(v float64) float32 {
 	if g.max <= 0 {
 		return g.plotX0
@@ -158,7 +195,7 @@ func (g *chartGeom) x(v float64) float32 {
 }
 
 func chartMinWidth() float32 {
-	return chartPadX + chartRankW + 10 + 150 + chartGap + 40 + chartGap + chartValueW + chartPadRight
+	return chartPadX + chartRankW + 10 + 170 + chartGap + 40 + chartGap + chartValueW + chartPadRight
 }
 
 // niceTicks returns round tick values from 0 up to at least max, at most
@@ -187,63 +224,74 @@ func niceTicks(max float64, maxTicks int) ([]float64, float64) {
 
 func tickLabel(v float64) string { return strconv.FormatFloat(v, 'f', -1, 64) }
 
-// barChart is the ranked horizontal bar chart of lookup times: one row per
-// resolver, a thin bar per lookup kind growing from a shared baseline, a
-// whisker for each mean's 95% confidence interval, and the ranking time in
-// a column on the right. Hovering a row, or moving through the rows with
-// the keyboard, shows all of its numbers in a tooltip.
+// barChart is the ranked chart of lookup times: one row per resolver with
+// its rank, name and protocol, its marks against a shared scale, and the
+// ranking time on the right. Clicking a row, or moving through the rows
+// with the keyboard, selects it for the inspector.
 type barChart struct {
 	widget.BaseWidget
-	data   chartData
-	axis   *chartAxis
-	body   *chartBody
-	scroll *container.Scroll // nil when the chart is rendered whole, for export
-	tip    *chartTip
-	tipPos fyne.Position // last anchor in body coordinates
+	data     chartData
+	axis     *chartAxis
+	body     *chartBody
+	scroll   *container.Scroll // nil when the chart is rendered whole, for export
+	selKey   string            // the selected resolver, kept while it is filtered out
+	onSelect func(key string)
 }
 
 func newBarChart(scrolling bool) *barChart {
-	c := &barChart{tip: newChartTip()}
+	c := &barChart{}
 	c.axis = &chartAxis{chart: c}
 	c.axis.ExtendBaseWidget(c.axis)
-	c.body = &chartBody{chart: c, hover: -1}
+	c.body = &chartBody{chart: c, hover: -1, sel: -1}
 	c.body.ExtendBaseWidget(c.body)
 	if scrolling {
 		c.scroll = container.NewVScroll(c.body)
-		c.scroll.OnScrolled = func(fyne.Position) {
-			if !c.body.focused {
-				c.body.setHover(-1)
-				c.tip.Hide()
-			}
-		}
+		c.scroll.OnScrolled = func(fyne.Position) { c.body.setHover(-1) }
 	}
 	c.ExtendBaseWidget(c)
 	return c
 }
 
-// SetData replaces what the chart shows, keeping the hovered resolver.
+// SetData replaces what the chart shows, keeping the selected resolver.
+// The hover stays on the row under the pointer, wherever that is.
 func (c *barChart) SetData(d chartData) {
-	hoverKey := ""
-	if h := c.body.hover; h >= 0 && h < len(c.data.rows) {
-		hoverKey = c.data.rows[h].key
-	}
 	c.data = d
-	c.body.hover = -1
-	for i, r := range d.rows {
-		if r.key == hoverKey {
-			c.body.hover = i
+	if c.body.hover >= len(d.rows) {
+		c.body.hover = -1
+	}
+	c.body.sel = c.indexOf(c.selKey)
+	c.axis.Refresh()
+	if c.scroll != nil {
+		c.scroll.Refresh() // fits the body to the new rows first
+	}
+	c.body.Refresh()
+}
+
+// SetSelected selects the resolver with key, without notifying onSelect.
+func (c *barChart) SetSelected(key string) {
+	c.selKey = key
+	c.body.setSelected(c.indexOf(key))
+}
+
+// selectRow selects row i on the user's behalf and notifies onSelect.
+func (c *barChart) selectRow(i int) {
+	if i < 0 || i >= len(c.data.rows) {
+		return
+	}
+	c.body.setSelected(i)
+	if key := c.data.rows[i].key; key != c.selKey {
+		c.selKey = key
+		if c.onSelect != nil {
+			c.onSelect(key)
 		}
 	}
-	if c.body.hover < 0 {
-		c.tip.Hide()
-	} else if c.tip.box.Visible() {
-		c.showTip(c.body.hover, c.tipPos)
+}
+
+func (c *barChart) indexOf(key string) int {
+	if key == "" {
+		return -1
 	}
-	c.axis.Refresh()
-	c.body.Refresh()
-	if c.scroll != nil {
-		c.scroll.Refresh()
-	}
+	return slices.IndexFunc(c.data.rows, func(r chartRow) bool { return r.key == key })
 }
 
 func (c *barChart) CreateRenderer() fyne.WidgetRenderer {
@@ -274,44 +322,19 @@ func (r *barChartRenderer) MinSize() fyne.Size {
 }
 
 func (r *barChartRenderer) Objects() []fyne.CanvasObject {
-	return []fyne.CanvasObject{r.c.axis, r.content, r.c.tip.box}
+	return []fyne.CanvasObject{r.c.axis, r.content}
 }
 
 func (r *barChartRenderer) Refresh() {
 	r.c.axis.Refresh()
 	r.c.body.Refresh()
-	if r.c.tip.box.Visible() && r.c.body.hover >= 0 && r.c.body.hover < len(r.c.data.rows) {
-		r.c.showTip(r.c.body.hover, r.c.tipPos)
-	}
 }
 
 func (r *barChartRenderer) Destroy() {}
 
-// showTip shows the tooltip for row i, near pos in body coordinates.
-func (c *barChart) showTip(i int, pos fyne.Position) {
-	if c.scroll == nil || i < 0 || i >= len(c.data.rows) {
-		c.tip.Hide()
-		return
-	}
-	c.tipPos = pos
-	c.tip.set(&c.data.rows[i], len(c.data.rows))
-	size := c.tip.box.Size()
-	at := fyne.NewPos(pos.X-c.scroll.Offset.X, pos.Y-c.scroll.Offset.Y+chartAxisH)
-	x, y := at.X+16, at.Y+14
-	if x+size.Width > c.Size().Width-6 {
-		x = at.X - 16 - size.Width
-	}
-	if y+size.Height > c.Size().Height-6 {
-		y = c.Size().Height - 6 - size.Height
-	}
-	c.tip.box.Move(fyne.NewPos(max(x, 6), max(y, chartAxisH)))
-	c.tip.box.Show()
-	c.tip.box.Refresh()
-}
-
 // ensureVisible scrolls row i into view.
 func (c *barChart) ensureVisible(i int) {
-	if c.scroll == nil {
+	if c.scroll == nil || i < 0 {
 		return
 	}
 	top := float32(chartPadY + i*chartRowH)
@@ -325,65 +348,80 @@ func (c *barChart) ensureVisible(i int) {
 	}
 }
 
-// chartAxis draws the tick labels above the plot, and the value column's
-// heading.
+// chartAxis draws the column headings and the scale's tick labels.
 type chartAxis struct {
 	widget.BaseWidget
 	chart *barChart
 }
 
 func (a *chartAxis) CreateRenderer() fyne.WidgetRenderer {
-	return &chartAxisRenderer{a: a, heading: canvas.NewText("", color.Transparent)}
+	r := &chartAxisRenderer{
+		a:       a,
+		rank:    canvas.NewText("#", color.Transparent),
+		name:    canvas.NewText("RESOLVER", color.Transparent),
+		heading: canvas.NewText("", color.Transparent),
+		rule:    canvas.NewLine(color.Transparent),
+	}
+	r.rank.Alignment = fyne.TextAlignTrailing
+	r.heading.Alignment = fyne.TextAlignTrailing
+	return r
 }
 
 type chartAxisRenderer struct {
-	a       *chartAxis
-	ticks   []*canvas.Text
-	heading *canvas.Text
-	objects []fyne.CanvasObject
+	a                   *chartAxis
+	rank, name, heading *canvas.Text
+	ticks               []*canvas.Text
+	rule                *canvas.Line
+	objects             []fyne.CanvasObject
 }
 
 func (r *chartAxisRenderer) Layout(size fyne.Size) {
 	d := &r.a.chart.data
-	g := newGeom(size.Width, len(d.kinds), d.scale())
+	g := newGeom(size.Width, d.scale())
 	th := r.a.Theme()
 	textSize := th.Size(theme.SizeNameCaptionText)
+	muted := themeColor(th, colorTextMuted)
+	bold := fyne.TextStyle{Bold: true}
+	baseline := func(t *canvas.Text) float32 { return size.Height - t.MinSize().Height - 4 }
+
+	for _, t := range []*canvas.Text{r.rank, r.name, r.heading} {
+		t.TextSize, t.Color, t.TextStyle = textSize, muted, bold
+	}
+	r.rank.Move(fyne.NewPos(chartPadX, baseline(r.rank)))
+	r.rank.Resize(fyne.NewSize(chartRankW, r.rank.MinSize().Height))
+	r.name.Move(fyne.NewPos(g.labelX0, baseline(r.name)))
+	r.name.Resize(r.name.MinSize())
+	r.heading.Text = strings.ToUpper(kindLabel(d.valueKind)) + " MS"
+	r.heading.Move(fyne.NewPos(g.valueX1-chartValueW, baseline(r.heading)))
+	r.heading.Resize(fyne.NewSize(chartValueW, r.heading.MinSize().Height))
+
 	for len(r.ticks) < len(g.ticks) {
-		r.ticks = append(r.ticks, canvas.NewText("", color.Transparent))
+		t := canvas.NewText("", color.Transparent)
+		t.TextStyle.Monospace = true
+		r.ticks = append(r.ticks, t)
 	}
 	r.ticks = r.ticks[:len(g.ticks)]
-	ink := th.Color(colorTextSecondary, variant())
 	for i, v := range g.ticks {
 		t := r.ticks[i]
 		t.Text = tickLabel(v)
-		if i == 0 {
-			t.Text += " ms"
-		}
-		t.TextSize, t.Color = textSize, ink
+		t.TextSize, t.Color = textSize, muted
 		ts := t.MinSize()
 		x := g.x(v) - ts.Width/2
 		if i == 0 {
-			x = g.x(v) - 3
+			x = g.x(v)
 		}
-		t.Move(fyne.NewPos(min(x, g.plotX1+chartGap-ts.Width), size.Height-ts.Height-3))
+		t.Move(fyne.NewPos(min(x, g.plotX1-ts.Width), size.Height-ts.Height-4))
 		t.Resize(ts)
 	}
-	r.heading.Text = kindLabel(d.valueKind)
-	r.heading.TextSize, r.heading.Color = textSize, ink
-	r.heading.TextStyle = fyne.TextStyle{Bold: true}
-	r.heading.Alignment = fyne.TextAlignTrailing
-	hs := r.heading.MinSize()
-	r.heading.Move(fyne.NewPos(g.valueX1-chartValueW, size.Height-hs.Height-3))
-	r.heading.Resize(fyne.NewSize(chartValueW, hs.Height))
-	if len(d.rows) == 0 {
-		r.objects = nil
-		return
+	r.rule.StrokeColor, r.rule.StrokeWidth = themeColor(th, colorBorder), 1
+	r.rule.Position1, r.rule.Position2 = fyne.NewPos(0, size.Height-0.5), fyne.NewPos(size.Width, size.Height-0.5)
+
+	r.objects = append(r.objects[:0], r.rule, r.rank, r.name, r.heading)
+	if len(d.rows) > 0 {
+		for _, t := range r.ticks {
+			r.objects = append(r.objects, t)
+		}
 	}
-	r.objects = r.objects[:0]
-	for _, t := range r.ticks {
-		r.objects = append(r.objects, t)
-	}
-	r.objects = append(r.objects, r.heading)
 }
 
 func (r *chartAxisRenderer) MinSize() fyne.Size { return fyne.NewSize(chartMinWidth(), chartAxisH) }
@@ -397,11 +435,12 @@ func (r *chartAxisRenderer) Refresh() {
 
 func (r *chartAxisRenderer) Destroy() {}
 
-// chartBody draws the rows. It is the hover and keyboard target.
+// chartBody draws the rows. It is the pointer and keyboard target.
 type chartBody struct {
 	widget.BaseWidget
 	chart   *barChart
-	hover   int // row under the pointer or keyboard focus, or -1
+	hover   int // row under the pointer, or -1
+	sel     int // selected row, or -1
 	focused bool
 	rend    *chartBodyRenderer
 }
@@ -425,51 +464,28 @@ func (b *chartBody) rowAt(pos fyne.Position) int {
 	return i
 }
 
-func (b *chartBody) MouseIn(e *desktop.MouseEvent) { b.MouseMoved(e) }
-
-func (b *chartBody) MouseMoved(e *desktop.MouseEvent) {
-	i := b.rowAt(e.Position)
-	b.setHover(i)
-	if i < 0 {
-		b.chart.tip.Hide()
-		return
-	}
-	b.chart.showTip(i, e.Position)
-}
-
-func (b *chartBody) MouseOut() {
-	if b.focused {
-		b.showFocusTip()
-		return
-	}
-	b.setHover(-1)
-	b.chart.tip.Hide()
-}
+func (b *chartBody) MouseIn(e *desktop.MouseEvent)    { b.MouseMoved(e) }
+func (b *chartBody) MouseMoved(e *desktop.MouseEvent) { b.setHover(b.rowAt(e.Position)) }
+func (b *chartBody) MouseOut()                        { b.setHover(-1) }
 
 func (b *chartBody) Tapped(e *fyne.PointEvent) {
+	b.chart.selectRow(b.rowAt(e.Position))
 	if c := fyne.CurrentApp().Driver().CanvasForObject(b); c != nil {
 		c.Focus(b)
-	}
-	if i := b.rowAt(e.Position); i >= 0 {
-		b.setHover(i)
-		b.chart.showTip(i, e.Position)
 	}
 }
 
 func (b *chartBody) FocusGained() {
 	b.focused = true
-	if b.hover < 0 && len(b.chart.data.rows) > 0 {
-		b.setHover(0)
+	if b.sel < 0 {
+		b.chart.selectRow(0)
 	}
-	b.refreshRow(b.hover)
-	b.showFocusTip()
+	b.refreshRow(b.sel)
 }
 
 func (b *chartBody) FocusLost() {
 	b.focused = false
-	b.refreshRow(b.hover)
-	b.setHover(-1)
-	b.chart.tip.Hide()
+	b.refreshRow(b.sel)
 }
 
 func (b *chartBody) TypedRune(rune) {}
@@ -479,7 +495,7 @@ func (b *chartBody) TypedKey(e *fyne.KeyEvent) {
 	if n == 0 {
 		return
 	}
-	i := b.hover
+	i := b.sel
 	switch e.Name {
 	case fyne.KeyDown:
 		i++
@@ -493,81 +509,90 @@ func (b *chartBody) TypedKey(e *fyne.KeyEvent) {
 		i = 0
 	case fyne.KeyEnd:
 		i = n - 1
-	case fyne.KeyEscape:
-		b.chart.tip.Hide()
-		return
 	default:
 		return
 	}
-	b.setHover(clampInt(i, 0, n-1))
-	b.chart.ensureVisible(b.hover)
-	b.showFocusTip()
-}
-
-// showFocusTip anchors the tooltip to the hovered row's bars.
-func (b *chartBody) showFocusTip() {
-	if b.hover < 0 || b.rend == nil {
-		return
-	}
-	g := b.rend.geom
-	row := &b.chart.data.rows[b.hover]
-	end := g.plotX0
-	for _, k := range b.chart.data.kinds {
-		if row.n[k] > 0 {
-			end = max(end, g.x(row.mean[k]))
-		}
-	}
-	b.chart.showTip(b.hover, fyne.NewPos(end, float32(chartPadY+b.hover*chartRowH)+chartRowH/2))
+	b.chart.selectRow(clampInt(i, 0, n-1))
 }
 
 func (b *chartBody) setHover(i int) {
-	if i == b.hover {
+	if i != b.hover {
+		old := b.hover
+		b.hover = i
+		b.refreshRow(old)
+		b.refreshRow(i)
+	}
+}
+
+// setSelected selects row i, scrolling to it if the selection changed.
+// Live updates re-select the same row, and must not undo the user's
+// scrolling.
+func (b *chartBody) setSelected(i int) {
+	if i == b.sel {
 		return
 	}
-	old := b.hover
-	b.hover = i
+	old := b.sel
+	b.sel = i
 	b.refreshRow(old)
 	b.refreshRow(i)
+	b.chart.ensureVisible(i)
 }
 
+// refreshRow restyles row i's background for hover and selection.
 func (b *chartBody) refreshRow(i int) {
-	if b.rend == nil || i < 0 || i >= len(b.rend.rows) {
+	if b.rend == nil || i < 0 || i >= len(b.rend.rows) || i >= len(b.chart.data.rows) {
 		return
 	}
-	b.rend.styleRowBackground(i)
-	b.rend.rows[i].bg.Refresh()
+	o := b.rend.rows[i]
+	b.rend.styleRow(i)
+	o.bg.Refresh()
+	o.accent.Refresh()
 }
 
-// rowObjects are the canvas objects of one chart row.
+// rowObjects are the canvas objects of one chart row, reused across
+// updates.
 type rowObjects struct {
-	bg                    *canvas.Rectangle
-	bars, stubs           [3]*canvas.Rectangle // a stub ends a bar broken by the scale
-	whisker, capL, capR   [3]*canvas.Line
-	rank, title, subtitle *canvas.Text
-	badge                 *canvas.Rectangle
-	badgeText, value      *canvas.Text
+	bg, accent           *canvas.Rectangle
+	rank, title, address *canvas.Text
+	protoBg, sysBg       *canvas.Rectangle
+	protoText, sysText   *canvas.Text
+	value, delta         *canvas.Text
+	track                *canvas.Rectangle // a single kind's spread, min to p95
+	median               *canvas.Line      // a single kind's median
+	bars, stubs          [3]*canvas.Rectangle
+	whisker, capL, capR  [3]*canvas.Line
 
-	// Cached text truncation to skip repeated shaping when layout inputs match.
-	rawTitle, rawSub   string
-	titleMaxW, subMaxW float32
-	titleFont, subFont float32
-	titleSize, subSize fyne.Size
+	// The last ellipsized texts, to skip re-measuring unchanged ones.
+	rawTitle, rawAddr   string
+	titleMaxW, addrMaxW float32
 }
 
 func newRowObjects() *rowObjects {
+	text := func(s string, style fyne.TextStyle) *canvas.Text {
+		t := canvas.NewText(s, color.Transparent)
+		t.TextStyle = style
+		return t
+	}
+	mono := fyne.TextStyle{Monospace: true}
 	o := &rowObjects{
 		bg:        canvas.NewRectangle(color.Transparent),
-		rank:      canvas.NewText("", color.Transparent),
-		title:     canvas.NewText("", color.Transparent),
-		subtitle:  canvas.NewText("", color.Transparent),
-		badge:     canvas.NewRectangle(color.Transparent),
-		badgeText: canvas.NewText("Your DNS", color.Transparent),
-		value:     canvas.NewText("", color.Transparent),
+		accent:    canvas.NewRectangle(color.Transparent),
+		rank:      text("", mono),
+		title:     text("", fyne.TextStyle{}),
+		address:   text("", mono),
+		protoBg:   canvas.NewRectangle(color.Transparent),
+		protoText: text("", fyne.TextStyle{Bold: true}),
+		sysBg:     canvas.NewRectangle(color.Transparent),
+		sysText:   text("Your DNS", fyne.TextStyle{Bold: true}),
+		value:     text("", mono),
+		delta:     text("", mono),
+		track:     canvas.NewRectangle(color.Transparent),
+		median:    canvas.NewLine(color.Transparent),
 	}
-	o.bg.CornerRadius = 6
-	o.badge.CornerRadius = 4
 	o.rank.Alignment = fyne.TextAlignTrailing
 	o.value.Alignment = fyne.TextAlignTrailing
+	o.delta.Alignment = fyne.TextAlignTrailing
+	o.track.CornerRadius = 2
 	for k := range 3 {
 		o.bars[k] = canvas.NewRectangle(color.Transparent)
 		o.stubs[k] = canvas.NewRectangle(color.Transparent)
@@ -578,32 +603,39 @@ func newRowObjects() *rowObjects {
 	return o
 }
 
-func (o *rowObjects) appendVisible(dst []fyne.CanvasObject) []fyne.CanvasObject {
-	dst = append(dst, o.bg)
+// hideMarks hides every mark, before layout shows the ones in use.
+func (o *rowObjects) hideMarks() {
+	o.track.Hidden, o.median.Hidden = true, true
 	for k := range 3 {
-		if !o.bars[k].Hidden {
-			dst = append(dst, o.bars[k])
-		}
-		if !o.stubs[k].Hidden {
-			dst = append(dst, o.stubs[k])
+		o.bars[k].Hidden, o.stubs[k].Hidden = true, true
+		o.whisker[k].Hidden, o.capL[k].Hidden, o.capR[k].Hidden = true, true, true
+	}
+}
+
+// appendTo adds the row's objects to dst, leaving out marks not in use.
+// The background and accent stay in, as selection toggles them.
+func (o *rowObjects) appendTo(dst []fyne.CanvasObject) []fyne.CanvasObject {
+	dst = append(dst, o.bg, o.accent)
+	for _, m := range []fyne.CanvasObject{o.track, o.bars[0], o.bars[1], o.bars[2], o.stubs[0], o.stubs[1], o.stubs[2]} {
+		if m.Visible() {
+			dst = append(dst, m)
 		}
 	}
 	for k := range 3 {
-		if !o.whisker[k].Hidden {
-			dst = append(dst, o.whisker[k])
-		}
-		if !o.capL[k].Hidden {
-			dst = append(dst, o.capL[k])
-		}
-		if !o.capR[k].Hidden {
-			dst = append(dst, o.capR[k])
+		for _, l := range []*canvas.Line{o.whisker[k], o.capL[k], o.capR[k]} {
+			if !l.Hidden {
+				dst = append(dst, l)
+			}
 		}
 	}
-	dst = append(dst, o.rank, o.title)
-	if !o.badge.Hidden {
-		dst = append(dst, o.badge, o.badgeText)
+	if !o.median.Hidden {
+		dst = append(dst, o.median)
 	}
-	return append(dst, o.subtitle, o.value)
+	dst = append(dst, o.rank, o.title, o.address, o.protoBg, o.protoText)
+	if !o.sysBg.Hidden {
+		dst = append(dst, o.sysBg, o.sysText)
+	}
+	return append(dst, o.value, o.delta)
 }
 
 type chartBodyRenderer struct {
@@ -624,313 +656,246 @@ func (r *chartBodyRenderer) Objects() []fyne.CanvasObject { return r.objects }
 
 func (r *chartBodyRenderer) Destroy() {}
 
-func (r *chartBodyRenderer) ensureRows(n int) {
-	if cap(r.rows) >= n && len(r.rows) < n {
-		old := len(r.rows)
-		r.rows = r.rows[:n]
-		for i := old; i < n; i++ {
-			if r.rows[i] == nil {
-				r.rows[i] = newRowObjects()
-			}
-		}
-		return
-	}
-	for len(r.rows) < n {
-		r.rows = append(r.rows, newRowObjects())
-	}
-	r.rows = r.rows[:n]
-}
-
 func (r *chartBodyRenderer) Refresh() {
 	r.Layout(r.b.Size())
 	canvas.Refresh(r.b)
 }
 
+// rowInk is the theme's colors for one layout pass.
+type rowInk struct {
+	ink, ink2, muted, whisker color.Color
+	series                    [3]color.Color
+	textSize, smallSize       float32
+	titleH, addrH             float32
+}
+
 func (r *chartBodyRenderer) Layout(size fyne.Size) {
 	d := &r.b.chart.data
-	r.ensureRows(len(d.rows))
-	g := newGeom(size.Width, len(d.kinds), d.scale())
+	for len(r.rows) < len(d.rows) {
+		r.rows = append(r.rows, newRowObjects())
+	}
+	g := newGeom(size.Width, d.scale())
 	r.geom = g
 	th := r.b.Theme()
-	v := variant()
+	r.objects = r.objects[:0]
+	if len(d.rows) == 0 {
+		return
+	}
 
 	// Gridlines at each tick, then the baseline, under everything else.
 	for len(r.grid) < len(g.ticks) {
 		r.grid = append(r.grid, canvas.NewLine(color.Transparent))
 	}
-	r.grid = r.grid[:len(g.ticks)]
-	r.objects = r.objects[:0]
-	if len(d.rows) == 0 {
-		return
-	}
-	for i, t := range g.ticks {
+	gridInk := themeColor(th, colorGrid)
+	for i, t := range g.ticks[1:] {
 		l := r.grid[i]
-		l.StrokeColor, l.StrokeWidth = th.Color(colorGrid, v), 1
+		l.StrokeColor, l.StrokeWidth = gridInk, 1
 		x := g.x(t)
 		l.Position1, l.Position2 = fyne.NewPos(x, 0), fyne.NewPos(x, size.Height)
-		if i > 0 {
-			r.objects = append(r.objects, l)
-		}
+		r.objects = append(r.objects, l)
 	}
-	r.base.StrokeColor, r.base.StrokeWidth = th.Color(colorAxis, v), 1
+	r.base.StrokeColor, r.base.StrokeWidth = themeColor(th, colorAxis), 1
 	r.base.Position1, r.base.Position2 = fyne.NewPos(g.plotX0, 0), fyne.NewPos(g.plotX0, size.Height)
 	r.objects = append(r.objects, r.base)
 
-	textSize := th.Size(theme.SizeNameText)
-	smallSize := th.Size(theme.SizeNameCaptionText)
-	ink := th.Color(theme.ColorNameForeground, v)
-	ink2 := th.Color(colorTextSecondary, v)
-	whiskerInk := withAlpha(ink, 0x99)
-	radius := min(float32(4), g.barH/2)
-
-	// Measure shared font metrics once per layout rather than per row.
-	titleH := fyne.MeasureText("Ag", textSize, fyne.TextStyle{}).Height
-	subH := fyne.MeasureText("Ag", smallSize, fyne.TextStyle{}).Height
-	badgeTextSz := fyne.MeasureText("Your DNS", smallSize, fyne.TextStyle{Bold: true})
-	badgeWFull := badgeTextSz.Width + 12
-	badgeH := badgeTextSz.Height + 2
-	badgeFill := th.Color(theme.ColorNameSelection, v)
-	labelW := g.labelX1 - g.labelX0
-	var seriesInk [3]color.Color
-	for _, k := range d.kinds {
-		seriesInk[k] = th.Color(seriesColor(k), v)
+	ink := themeColor(th, theme.ColorNameForeground)
+	p := rowInk{
+		ink:       ink,
+		ink2:      themeColor(th, colorTextSecondary),
+		muted:     themeColor(th, colorTextMuted),
+		whisker:   withAlpha(ink, 0x99),
+		textSize:  th.Size(theme.SizeNameText),
+		smallSize: th.Size(theme.SizeNameCaptionText),
 	}
-
+	p.titleH = fyne.MeasureText("Ag", p.textSize, fyne.TextStyle{}).Height
+	p.addrH = fyne.MeasureText("Ag", p.smallSize, fyne.TextStyle{Monospace: true}).Height
+	for _, k := range bench.Kinds {
+		p.series[k] = themeColor(th, seriesColor(k))
+	}
 	for i := range d.rows {
-		row := &d.rows[i]
-		o := r.rows[i]
-		y0 := float32(chartPadY + i*chartRowH)
-		r.styleRowBackground(i)
-		o.bg.Move(fyne.NewPos(4, y0+1))
-		o.bg.Resize(fyne.NewSize(size.Width-8, chartRowH-2))
-
-		// Rank, title (with the "Your DNS" badge) and subtitle.
-		o.rank.Text, o.rank.TextSize, o.rank.Color = strconv.Itoa(row.rank), smallSize, ink2
-		o.title.TextSize, o.title.Color = textSize, ink
-		o.subtitle.TextSize, o.subtitle.Color = smallSize, ink2
-		top := y0 + (chartRowH-titleH-subH)/2
-		badgeW := float32(0)
-		if row.system {
-			o.badgeText.TextSize, o.badgeText.Color = smallSize, ink
-			o.badgeText.TextStyle = fyne.TextStyle{Bold: true}
-			badgeW = badgeWFull
-		}
-		titleMaxW := labelW - badgeW - 6*sign(badgeW)
-		if o.rawTitle != row.title || o.titleMaxW != titleMaxW || o.titleFont != textSize {
-			o.title.Text = ellipsize(row.title, textSize, fyne.TextStyle{}, titleMaxW)
-			o.titleSize = o.title.MinSize()
-			o.rawTitle, o.titleMaxW, o.titleFont = row.title, titleMaxW, textSize
-		}
-		o.title.Move(fyne.NewPos(g.labelX0, top))
-		o.title.Resize(o.titleSize)
-		o.badge.Hidden, o.badgeText.Hidden = !row.system, !row.system
-		if row.system {
-			bx := g.labelX0 + o.titleSize.Width + 6
-			o.badge.FillColor = badgeFill
-			o.badge.Move(fyne.NewPos(bx, top+(titleH-badgeH)/2))
-			o.badge.Resize(fyne.NewSize(badgeW, badgeH))
-			o.badgeText.Move(fyne.NewPos(bx+6, top+(titleH-badgeH)/2+1))
-			o.badgeText.Resize(badgeTextSz)
-		}
-		if o.rawSub != row.subtitle || o.subMaxW != labelW || o.subFont != smallSize {
-			o.subtitle.Text = ellipsize(row.subtitle, smallSize, fyne.TextStyle{}, labelW)
-			o.subSize = o.subtitle.MinSize()
-			o.rawSub, o.subMaxW, o.subFont = row.subtitle, labelW, smallSize
-		}
-		o.subtitle.Move(fyne.NewPos(g.labelX0, top+titleH))
-		o.subtitle.Resize(o.subSize)
-		o.rank.Move(fyne.NewPos(chartPadX, top+(titleH-subH)/2+1))
-		o.rank.Resize(fyne.NewSize(chartRankW, subH))
-
-		// One bar per kind, top to bottom, each square at the baseline and
-		// rounded at its data end, with its confidence whisker.
-		groupH := float32(len(d.kinds))*g.barH + float32(len(d.kinds)-1)*g.barGap
-		gy := y0 + (chartRowH-groupH)/2
-		for k := range 3 {
-			o.bars[k].Hidden, o.stubs[k].Hidden = true, true
-			o.whisker[k].Hidden, o.capL[k].Hidden, o.capR[k].Hidden = true, true, true
-		}
-		for j, k := range d.kinds {
-			if row.n[k] == 0 {
-				continue
-			}
-			by := gy + float32(j)*(g.barH+g.barGap)
-			bar := o.bars[k]
-			w := max(g.x(row.mean[k])-g.plotX0, 2)
-			bar.FillColor = seriesInk[k]
-			rad := min(radius, w/2)
-			broken := row.mean[k] > g.max
-			if broken {
-				// Past the scale: a gap breaks the bar near its end, and
-				// the cut end is square, not rounded like a data end.
-				const stubW, gapW = 6, 2
-				w -= stubW + gapW
-				rad = 0
-				stub := o.stubs[k]
-				stub.FillColor = bar.FillColor
-				stub.Move(fyne.NewPos(g.plotX1-stubW, by))
-				stub.Resize(fyne.NewSize(stubW, g.barH))
-				stub.Hidden = false
-			}
-			bar.TopRightCornerRadius, bar.BottomRightCornerRadius = rad, rad
-			bar.Move(fyne.NewPos(g.plotX0, by))
-			bar.Resize(fyne.NewSize(w, g.barH))
-			bar.Hidden = false
-
-			if broken || row.n[k] < 2 || row.ci[k] <= 0 {
-				continue
-			}
-			loVal, hiVal := row.mean[k]-row.ci[k], row.mean[k]+row.ci[k]
-			xl, xr := g.x(loVal), g.x(hiVal)
-			if xr-xl < 4 {
-				continue // too narrow to read; the tooltip has it
-			}
-			cy := by + g.barH/2
-			capH := min(g.barH/2+1, 5)
-			o.whisker[k].StrokeColor, o.whisker[k].StrokeWidth, o.whisker[k].Hidden = whiskerInk, 1, false
-			o.whisker[k].Position1, o.whisker[k].Position2 = fyne.NewPos(xl, cy), fyne.NewPos(xr, cy)
-			if loVal >= 0 {
-				o.capL[k].StrokeColor, o.capL[k].StrokeWidth, o.capL[k].Hidden = whiskerInk, 1, false
-				o.capL[k].Position1, o.capL[k].Position2 = fyne.NewPos(xl, cy-capH), fyne.NewPos(xl, cy+capH)
-			}
-			if hiVal <= g.max {
-				o.capR[k].StrokeColor, o.capR[k].StrokeWidth, o.capR[k].Hidden = whiskerInk, 1, false
-				o.capR[k].Position1, o.capR[k].Position2 = fyne.NewPos(xr, cy-capH), fyne.NewPos(xr, cy+capH)
-			}
-		}
-
-		// The value column: one number, the mean the rows are ranked by.
-		o.value.Text = "—"
-		if vk := d.valueKind; row.n[vk] > 0 {
-			o.value.Text = msText(row.mean[vk])
-		}
-		o.value.TextSize, o.value.Color = textSize, ink
-		o.value.Move(fyne.NewPos(g.valueX1-chartValueW, y0+(chartRowH-titleH)/2))
-		o.value.Resize(fyne.NewSize(chartValueW, titleH))
-
-		r.objects = o.appendVisible(r.objects)
+		r.layoutRow(i, size, &g, &p)
+		r.objects = r.rows[i].appendTo(r.objects)
 	}
 }
 
-// styleRowBackground colors row i's background for its state: hovered or
-// focused, the user's own resolver, or plain.
-func (r *chartBodyRenderer) styleRowBackground(i int) {
-	if i < 0 || i >= len(r.rows) || i >= len(r.b.chart.data.rows) {
+func (r *chartBodyRenderer) layoutRow(i int, size fyne.Size, g *chartGeom, p *rowInk) {
+	d := &r.b.chart.data
+	th := r.b.Theme()
+	row := &d.rows[i]
+	o := r.rows[i]
+	y0 := float32(chartPadY + i*chartRowH)
+	cy := y0 + chartRowH/2
+
+	r.styleRow(i)
+	o.bg.Move(fyne.NewPos(0, y0))
+	o.bg.Resize(fyne.NewSize(size.Width, chartRowH))
+	o.accent.Move(fyne.NewPos(0, y0))
+	o.accent.Resize(fyne.NewSize(accentW, chartRowH))
+
+	// Rank, then the title with its pills, over the address.
+	o.rank.Text, o.rank.TextSize, o.rank.Color = strconv.Itoa(row.rank), p.smallSize, p.muted
+	o.rank.Move(fyne.NewPos(chartPadX, cy-p.addrH/2))
+	o.rank.Resize(fyne.NewSize(chartRankW, p.addrH))
+
+	top := cy - p.titleH/2
+	if row.address != "" {
+		top = cy - (p.titleH+p.addrH)/2
+	}
+	o.protoText.Text = row.proto
+	stylePill(th, o.protoBg, o.protoText, toneNeutral)
+	o.sysBg.Hidden, o.sysText.Hidden = !row.system, !row.system
+	pills := o.protoText.MinSize().Width + 2*pillPadX + 6
+	if row.system {
+		stylePill(th, o.sysBg, o.sysText, toneAccent)
+		pills += o.sysText.MinSize().Width + 2*pillPadX + 4
+	}
+	labelW := g.labelX1 - g.labelX0
+	o.title.TextSize, o.title.Color = p.textSize, p.ink
+	if maxW := labelW - pills; o.rawTitle != row.title || o.titleMaxW != maxW {
+		o.title.Text = ellipsize(row.title, p.textSize, fyne.TextStyle{}, maxW)
+		o.rawTitle, o.titleMaxW = row.title, maxW
+	}
+	ts := o.title.MinSize()
+	o.title.Move(fyne.NewPos(g.labelX0, top))
+	o.title.Resize(ts)
+	x := g.labelX0 + ts.Width + 6
+	x += placePill(o.protoBg, o.protoText, x, top+p.titleH/2).Width + 4
+	if row.system {
+		placePill(o.sysBg, o.sysText, x, top+p.titleH/2)
+	}
+	o.address.TextSize, o.address.Color = p.smallSize, p.muted
+	if o.rawAddr != row.address || o.addrMaxW != labelW {
+		o.address.Text = ellipsize(row.address, p.smallSize, o.address.TextStyle, labelW)
+		o.rawAddr, o.addrMaxW = row.address, labelW
+	}
+	o.address.Move(fyne.NewPos(g.labelX0, top+p.titleH))
+	o.address.Resize(o.address.MinSize())
+
+	o.hideMarks()
+	if len(d.kinds) == 1 {
+		k := d.kinds[0]
+		layoutRange(o, k, &row.t[k], p.series[k], cy, g, p)
+	} else {
+		groupH := float32(len(d.kinds))*stackBarH + float32(len(d.kinds)-1)*stackBarGap
+		for j, k := range d.kinds {
+			if row.t[k].N > 0 {
+				by := cy - groupH/2 + float32(j)*(stackBarH+stackBarGap)
+				layoutBar(o, k, &row.t[k], p.series[k], by, stackBarH, g, p.whisker)
+			}
+		}
+	}
+
+	// The value column: the mean the rows are ranked by, and how it
+	// compares with the user's own resolver.
+	o.value.Text, o.value.TextSize, o.value.Color = row.value, p.textSize, p.ink
+	if row.value == "" {
+		o.value.Text = "—"
+	}
+	o.delta.Text, o.delta.TextSize, o.delta.Color = row.delta, p.smallSize, p.muted
+	if row.deltaTone != toneNeutral {
+		o.delta.Color = themeColor(th, row.deltaTone.color())
+	}
+	vy := cy - p.titleH/2
+	if row.delta != "" {
+		vy = cy - (p.titleH+p.addrH)/2
+	}
+	o.value.Move(fyne.NewPos(g.valueX1-chartValueW, vy))
+	o.value.Resize(fyne.NewSize(chartValueW, p.titleH))
+	o.delta.Move(fyne.NewPos(g.valueX1-chartValueW, vy+p.titleH))
+	o.delta.Resize(fyne.NewSize(chartValueW, p.addrH))
+}
+
+// layoutBar draws kind k's mean as a bar from the baseline, top at y,
+// with its 95% confidence whisker. A bar past the scale is drawn broken.
+func layoutBar(o *rowObjects, k bench.Kind, t *stats.Summary, fill color.Color, y, h float32, g *chartGeom, whisker color.Color) {
+	bar := o.bars[k]
+	w := max(g.x(t.Mean)-g.plotX0, 2)
+	bar.FillColor = fill
+	rad := min(2, w/2)
+	broken := t.Mean > g.max
+	if broken {
+		// A gap breaks the bar near its end, and the cut end is square,
+		// not rounded like a data end.
+		const stubW, gapW = 6, 2
+		w -= stubW + gapW
+		rad = 0
+		stub := o.stubs[k]
+		stub.FillColor = fill
+		stub.Move(fyne.NewPos(g.plotX1-stubW, y))
+		stub.Resize(fyne.NewSize(stubW, h))
+		stub.Hidden = false
+	}
+	bar.TopRightCornerRadius, bar.BottomRightCornerRadius = rad, rad
+	bar.Move(fyne.NewPos(g.plotX0, y))
+	bar.Resize(fyne.NewSize(w, h))
+	bar.Hidden = false
+
+	if broken || t.N < 2 || t.CI95 <= 0 {
 		return
 	}
-	th, v := r.b.Theme(), variant()
-	bg := r.rows[i].bg
-	bg.StrokeWidth = 0
+	lo, hi := t.Mean-t.CI95, t.Mean+t.CI95
+	xl, xr := g.x(lo), g.x(hi)
+	if xr-xl < 4 {
+		return // too narrow to read; the inspector has it
+	}
+	cy := y + h/2
+	capH := min(h/2+2, 5)
+	line := func(l *canvas.Line, a, b fyne.Position) {
+		l.StrokeColor, l.StrokeWidth, l.Hidden = whisker, 1, false
+		l.Position1, l.Position2 = a, b
+	}
+	line(o.whisker[k], fyne.NewPos(xl, cy), fyne.NewPos(xr, cy))
+	if lo >= 0 {
+		line(o.capL[k], fyne.NewPos(xl, cy-capH), fyne.NewPos(xl, cy+capH))
+	}
+	if hi <= g.max {
+		line(o.capR[k], fyne.NewPos(xr, cy-capH), fyne.NewPos(xr, cy+capH))
+	}
+}
+
+// layoutRange draws one kind's distribution around cy: a faint track
+// from the fastest lookup to the 95th percentile, the mean as a solid bar
+// with its confidence whisker, and a tick at the median.
+func layoutRange(o *rowObjects, k bench.Kind, t *stats.Summary, fill color.Color, cy float32, g *chartGeom, p *rowInk) {
+	if t.N == 0 {
+		return
+	}
+	x0, x1 := g.x(t.Min), g.x(t.P95)
+	o.track.FillColor = withAlpha(fill, 0x40)
+	o.track.Move(fyne.NewPos(x0, cy-rangeTrackH/2))
+	o.track.Resize(fyne.NewSize(max(x1-x0, 2), rangeTrackH))
+	o.track.Hidden = false
+	layoutBar(o, k, t, fill, cy-rangeBarH/2, rangeBarH, g, p.whisker)
+
+	if t.Median <= g.max {
+		mx := g.x(t.Median)
+		o.median.StrokeColor, o.median.StrokeWidth, o.median.Hidden = p.ink, 1.5, false
+		o.median.Position1 = fyne.NewPos(mx, cy-rangeTrackH/2-2)
+		o.median.Position2 = fyne.NewPos(mx, cy+rangeTrackH/2+2)
+	}
+}
+
+// styleRow colors row i's background and accent for its state: selected,
+// hovered, the user's own resolver, or plain.
+func (r *chartBodyRenderer) styleRow(i int) {
+	th := r.b.Theme()
+	o := r.rows[i]
+	o.bg.StrokeWidth = 0
 	switch {
-	case i == r.b.hover:
-		bg.FillColor = th.Color(theme.ColorNameHover, v)
+	case i == r.b.sel:
+		o.bg.FillColor = themeColor(th, theme.ColorNameSelection)
 		if r.b.focused {
-			bg.StrokeColor, bg.StrokeWidth = th.Color(theme.ColorNameFocus, v), 2
+			o.bg.StrokeColor, o.bg.StrokeWidth = themeColor(th, theme.ColorNameFocus), 1
 		}
+	case i == r.b.hover:
+		o.bg.FillColor = themeColor(th, colorHover)
 	case r.b.chart.data.rows[i].system:
-		bg.FillColor = th.Color(colorHighlight, v)
+		o.bg.FillColor = themeColor(th, colorHighlight)
 	default:
-		bg.FillColor = color.Transparent
+		o.bg.FillColor = color.Transparent
 	}
-}
-
-// chartTip is the chart's tooltip: every number for one resolver. Values
-// lead and labels follow, each keyed by a short stroke of its series color.
-type chartTip struct {
-	box             *fyne.Container
-	bg              *canvas.Rectangle
-	title, subtitle *canvas.Text
-	keys            [3]*canvas.Rectangle
-	values, labels  [3]*canvas.Text
-	foot, note      *canvas.Text
-}
-
-func newChartTip() *chartTip {
-	t := &chartTip{
-		bg:       canvas.NewRectangle(color.Transparent),
-		title:    canvas.NewText("", color.Transparent),
-		subtitle: canvas.NewText("", color.Transparent),
-		foot:     canvas.NewText("", color.Transparent),
-		note:     canvas.NewText("", color.Transparent),
-	}
-	t.bg.CornerRadius = 8
-	t.title.TextStyle = fyne.TextStyle{Bold: true}
-	objs := []fyne.CanvasObject{t.bg, t.title, t.subtitle}
-	for k := range 3 {
-		t.keys[k] = canvas.NewRectangle(color.Transparent)
-		t.values[k] = canvas.NewText("", color.Transparent)
-		t.values[k].TextStyle = fyne.TextStyle{Bold: true}
-		t.labels[k] = canvas.NewText("", color.Transparent)
-		objs = append(objs, t.keys[k], t.values[k], t.labels[k])
-	}
-	objs = append(objs, t.foot, t.note)
-	t.box = container.NewWithoutLayout(objs...)
-	t.box.Hide()
-	return t
-}
-
-func (t *chartTip) Hide() {
-	if t.box.Visible() {
-		t.box.Hide()
-	}
-}
-
-// set fills the tooltip for row and sizes it.
-func (t *chartTip) set(row *chartRow, total int) {
-	th, v := theme.Current(), variant()
-	ink, ink2 := th.Color(theme.ColorNameForeground, v), th.Color(colorTextSecondary, v)
-	textSize, smallSize := th.Size(theme.SizeNameText), th.Size(theme.SizeNameCaptionText)
-	const pad, keyW, lineGap = 12, 12, 4
-
-	t.bg.FillColor = th.Color(theme.ColorNameOverlayBackground, v)
-	t.bg.StrokeColor, t.bg.StrokeWidth = th.Color(colorBorder, v), 1
-
-	y := float32(pad)
-	width := float32(0)
-	place := func(o *canvas.Text, x float32, text string, size float32, c color.Color) fyne.Size {
-		o.Text, o.TextSize, o.Color = text, size, c
-		s := o.MinSize()
-		o.Move(fyne.NewPos(x, y))
-		o.Resize(s)
-		width = max(width, x+s.Width)
-		return s
-	}
-	y += place(t.title, pad, row.title, textSize, ink).Height
-	y += place(t.subtitle, pad, row.subtitle, smallSize, ink2).Height + 8
-
-	lineH := fyne.MeasureText("Ag", textSize, fyne.TextStyle{Bold: true}).Height
-	for k := range 3 {
-		kind := bench.Kind(k)
-		key := t.keys[k]
-		key.FillColor = th.Color(seriesColor(kind), v)
-		key.CornerRadius = 1
-		key.Move(fyne.NewPos(pad, y+lineH/2-1.5))
-		key.Resize(fyne.NewSize(keyW, 3))
-		val, label := "—", "no answers · "+kindLabel(kind)
-		if row.n[k] > 0 {
-			val = msText(row.mean[k])
-			if row.n[k] > 1 {
-				label = fmt.Sprintf("±%.1f · %s", row.ci[k], kindLabel(kind))
-			} else {
-				label = kindLabel(kind)
-			}
-		}
-		s := place(t.values[k], pad+keyW+8, val, textSize, ink)
-		ls := place(t.labels[k], pad+keyW+8+s.Width+6, label, smallSize, ink2)
-		t.labels[k].Move(fyne.NewPos(t.labels[k].Position().X, y+(s.Height-ls.Height)/2+1))
-		y += s.Height + lineGap
-	}
-	y += 4
-	foot := fmt.Sprintf("Rank %d of %d · %s answered", row.rank, total, percentText(row.answered))
-	y += place(t.foot, pad, foot, smallSize, ink2).Height
-	t.note.Hidden = row.note == ""
-	if row.note != "" {
-		y += place(t.note, pad, row.note, smallSize, ink2).Height
-	}
-	size := fyne.NewSize(width+pad, y+pad)
-	t.bg.Move(fyne.NewPos(0, 0))
-	t.bg.Resize(size)
-	t.box.Resize(size)
+	o.accent.FillColor = themeColor(th, theme.ColorNamePrimary)
+	o.accent.Hidden = i != r.b.sel
 }
 
 // ellipsize shortens text with an ellipsis to fit width.
@@ -954,27 +919,6 @@ func ellipsize(text string, size float32, style fyne.TextStyle, width float32) s
 	return string(runes[:lo]) + "…"
 }
 
-// variant is the theme variant in effect.
-func variant() fyne.ThemeVariant {
-	if a := fyne.CurrentApp(); a != nil {
-		return a.Settings().ThemeVariant()
-	}
-	return theme.VariantLight
-}
-
-func withAlpha(c color.Color, a uint8) color.NRGBA {
-	n := color.NRGBAModel.Convert(c).(color.NRGBA)
-	n.A = a
-	return n
-}
-
 func clamp(v, lo, hi float32) float32 { return min(max(v, lo), hi) }
 
 func clampInt(v, lo, hi int) int { return min(max(v, lo), hi) }
-
-func sign(v float32) float32 {
-	if v > 0 {
-		return 1
-	}
-	return 0
-}
