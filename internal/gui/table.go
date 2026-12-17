@@ -72,7 +72,7 @@ var columns = []column{
 	{title: "Resolver", width: 142,
 		text: func(r *resolverRow) string { return r.title },
 		str:  func(r *resolverRow) string { return strings.ToLower(r.title) }},
-	{title: "Proto", width: 54, ink: colorTextSecondary,
+	{title: "Protocol", width: 72, ink: colorTextSecondary,
 		text: func(r *resolverRow) string { return r.res.Resolver.Protocol.Label() },
 		str:  func(r *resolverRow) string { return r.res.Resolver.Protocol.Label() }},
 	timingCol("Cached ms", bench.Cached),
@@ -350,23 +350,22 @@ func (c *tableCell) Cursor() desktop.Cursor {
 
 func (c *tableCell) CreateRenderer() fyne.WidgetRenderer {
 	r := &tableCellRenderer{
-		c:      c,
-		bg:     canvas.NewRectangle(color.Transparent),
-		accent: canvas.NewRectangle(color.Transparent),
-		top:    canvas.NewRectangle(color.Transparent),
-		rule:   canvas.NewRectangle(color.Transparent),
-		text:   canvas.NewText("", color.Transparent),
+		c:    c,
+		bg:   canvas.NewRectangle(color.Transparent),
+		top:  canvas.NewRectangle(color.Transparent),
+		rule: canvas.NewRectangle(color.Transparent),
+		text: canvas.NewText("", color.Transparent),
 	}
-	r.objects = []fyne.CanvasObject{r.bg, r.accent, r.text, r.top, r.rule}
+	r.objects = []fyne.CanvasObject{r.bg, r.text, r.top, r.rule}
 	return r
 }
 
 type tableCellRenderer struct {
-	c                     *tableCell
-	bg, accent, top, rule *canvas.Rectangle // top and rule frame a focused row
-	text                  *canvas.Text
-	objects               []fyne.CanvasObject
-	fitted                fitKey // what text.Text was last fitted for
+	c             *tableCell
+	bg, top, rule *canvas.Rectangle // top and rule outline a focused row
+	text          *canvas.Text
+	objects       []fyne.CanvasObject
+	fitted        fitKey // what text.Text was last fitted for
 }
 
 func (r *tableCellRenderer) MinSize() fyne.Size {
@@ -392,8 +391,6 @@ func (r *tableCellRenderer) Layout(size fyne.Size) {
 	r.rule.Move(fyne.NewPos(0, size.Height-1))
 	r.rule.Resize(fyne.NewSize(size.Width, 1))
 	r.rule.FillColor = themeColor(th, colorBorder)
-	r.accent.Resize(fyne.NewSize(accentW, size.Height))
-	r.accent.FillColor = themeColor(th, theme.ColorNamePrimary)
 
 	var text string
 	if c.row < 0 {
@@ -414,15 +411,15 @@ func (r *tableCellRenderer) Layout(size fyne.Size) {
 }
 
 // styleHeader styles the cell as col's heading, and returns its text: the
-// title in capitals, with an arrow on the sorted column.
+// title, with an arrow on the sorted column.
 func (r *tableCellRenderer) styleHeader(th fyne.Theme, col *column) string {
 	tv := r.c.tv
 	r.bg.FillColor = themeColor(th, colorSurface)
-	r.accent.Hidden, r.top.Hidden = true, true
+	r.top.Hidden = true
 	r.text.TextSize = th.Size(theme.SizeNameCaptionText)
 	r.text.TextStyle = fyne.TextStyle{Bold: true}
 	r.text.Color = themeColor(th, colorTextMuted)
-	text := strings.ToUpper(col.title)
+	text := col.title
 	if r.c.col == tv.sortCol {
 		r.text.Color = themeColor(th, theme.ColorNameForeground)
 		arrow := "↑"
@@ -437,8 +434,9 @@ func (r *tableCellRenderer) styleHeader(th fyne.Theme, col *column) string {
 	return text
 }
 
-// styleRow styles the cell for its row's state: selected, hovered, the
-// user's own resolver, or plain. It returns the cell's text.
+// styleRow styles the cell for its row's state: selected (outlined when
+// the table has focus), hovered, the user's own resolver, or plain. It
+// returns the cell's text.
 func (r *tableCellRenderer) styleRow(th fyne.Theme, col *column, row *resolverRow) string {
 	tv := r.c.tv
 	selected := row.key == tv.selected
@@ -452,7 +450,6 @@ func (r *tableCellRenderer) styleRow(th fyne.Theme, col *column, row *resolverRo
 	default:
 		r.bg.FillColor = color.Transparent
 	}
-	r.accent.Hidden = !selected || r.c.col != 0
 	framed := selected && tv.focused
 	r.top.Hidden = !framed
 	if framed {
@@ -468,7 +465,7 @@ func (r *tableCellRenderer) styleRow(th fyne.Theme, col *column, row *resolverRo
 	}
 	if col.tone != nil {
 		if t := col.tone(row); t != toneNeutral {
-			ink = t.color()
+			ink = t.ink()
 		}
 	}
 	r.text.Color = themeColor(th, ink)

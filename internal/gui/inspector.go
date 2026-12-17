@@ -2,8 +2,11 @@ package gui
 
 import (
 	"fmt"
+	"image"
 	"image/color"
+	"math"
 	"strconv"
+	"strings"
 	"time"
 
 	"fyne.io/fyne/v2"
@@ -58,39 +61,38 @@ type resolverInspector struct {
 	empty   *fyne.Container
 	content *fyne.Container
 	row     *resolverRow
-	kind    bench.Kind
+	mode    int // index into kindModes: 0 = All, 1..3 = Cached/Uncached/.com
 
-	title               *widget.Label
-	spec                *secondaryText
-	copyBtn             *widget.Button
-	copyTimer           *time.Timer
-	closed              bool // the window has closed; no feedback may outlive it
-	rank, proto, system *pillBadge
-	state               *secondaryText
+	title     *themedText
+	system    *pillBadge
+	spec      *themedText
+	copyBtn   *uiButton
+	copyTimer *time.Timer
+	copyGen   uint64 // counts each start and end of the Copied feedback
+	closed    bool   // the window has closed; no feedback may outlive it
+	meta      *themedText
+	state     *secondaryText // why a resolver was not measured
 
-	callout         *fyne.Container
-	calloutBar      *themedRect
-	calloutHead     *themedText
-	calloutBody     *themedText
-	kinds           *segmented
-	spark           *sparkline
-	sparkNote       *themedText
-	cells           [][3]*themedText
-	nx, rebind, sec *checkRow
-	conn            *checkRow
+	callout                  *fyne.Container
+	calloutDot               *themedRect
+	calloutHead, calloutBody *themedText
+	kinds                    *segmented
+	spark                    *sparkline
+	sparkNote                *themedText
+	cells                    [][3]*themedText
+	nx, rebind, sec, conn    *checkRow
 }
 
 func newResolverInspector() *resolverInspector {
 	in := &resolverInspector{
-		title:       widget.NewLabelWithStyle("", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
-		spec:        newSecondaryText("", theme.SizeNameCaptionText),
-		rank:        newPill("", toneNeutral, fyne.TextStyle{Monospace: true}),
-		proto:       newPill("", toneNeutral, fyne.TextStyle{Bold: true}),
-		system:      newPill("Your DNS", toneAccent, fyne.TextStyle{Bold: true}),
+		title:       title("").truncating(),
+		system:      newPill("Your DNS", toneAccent),
+		spec:        monoText("", colorTextSecondary, theme.SizeNameCaptionText).truncating(),
+		meta:        newThemedText("", colorTextSecondary, theme.SizeNameCaptionText, fyne.TextStyle{}).truncating(),
 		state:       caption(""),
-		calloutBar:  newThemedRect(colorTextMuted, "", 1),
-		calloutHead: newThemedText("", theme.ColorNameForeground, theme.SizeNameText, fyne.TextStyle{Monospace: true, Bold: true}),
-		calloutBody: newThemedText("", colorTextSecondary, theme.SizeNameCaptionText, fyne.TextStyle{}),
+		calloutDot:  newDot(toneNeutral),
+		calloutHead: newThemedText("", theme.ColorNameForeground, theme.SizeNameText, fyne.TextStyle{Bold: true}).truncating(),
+		calloutBody: newThemedText("", colorTextSecondary, theme.SizeNameCaptionText, fyne.TextStyle{}).truncating(),
 		spark:       newSparkline(),
 		sparkNote:   monoText("", colorTextMuted, theme.SizeNameCaptionText),
 		nx:          newCheckRow("NXDOMAIN"),
@@ -98,29 +100,26 @@ func newResolverInspector() *resolverInspector {
 		sec:         newCheckRow("DNSSEC"),
 		conn:        newCheckRow("Connection"),
 	}
-	in.title.SizeName = theme.SizeNameSubHeadingText
-	in.title.Truncation = fyne.TextTruncateEllipsis
-	in.spec.seg.Style.TextStyle.Monospace = true
-	in.spec.Truncation = fyne.TextTruncateEllipsis
-	in.copyBtn = widget.NewButtonWithIcon("Copy", theme.ContentCopyIcon(), in.copySpec)
-	in.copyBtn.Importance = widget.LowImportance
-	in.kinds = newSegmented([]string{"Cached", "Uncached", ".com"}, func(i int) {
-		in.kind = bench.Kind(i)
+	in.copyBtn = newCopyButton(in.copySpec)
+	in.kinds = newCompactSegmented(kindModes, func(i int) {
+		in.mode = i
 		in.refreshSamples()
 	})
 
-	in.calloutBar.min = fyne.NewSize(3, 0)
-	in.callout = container.NewStack(
-		newThemedRect(colorPanel, "", 4),
-		container.NewBorder(nil, nil, in.calloutBar, nil,
-			container.New(layout.NewCustomPaddedLayout(6, 6, 10, 8),
-				container.New(layout.NewCustomPaddedVBoxLayout(2), in.calloutHead, in.calloutBody))),
+	// The comparison with the user's own resolver, open on the pane under
+	// a hairline: a dot in its tone by the difference, centered on the
+	// first line, and how sure it is under it, both lines from one edge.
+	in.callout = container.New(layout.NewCustomPaddedVBoxLayout(6),
+		padded(2, 0, 0, 0, newHairline(false)),
+		padded(2, 2, 0, 0, container.New(bulletLayout{first: in.calloutHead, gap: 8}, in.calloutDot,
+			container.New(layout.NewCustomPaddedVBoxLayout(2), in.calloutHead, in.calloutBody))),
 	)
 
-	header := container.New(layout.NewCustomPaddedVBoxLayout(4),
-		in.title,
-		container.NewBorder(nil, nil, nil, in.copyBtn, in.spec),
-		container.New(layout.NewCustomPaddedHBoxLayout(4), in.rank, in.proto, in.system),
+	header := container.New(layout.NewCustomPaddedVBoxLayout(2),
+		container.New(inlineFit(8), in.title, in.system),
+		// The address, centered on the Copy button's height beside it.
+		container.NewBorder(nil, nil, nil, in.copyBtn, container.New(vcenter{}, in.spec)),
+		in.meta,
 		in.state,
 	)
 
@@ -132,7 +131,8 @@ func newResolverInspector() *resolverInspector {
 	}
 	in.cells = make([][3]*themedText, len(inspectorStats))
 	for i, s := range inspectorStats {
-		grid.Add(newThemedText(s.name, colorTextSecondary, theme.SizeNameCaptionText, fyne.TextStyle{}))
+		// Each name sits on its figures' baseline.
+		grid.Add(newThemedText(s.name, colorTextSecondary, theme.SizeNameCaptionText, fyne.TextStyle{}).onLine(theme.SizeNameText))
 		for k := range in.cells[i] {
 			c := monoText("—", theme.ColorNameForeground, theme.SizeNameText)
 			c.SetAlignment(fyne.TextAlignTrailing)
@@ -141,7 +141,7 @@ func newResolverInspector() *resolverInspector {
 		}
 	}
 
-	in.content = container.New(layout.NewCustomPaddedVBoxLayout(7),
+	in.content = container.New(layout.NewCustomPaddedVBoxLayout(6),
 		header,
 		in.callout,
 		section("RTT samples", in.kinds),
@@ -150,22 +150,22 @@ func newResolverInspector() *resolverInspector {
 		section("Statistics", nil),
 		grid,
 		section("Checks", nil),
-		in.nx.root, in.rebind.root, in.sec.root, in.conn.root,
+		container.New(layout.NewCustomPaddedVBoxLayout(2), in.nx.root, in.rebind.root, in.sec.root, in.conn.root),
 	)
 	note := caption("Select a resolver in the chart or table to inspect it.")
 	note.seg.Style.Alignment = fyne.TextAlignCenter
 	in.empty = container.NewCenter(container.New(fixedWidth(inspectorW-48), note))
-	scroll := container.NewVScroll(container.New(layout.NewCustomPaddedLayout(10, 12, 14, 14), in.content))
+	scroll := container.NewVScroll(padded(10, 12, 16, 16, in.content))
 	in.root = container.New(fixedWidth(inspectorW), onFill(colorRail, container.NewStack(scroll, in.empty)))
 	in.show(nil, "")
 	return in
 }
 
-// section is a small uppercase heading over a hairline, with an optional
-// control on the right.
+// section is a small heading over a hairline, with an optional control on
+// the right.
 func section(title string, control fyne.CanvasObject) fyne.CanvasObject {
 	row := container.NewBorder(nil, nil, container.NewCenter(sectionLabel(title)), control)
-	return container.New(layout.NewCustomPaddedVBoxLayout(6), newHairline(false), row)
+	return container.New(layout.NewCustomPaddedVBoxLayout(6), padded(2, 0, 0, 0, newHairline(false)), row)
 }
 
 // show inspects the resolver with key in v, or nothing.
@@ -195,16 +195,15 @@ func (in *resolverInspector) show(v *view, key string) {
 	}
 
 	in.title.SetText(row.title)
-	in.spec.SetText(row.key)
-	show(in.rank, row.rank > 0)
-	in.rank.set(fmt.Sprintf("#%d of %d", row.rank, v.measured), toneNeutral)
-	in.proto.set(res.Resolver.Protocol.Label(), toneNeutral)
 	show(in.system, res.Resolver.System)
-	state := stateText(row)
-	if res.Measured() {
-		state += " · " + percentText(res.Reliability()) + " answered"
+	in.spec.SetText(row.key)
+	in.meta.SetText(inspectorMeta(row, v.measured))
+	failed := row.rank == 0 && res.Status.State != bench.StatePending || res.Status.Sidelined
+	show(in.state, failed)
+	if failed {
+		in.state.seg.Style.ColorName = stateTone(row).ink()
+		in.state.SetText(stateText(row))
 	}
-	in.state.SetText(state)
 
 	d, ok := v.deltaVsBaseline(row)
 	show(in.callout, ok)
@@ -212,13 +211,13 @@ func (in *resolverInspector) show(v *view, key string) {
 		in.calloutHead.SetText(deltaText(d.ms) + " per lookup vs Your DNS")
 		switch {
 		case d.faster:
-			in.calloutBar.setFill(toneGood.color())
+			in.calloutDot.setFill(toneGood.color())
 			in.calloutBody.SetText("Faster, 95% confidence · p " + pRelation(d.p))
 		case d.slower:
-			in.calloutBar.setFill(toneWarn.color())
+			in.calloutDot.setFill(toneWarn.color())
 			in.calloutBody.SetText("Slower, 95% confidence · p " + pRelation(d.p))
 		default:
-			in.calloutBar.setFill(toneNeutral.color())
+			in.calloutDot.setFill(toneNeutral.color())
 			in.calloutBody.SetText("No significant difference · p " + pRelation(d.p))
 		}
 	}
@@ -244,15 +243,68 @@ func (in *resolverInspector) show(v *view, key string) {
 	}
 }
 
+// inspectorMeta sums up a resolver in one line: its rank, or its state
+// when unranked; its protocol; and how reliably it answered.
+func inspectorMeta(row *resolverRow, measured int) string {
+	parts := []string{fmt.Sprintf("#%d of %d", row.rank, measured)}
+	switch {
+	case row.res.Status.State == bench.StatePending:
+		parts[0] = "Not tested yet"
+	case row.rank == 0:
+		parts[0] = "Not measured"
+	}
+	parts = append(parts, row.res.Resolver.Protocol.Label())
+	if row.res.Measured() {
+		parts = append(parts, percentText(row.res.Reliability())+" answered")
+	}
+	return strings.Join(parts, " · ")
+}
+
+// setMode selects index i of kindModes (0 = All, 1..3 = single kind).
+func (in *resolverInspector) setMode(i int) { in.kinds.Select(i) }
+
 // setKind shows the samples of lookup kind k.
-func (in *resolverInspector) setKind(k bench.Kind) { in.kinds.Select(int(k)) }
+func (in *resolverInspector) setKind(k bench.Kind) { in.kinds.Select(int(k) + 1) }
 
 func (in *resolverInspector) refreshSamples() {
 	if in.row == nil {
 		return
 	}
-	t := in.row.res.Timing(in.kind)
-	in.spark.set(t.Samples, t.Median, t.P95, seriesColor(in.kind))
+	if in.mode == 0 {
+		// Draw .com, Uncached, then Cached so Cached sits cleanly on top.
+		var series []sparkSeries
+		var medians []string
+		for _, k := range []bench.Kind{bench.DotCom, bench.Uncached, bench.Cached} {
+			t := in.row.res.Timing(k)
+			if len(t.Samples) > 0 {
+				series = append(series, sparkSeries{
+					samples: t.Samples, median: t.Median, p95: t.P95, color: seriesColor(k),
+				})
+			}
+		}
+		for _, k := range bench.Kinds {
+			if t := in.row.res.Timing(k); t.N > 0 {
+				medians = append(medians, fmt.Sprintf("%.1f", t.Median))
+			}
+		}
+		in.spark.set(series)
+		note := "no samples yet"
+		if len(medians) > 0 {
+			note = "median " + strings.Join(medians, " · ") + " ms"
+		}
+		in.sparkNote.SetText(note)
+		return
+	}
+
+	k := bench.Kind(in.mode - 1)
+	t := in.row.res.Timing(k)
+	var series []sparkSeries
+	if len(t.Samples) > 0 {
+		series = []sparkSeries{{
+			samples: t.Samples, median: t.Median, p95: t.P95, color: seriesColor(k),
+		}}
+	}
+	in.spark.set(series)
 	note := "no samples yet"
 	if t.N > 0 {
 		note = fmt.Sprintf("median %.1f · p95 %.1f · %d %s", t.Median, t.P95, t.N, plural(t.N, "sample", "samples"))
@@ -266,19 +318,24 @@ func (in *resolverInspector) copySpec() {
 	}
 	fyne.CurrentApp().Clipboard().SetContent(in.row.key)
 	in.copyBtn.SetText("Copied")
-	in.copyBtn.SetIcon(theme.ConfirmIcon())
+	in.copyBtn.SetIcon(iconCheck)
 	if in.copyTimer != nil {
 		in.copyTimer.Stop()
 	}
+	in.copyGen++
+	gen := in.copyGen
 	// The timer's own goroutine only hands over to the UI goroutine, which
-	// owns every field read here.
-	in.copyTimer = time.AfterFunc(copiedFor, func() {
-		fyne.Do(func() {
-			if !in.closed {
-				in.resetCopy()
-			}
-		})
-	})
+	// owns every field read there.
+	in.copyTimer = time.AfterFunc(copiedFor, func() { fyne.Do(func() { in.endCopy(gen) }) })
+}
+
+// endCopy ends the Copied feedback that started as generation gen. A
+// timer can fire just as a newer Copy stops it, too late: its callback is
+// then stale, and must not end the newer feedback.
+func (in *resolverInspector) endCopy(gen uint64) {
+	if !in.closed && in.copyGen == gen {
+		in.resetCopy()
+	}
 }
 
 // close ends the Copy button's feedback for good, as the window closes.
@@ -289,14 +346,13 @@ func (in *resolverInspector) close() {
 
 // resetCopy ends the Copy button's feedback.
 func (in *resolverInspector) resetCopy() {
+	in.copyGen++
 	if in.copyTimer != nil {
 		in.copyTimer.Stop()
 		in.copyTimer = nil
 	}
-	if in.copyBtn.Text != "Copy" {
-		in.copyBtn.SetText("Copy")
-		in.copyBtn.SetIcon(theme.ContentCopyIcon())
-	}
+	in.copyBtn.SetText("Copy")
+	in.copyBtn.SetIcon(iconCopy)
 }
 
 // pRelation formats a p-value after "p": "< 0.0001" or "= 0.0123".
@@ -318,12 +374,11 @@ type checkRow struct {
 
 func newCheckRow(name string) *checkRow {
 	c := &checkRow{
-		pill:   newPill("", toneNeutral, fyne.TextStyle{Bold: true}),
-		detail: monoText("", colorTextMuted, theme.SizeNameCaptionText),
+		pill:   newPill("", toneNeutral),
+		detail: newThemedText("", colorTextMuted, theme.SizeNameCaptionText, fyne.TextStyle{}).truncating(),
 	}
 	label := container.New(fixedWidth(84), newThemedText(name, colorTextSecondary, theme.SizeNameCaptionText, fyne.TextStyle{}))
-	c.root = container.NewBorder(nil, nil, container.NewCenter(label), nil,
-		container.New(layout.NewCustomPaddedHBoxLayout(8), c.pill, container.NewCenter(c.detail)))
+	c.root = container.NewBorder(nil, nil, hbox(0, container.NewCenter(label), padded(0, 0, 0, 4, c.pill)), nil, c.detail)
 	return c
 }
 
@@ -401,24 +456,35 @@ func connCheck(c bench.Conn) (string, string, tone) {
 	return version, detail, toneNeutral
 }
 
-// sparkline plots round-trip times in the order they were taken, against
-// a dashed median line and a p95 line over a shaded tail band.
-type sparkline struct {
-	widget.BaseWidget
+// sparkSeries is one lookup kind's samples drawn in the sparkline.
+type sparkSeries struct {
 	samples     []float64
 	median, p95 float64
-	series      fyne.ThemeColorName
+	color       fyne.ThemeColorName
+}
+
+// sparkline plots round-trip times as smooth anti-aliased spline curves,
+// color-coded by lookup kind (Cached, Uncached, .com), open on the pane
+// with no frame. In multi-series mode all measured kinds flow together
+// across a shared scale with aligned focal nodes; in single-kind mode one
+// luminous wave sits over a vertical gradient wash, a dashed median line
+// and glowing dots at tail spikes past p95.
+type sparkline struct {
+	widget.BaseWidget
+	series []sparkSeries
+	rev    uint64
 }
 
 func newSparkline() *sparkline {
-	s := &sparkline{series: colorSeriesCached}
+	s := &sparkline{}
 	s.ExtendBaseWidget(s)
 	return s
 }
 
-// set plots samples, which the sparkline keeps and must not change.
-func (s *sparkline) set(samples []float64, median, p95 float64, series fyne.ThemeColorName) {
-	s.samples, s.median, s.p95, s.series = samples, median, p95, series
+// set plots series, whose sample slices the sparkline keeps read-only.
+func (s *sparkline) set(series []sparkSeries) {
+	s.series = series
+	s.rev++
 	s.Refresh()
 }
 
@@ -429,12 +495,16 @@ func (s *sparkline) CreateRenderer() fyne.WidgetRenderer {
 		t.Alignment = fyne.TextAlignTrailing
 		return t
 	}
+	plot := &canvas.Image{
+		FillMode:  canvas.ImageFillStretch,
+		ScaleMode: canvas.ImageScaleSmooth,
+	}
 	return &sparklineRenderer{
 		s:     s,
-		frame: canvas.NewRectangle(color.Transparent),
-		band:  canvas.NewRectangle(color.Transparent),
-		dot:   canvas.NewCircle(color.Transparent),
-		p95:   canvas.NewLine(color.Transparent),
+		guide: newRect(),
+		mid:   newRect(),
+		base:  newRect(),
+		plot:  plot,
 		hi:    text(),
 		lo:    text(),
 		none:  canvas.NewText("No samples yet", color.Transparent),
@@ -443,21 +513,29 @@ func (s *sparkline) CreateRenderer() fyne.WidgetRenderer {
 
 // Sparkline metrics.
 const (
-	sparkH      = 76
-	sparkGutter = 40 // room for the axis labels
-	sparkPad    = 6
-	sparkDash   = 3
+	sparkH        = 78
+	sparkGutter   = 40 // room for the axis labels
+	sparkLabelGap = 8  // between the labels and the plot
+	sparkScale    = 2  // 2x supersampling for crisp anti-aliased curves
+	sparkMinPlot  = 8  // least plot width or height before drawing
+	sparkMaxKnots = 16 // smooth control points along the wave
+	sparkPadY     = 8  // top/bottom raster inset (in 2x pixels) so dots never clip
 )
 
+type sparkRenderKey struct {
+	pw, ph int
+	dark   bool
+	rev    uint64
+}
+
 type sparklineRenderer struct {
-	s            *sparkline
-	frame, band  *canvas.Rectangle // band shades the tail above p95
-	trace        []*canvas.Line    // one segment between each pair of samples
-	dashes       []*canvas.Line    // the median line
-	dot          *canvas.Circle    // a lone sample
-	p95          *canvas.Line
-	hi, lo, none *canvas.Text
-	objects      []fyne.CanvasObject
+	s                *sparkline
+	guide, mid, base *canvas.Rectangle // horizontal guides at max, mid, min
+	plot             *canvas.Image
+	buf              *image.NRGBA
+	key              sparkRenderKey
+	hi, lo, none     *canvas.Text
+	objects          []fyne.CanvasObject
 }
 
 func (r *sparklineRenderer) MinSize() fyne.Size           { return fyne.NewSize(0, sparkH) }
@@ -471,90 +549,393 @@ func (r *sparklineRenderer) Refresh() {
 func (r *sparklineRenderer) Layout(size fyne.Size) {
 	s := r.s
 	th := s.Theme()
-	r.frame.FillColor = themeColor(th, colorSurface)
-	r.frame.StrokeColor, r.frame.StrokeWidth = themeColor(th, colorBorder), 1
-	r.frame.CornerRadius = 4
-	r.frame.Resize(size)
-	r.objects = append(r.objects[:0], r.frame)
-
+	clear(r.objects) // so what is no longer drawn is not kept
+	r.objects = r.objects[:0]
 	muted := themeColor(th, colorTextMuted)
 	small := th.Size(theme.SizeNameCaptionText)
-	n := len(s.samples)
-	if size.Width <= sparkGutter+sparkPad {
-		return // not laid out yet
+	labelH := fyne.MeasureText("0", small, fyne.TextStyle{Monospace: true}).Height
+	inset := float32(math.Ceil(float64(labelH) / 2))
+	x0, x1 := float32(sparkGutter), size.Width
+	y0, y1 := inset, float32(math.Floor(float64(size.Height-inset)))
+
+	hasSamples := false
+	for _, ser := range s.series {
+		if len(ser.samples) > 0 {
+			hasSamples = true
+			break
+		}
 	}
-	if n == 0 {
-		r.none.Color, r.none.TextSize = muted, small
-		ts := r.none.MinSize()
-		r.none.Move(fyne.NewPos((size.Width-ts.Width)/2, (size.Height-ts.Height)/2))
-		r.none.Resize(ts)
-		r.objects = append(r.objects, r.none)
+	if !hasSamples || x1-x0 < sparkMinPlot || y1-y0 < sparkMinPlot {
+		r.buf = nil
+		r.plot.Image = nil
+		r.key = sparkRenderKey{}
+		if !hasSamples {
+			r.none.Color, r.none.TextSize = muted, small
+			ts := r.none.MinSize()
+			r.none.Move(fyne.NewPos((size.Width-ts.Width)/2, (size.Height-ts.Height)/2))
+			r.none.Resize(ts)
+			r.objects = append(r.objects, r.none)
+		}
 		return
 	}
 
-	lo, hi := s.samples[0], s.samples[0]
-	for _, v := range s.samples {
-		lo, hi = min(lo, v), max(hi, v)
+	lo, hi := math.Inf(1), math.Inf(-1)
+	for _, ser := range s.series {
+		for _, v := range ser.samples {
+			lo, hi = min(lo, v), max(hi, v)
+		}
 	}
 	if hi-lo < 0.1 {
 		lo, hi = lo-0.05, hi+0.05
 	}
-	x0, x1 := float32(sparkGutter), size.Width-sparkPad
-	y0, y1 := float32(sparkPad), size.Height-sparkPad
-	y := func(v float64) float32 { return clamp(y1-float32((v-lo)/(hi-lo))*(y1-y0), y0, y1) }
 
-	labelH := fyne.MeasureText("0", small, fyne.TextStyle{Monospace: true}).Height
+	// Open horizontal guides: top, midpoint and baseline on whole pixels.
+	gridCol := themeColor(th, colorGrid)
+	r.guide.FillColor = gridCol
+	r.guide.Move(fyne.NewPos(x0, y0))
+	r.guide.Resize(fyne.NewSize(x1-x0, 1))
+	midY := float32(math.Floor(float64((y0 + y1) / 2)))
+	r.mid.FillColor = gridCol
+	r.mid.Move(fyne.NewPos(x0, midY))
+	r.mid.Resize(fyne.NewSize(x1-x0, 1))
+	r.base.FillColor = themeColor(th, colorAxis)
+	r.base.Move(fyne.NewPos(x0, y1))
+	r.base.Resize(fyne.NewSize(x1-x0, 1))
+	r.objects = append(r.objects, r.guide, r.mid, r.base)
+
+	// Rasterize the smooth curves at 2x resolution, reusing the buffer when
+	// dimensions match and skipping work when size, theme and data are unchanged.
+	padLogical := float32(sparkPadY) / sparkScale
+	plotY := y0 - padLogical
+	plotH := (y1 - y0) + 2*padLogical
+	plotW := x1 - x0
+	pw := max(int(math.Ceil(float64(plotW)))*sparkScale, 2)
+	ph := max(int(math.Ceil(float64(plotH)))*sparkScale, 2)
+	dark := isDark(th)
+	key := sparkRenderKey{pw: pw, ph: ph, dark: dark, rev: s.rev}
+	if r.buf == nil || r.key != key {
+		if r.buf == nil || r.buf.Rect.Dx() != pw || r.buf.Rect.Dy() != ph {
+			r.buf = image.NewNRGBA(image.Rect(0, 0, pw, ph))
+			r.plot.Image = r.buf
+		} else {
+			clear(r.buf.Pix)
+		}
+		renderSparkImage(r.buf, s.series, lo, hi, th, dark)
+		r.key = key
+		r.plot.Refresh()
+	}
+	r.plot.Move(fyne.NewPos(x0, plotY))
+	r.plot.Resize(fyne.NewSize(plotW, plotH))
+	r.objects = append(r.objects, r.plot)
+
 	for _, l := range []struct {
-		t   *canvas.Text
-		v   float64
-		top float32
-	}{{r.hi, hi, y0 - 2}, {r.lo, lo, y1 - labelH + 2}} {
+		t  *canvas.Text
+		v  float64
+		cy float32
+	}{{r.hi, hi, y0 + 0.5}, {r.lo, lo, y1 + 0.5}} {
 		l.t.Text = strconv.FormatFloat(l.v, 'f', 1, 64)
 		l.t.Color, l.t.TextSize = muted, small
-		l.t.Move(fyne.NewPos(0, l.top))
-		l.t.Resize(fyne.NewSize(sparkGutter-6, labelH))
+		l.t.Move(fyne.NewPos(0, l.cy-labelH/2))
+		l.t.Resize(fyne.NewSize(sparkGutter-sparkLabelGap, labelH))
 		r.objects = append(r.objects, l.t)
 	}
+}
 
-	// The tail band and p95 line, then the dashed median, under the trace.
-	series := themeColor(th, s.series)
-	py := y(s.p95)
-	r.band.FillColor = withAlpha(series, 0x16)
-	r.band.Move(fyne.NewPos(x0, y0))
-	r.band.Resize(fyne.NewSize(x1-x0, py-y0))
-	r.p95.StrokeColor, r.p95.StrokeWidth = withAlpha(series, 0x66), 1
-	r.p95.Position1, r.p95.Position2 = fyne.NewPos(x0, py), fyne.NewPos(x1, py)
-	r.objects = append(r.objects, r.band, r.p95)
-	my := y(s.median)
-	ink := withAlpha(themeColor(th, theme.ColorNameForeground), 0x80)
-	nd := int((x1-x0)/(2*sparkDash)) + 1
-	for len(r.dashes) < nd {
-		r.dashes = append(r.dashes, canvas.NewLine(color.Transparent))
-	}
-	for i, d := range r.dashes[:nd] {
-		dx := x0 + float32(i*2*sparkDash)
-		d.StrokeColor, d.StrokeWidth = ink, 1
-		d.Position1, d.Position2 = fyne.NewPos(dx, my), fyne.NewPos(min(dx+sparkDash, x1), my)
-		r.objects = append(r.objects, d)
-	}
-
-	if n == 1 {
-		r.dot.FillColor = series
-		r.dot.Move(fyne.NewPos((x0+x1)/2-2.5, y(s.samples[0])-2.5))
-		r.dot.Resize(fyne.NewSize(5, 5))
-		r.objects = append(r.objects, r.dot)
+// renderSparkImage draws smooth anti-aliased color-coded spline waves into buf.
+func renderSparkImage(buf *image.NRGBA, series []sparkSeries, lo, hi float64, th fyne.Theme, dark bool) {
+	pw, ph := buf.Rect.Dx(), buf.Rect.Dy()
+	padY := float64(sparkPadY)
+	spanY := float64(ph) - 2*padY
+	if spanY < 2 || pw < 2 {
 		return
 	}
-	for len(r.trace) < n-1 {
-		r.trace = append(r.trace, canvas.NewLine(color.Transparent))
+	mapY := func(v float64) float64 {
+		t := (v - lo) / (hi - lo)
+		return min(max(padY+(1-t)*spanY, padY), float64(ph)-padY)
 	}
-	step := (x1 - x0) / float32(n-1)
-	prev := fyne.NewPos(x0, y(s.samples[0]))
-	for i, l := range r.trace[:n-1] {
-		next := fyne.NewPos(x0+float32(i+1)*step, y(s.samples[i+1]))
-		l.StrokeColor, l.StrokeWidth = series, 1.25
-		l.Position1, l.Position2 = prev, next
-		r.objects = append(r.objects, l)
-		prev = next
+	toNRGBA := func(c color.Color) color.NRGBA {
+		return color.NRGBAModel.Convert(c).(color.NRGBA)
 	}
+	fg := toNRGBA(themeColor(th, theme.ColorNameForeground))
+	bg := toNRGBA(themeColor(th, colorRail))
+
+	// In single-kind mode, draw a quiet dashed median line across the plot.
+	if len(series) == 1 && len(series[0].samples) > 1 {
+		my := int(math.Round(mapY(series[0].median)))
+		for x := 0; x < pw; x++ {
+			if (x/6)%2 == 0 {
+				blendPixel(buf, x, my, fg, 0x38/255.0)
+				blendPixel(buf, x, my+1, fg, 0x1E/255.0)
+			}
+		}
+	}
+
+	curves := make([][]float64, len(series))
+	colors := make([]color.NRGBA, len(series))
+	for i, ser := range series {
+		col := toNRGBA(themeColor(th, ser.color))
+		colors[i] = col
+		if len(ser.samples) == 0 {
+			continue
+		}
+		if len(ser.samples) == 1 {
+			drawGlowDot(buf, float64(pw)/2, mapY(ser.samples[0]), col, bg, dark)
+			continue
+		}
+		knots := sampleKnots(ser.samples, ser.median, ser.p95)
+		ys := evalSpline(knots, pw, mapY)
+		curves[i] = ys
+
+		// Translucent gradient wash under the wave.
+		topAlpha := 0.20
+		depth := float64(ph) - padY
+		if len(series) > 1 {
+			topAlpha = 0.11
+			if !dark {
+				topAlpha = 0.08
+			}
+		} else if !dark {
+			topAlpha = 0.14
+		}
+		for x := 0; x < pw; x++ {
+			cy := ys[x]
+			yStart := int(math.Floor(cy))
+			yEnd := int(math.Ceil(depth))
+			maxDrop := depth - cy
+			if len(series) > 1 {
+				maxDrop = min(maxDrop, spanY*0.42)
+				yEnd = min(yEnd, int(math.Ceil(cy+maxDrop)))
+			}
+			if maxDrop < 1 {
+				continue
+			}
+			for py := max(yStart, 0); py < min(yEnd, ph); py++ {
+				if float64(py) < cy {
+					continue
+				}
+				t := (float64(py) - cy) / maxDrop
+				if t >= 1 {
+					break
+				}
+				a := topAlpha * math.Pow(1-t, 1.65)
+				blendPixel(buf, x, py, col, a)
+			}
+		}
+
+		// Soft luminous optical glow behind the curve in dark mode.
+		if dark {
+			strokeSpline(buf, ys, col, 4.4, 0.22, true)
+		}
+		// Crisp anti-aliased spline stroke.
+		strokeSpline(buf, ys, col, 1.65, 1.0, false)
+	}
+
+	// Focal anchor: draw a subtle vertical hairline at the peak crest of
+	// the focal wave with aligned luminous dots sitting directly on each
+	// curve (echoing Lunor's highlighted vertical slice, with no floating
+	// detached dots).
+	if len(series) > 1 {
+		fx := focalColumn(curves[len(curves)-1], pw)
+		for py := int(padY); py <= ph-int(padY); py++ {
+			blendPixel(buf, fx, py, fg, 0x26/255.0)
+			blendPixel(buf, fx+1, py, fg, 0x12/255.0)
+		}
+		for i, ys := range curves {
+			if len(ys) == pw {
+				drawGlowDot(buf, float64(fx), ys[fx], colors[i], bg, dark)
+			}
+		}
+		return
+	}
+	if len(series) == 1 && len(curves[0]) == pw {
+		fx := focalColumn(curves[0], pw)
+		for py := int(padY); py <= ph-int(padY); py++ {
+			blendPixel(buf, fx, py, fg, 0x24/255.0)
+			blendPixel(buf, fx+1, py, fg, 0x10/255.0)
+		}
+		drawGlowDot(buf, float64(fx), curves[0][fx], colors[0], bg, dark)
+	}
+}
+
+// sampleKnots reduces raw RTT samples into at most sparkMaxKnots smooth,
+// spike-preserving control points for Catmull-Rom interpolation.
+func sampleKnots(samples []float64, median, p95 float64) []float64 {
+	n := len(samples)
+	var pts []float64
+	if n <= sparkMaxKnots {
+		pts = make([]float64, n)
+		copy(pts, samples)
+	} else {
+		pts = make([]float64, sparkMaxKnots)
+		for i := range sparkMaxKnots {
+			a := i * n / sparkMaxKnots
+			b := max((i+1)*n/sparkMaxKnots, a+1)
+			sum := 0.0
+			ext := samples[a]
+			extDist := math.Abs(ext - median)
+			for _, v := range samples[a:b] {
+				sum += v
+				if d := math.Abs(v - median); d > extDist {
+					ext, extDist = v, d
+				}
+			}
+			mean := sum / float64(b-a)
+			// Weight bins with tail spikes higher so peaks swell honestly.
+			wExt := 0.40
+			if p95 > 0 && ext > p95 {
+				wExt = 0.72
+			}
+			pts[i] = (1-wExt)*mean + wExt*ext
+		}
+	}
+	if len(pts) >= 4 {
+		sm := make([]float64, len(pts))
+		sm[0], sm[len(pts)-1] = pts[0], pts[len(pts)-1]
+		for i := 1; i < len(pts)-1; i++ {
+			sm[i] = 0.14*pts[i-1] + 0.72*pts[i] + 0.14*pts[i+1]
+		}
+		pts = sm
+	}
+	return pts
+}
+
+// evalSpline samples a clamped Catmull-Rom spline through knots across pw pixels.
+func evalSpline(knots []float64, pw int, mapY func(float64) float64) []float64 {
+	ys := make([]float64, pw)
+	m := len(knots)
+	kLo, kHi := knots[0], knots[0]
+	for _, v := range knots {
+		kLo, kHi = min(kLo, v), max(kHi, v)
+	}
+	for x := range pw {
+		u := float64(x) * float64(m-1) / float64(max(pw-1, 1))
+		i := min(int(math.Floor(u)), m-2)
+		t := u - float64(i)
+		p0 := knots[max(i-1, 0)]
+		p1 := knots[i]
+		p2 := knots[min(i+1, m-1)]
+		p3 := knots[min(i+2, m-1)]
+		t2 := t * t
+		t3 := t2 * t
+		v := 0.5 * ((2 * p1) +
+			(-p0+p2)*t +
+			(2*p0-5*p1+4*p2-p3)*t2 +
+			(-p0+3*p1-3*p2+p3)*t3)
+		// Clamp overshoot to the knots' own range so splines stay honest.
+		v = min(max(v, kLo), kHi)
+		ys[x] = mapY(v)
+	}
+	return ys
+}
+
+// strokeSpline draws an anti-aliased curve along ys using exact perpendicular
+// distance to each local tangent. When glow is true, opacity falls off smoothly
+// from center to halfW.
+func strokeSpline(buf *image.NRGBA, ys []float64, col color.NRGBA, halfW, strength float64, glow bool) {
+	pw, ph := buf.Rect.Dx(), buf.Rect.Dy()
+	for x := range pw {
+		cy := ys[x]
+		dy := 0.5 * (ys[min(x+1, pw-1)] - ys[max(x-1, 0)])
+		sec := math.Hypot(1, dy)
+		invSec := 1 / sec
+		reach := halfW*sec + 1.5
+		y0 := max(int(math.Floor(cy-reach)), 0)
+		y1 := min(int(math.Ceil(cy+reach)), ph-1)
+		for py := y0; py <= y1; py++ {
+			dist := math.Abs(float64(py)-cy) * invSec
+			var cov float64
+			if glow {
+				if dist >= halfW {
+					continue
+				}
+				u := 1 - dist/halfW
+				cov = u * u * strength
+			} else {
+				cov = min(max(halfW+0.5-dist, 0), 1) * strength
+			}
+			if cov > 0 {
+				blendPixel(buf, x, py, col, cov)
+			}
+		}
+	}
+}
+
+// focalColumn picks the peak crest (lowest screen Y) inside the plot's
+// safe inner margin for the aligned focal hairline and node dots.
+func focalColumn(ys []float64, pw int) int {
+	if len(ys) < pw || pw < 4 {
+		return pw / 2
+	}
+	margin := max(pw/7, 12)
+	if 2*margin >= pw {
+		return pw / 2
+	}
+	best := margin
+	for x := margin + 1; x < pw-margin; x++ {
+		if ys[x] < ys[best] {
+			best = x
+		}
+	}
+	return best
+}
+
+// drawGlowDot draws a crisp anti-aliased luminous dot centered at (cx, cy).
+func drawGlowDot(buf *image.NRGBA, cx, cy float64, col, bg color.NRGBA, dark bool) {
+	pw, ph := buf.Rect.Dx(), buf.Rect.Dy()
+	outer := 6.6
+	if dark {
+		outer = 10.5
+	}
+	x0 := max(int(math.Floor(cx-outer-1)), 0)
+	x1 := min(int(math.Ceil(cx+outer+1)), pw-1)
+	y0 := max(int(math.Floor(cy-outer-1)), 0)
+	y1 := min(int(math.Ceil(cy+outer+1)), ph-1)
+	for py := y0; py <= y1; py++ {
+		for px := x0; px <= x1; px++ {
+			d := math.Hypot(float64(px)-cx, float64(py)-cy)
+			if dark && d < outer {
+				u := 1 - d/outer
+				blendPixel(buf, px, py, col, u*u*0.32)
+			}
+			// Crisp surface halo ring separating the bead from the wave.
+			if d < 6.4 {
+				cov := min(max(6.4-d, 0), 1)
+				blendPixel(buf, px, py, bg, cov*0.92)
+			}
+			// Crisp luminous core bead.
+			if d < 4.7 {
+				cov := min(max(4.7-d, 0), 1)
+				blendPixel(buf, px, py, col, cov)
+			}
+		}
+	}
+}
+
+// blendPixel composites col at opacity alpha over buf[x,y] using Porter-Duff SrcOver.
+func blendPixel(buf *image.NRGBA, x, y int, c color.NRGBA, alpha float64) {
+	if alpha <= 0 || x < 0 || y < 0 || x >= buf.Rect.Dx() || y >= buf.Rect.Dy() {
+		return
+	}
+	sa := min(alpha, 1) * float64(c.A) / 255
+	if sa <= 0 {
+		return
+	}
+	off := buf.PixOffset(x, y)
+	da := float64(buf.Pix[off+3]) / 255
+	oa := sa + da*(1-sa)
+	if oa <= 0 {
+		return
+	}
+	if da == 0 {
+		buf.Pix[off] = c.R
+		buf.Pix[off+1] = c.G
+		buf.Pix[off+2] = c.B
+		buf.Pix[off+3] = uint8(min(oa*255+0.5, 255))
+		return
+	}
+	inv := 1 - sa
+	buf.Pix[off] = uint8(min((float64(c.R)*sa+float64(buf.Pix[off])*da*inv)/oa+0.5, 255))
+	buf.Pix[off+1] = uint8(min((float64(c.G)*sa+float64(buf.Pix[off+1])*da*inv)/oa+0.5, 255))
+	buf.Pix[off+2] = uint8(min((float64(c.B)*sa+float64(buf.Pix[off+2])*da*inv)/oa+0.5, 255))
+	buf.Pix[off+3] = uint8(min(oa*255+0.5, 255))
 }

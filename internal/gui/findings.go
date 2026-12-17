@@ -18,22 +18,23 @@ const (
 	findingsMaxW  = 860 // the widest the report runs, for readable lines
 	findingsPadX  = 24
 	findingsPadY  = 18
-	findingsPillW = 112 // the severity column, wide enough for any pill
+	findingsPillW = 104 // the severity column, wide enough for any pill
 )
 
 // fasterWidths are the widths of the faster-resolvers table's columns
 // after the first, which takes the rest: protocol, cached mean, saving,
 // p-value and the Copy button.
-var fasterWidths = []float32{64, 88, 88, 92, 96}
+var fasterWidths = []float32{72, 88, 88, 92, 92}
 
 // findingsView is the Benchmark workspace's Findings: what a finished run
 // means, in plain words, as a short report.
 type findingsView struct {
 	root    fyne.CanvasObject
 	content *fyne.Container
-	copied  *widget.Button // the Copy button saying "Copied", if any
-	timer   *time.Timer    // ends the Copied feedback
-	closed  bool           // the window has closed; no feedback may outlive it
+	copied  *uiButton   // the Copy button saying "Copied", if any
+	timer   *time.Timer // ends the Copied feedback
+	copyGen uint64      // counts each start and end of the Copied feedback
+	closed  bool        // the window has closed; no feedback may outlive it
 }
 
 func newFindingsView() *findingsView {
@@ -49,14 +50,14 @@ func newFindingsView() *findingsView {
 func (f *findingsView) set(v *view) {
 	f.resetCopy()
 	f.content.RemoveAll()
-	title := newThemedText("Findings", theme.ColorNameForeground, theme.SizeNameSubHeadingText, fyne.TextStyle{Bold: true})
+	heading := title("Findings")
 	switch {
 	case v == nil:
-		f.content.Add(title)
+		f.content.Add(heading)
 		f.content.Add(caption("Run a benchmark, or open a saved run from History, to see what it found."))
 		return
 	case v.live:
-		f.content.Add(title)
+		f.content.Add(heading)
 		f.content.Add(caption("The findings are drawn when the run finishes, from all of its measurements."))
 		return
 	}
@@ -70,11 +71,10 @@ func (f *findingsView) set(v *view) {
 	meta := newSecondaryText(fmt.Sprintf("Run of %s · %d %s · %d %s · DNSSEC %s",
 		runTitle(res.Started), n, plural(n, "resolver", "resolvers"), rounds, plural(rounds, "round", "rounds"), dnssec),
 		theme.SizeNameCaptionText)
-	meta.seg.Style.TextStyle.Monospace = true
 	meta.seg.Style.Alignment = fyne.TextAlignTrailing
 	meta.Truncation = fyne.TextTruncateEllipsis
-	f.content.Add(container.NewBorder(nil, nil, title, nil, meta))
-	f.content.Add(spacer(10))
+	f.content.Add(container.NewBorder(nil, nil, heading, nil, meta))
+	f.content.Add(spacer(12))
 	f.content.Add(newHairline(false))
 	for _, fd := range v.doc.Analysis.Findings {
 		f.content.Add(findingItem(fd))
@@ -84,7 +84,8 @@ func (f *findingsView) set(v *view) {
 	if faster := v.doc.Analysis.Faster; len(faster) > 0 {
 		f.content.Add(spacer(28))
 		f.content.Add(container.NewBorder(nil, nil,
-			sectionLabel("Faster than your DNS"), monoText("Welch's t-test · 95% confidence", colorTextMuted, theme.SizeNameCaptionText)))
+			sectionLabel("Faster than your DNS"),
+			newThemedText("Welch's t-test · 95% confidence", colorTextMuted, theme.SizeNameCaptionText, fyne.TextStyle{})))
 		f.content.Add(spacer(8))
 		f.content.Add(f.fasterTable(v, faster))
 	}
@@ -93,47 +94,38 @@ func (f *findingsView) set(v *view) {
 	f.content.Add(caption("Cached lookups are what most browsing feels like. Differences of a few milliseconds are measurable but rarely noticeable; reliability, privacy and filtering may matter more when choosing a resolver."))
 }
 
-// findingItem is one finding: an accent bar and a pill in its severity's
-// tone, beside the finding in words.
+// findingItem is one finding: a pill naming its severity, beside the
+// finding in words.
 func findingItem(fd analysis.Finding) fyne.CanvasObject {
-	t := severityTone(fd.Severity)
-	bar := newThemedRect(t.color(), "", 0)
-	bar.min = fyne.NewSize(accentW, 0)
-	pill := newPill(severityLabel(fd.Severity), t, fyne.TextStyle{Bold: true})
+	pill := newPill(severityLabel(fd.Severity), severityTone(fd.Severity))
 	text := widget.NewRichText(&widget.TextSegment{Text: fd.Text, Style: widget.RichTextStyleInline})
 	text.Wrapping = fyne.TextWrapWord
 	// The pill sits on the text's first line, inside the text's padding.
-	pillBox := container.New(layout.NewCustomPaddedLayout(7, 0, 12, 0), container.NewVBox(pill))
-	lead := container.NewHBox(bar, container.New(fixedWidth(findingsPillW), pillBox))
-	return container.New(layout.NewCustomPaddedLayout(6, 6, 0, 0), container.NewBorder(nil, nil, lead, nil, text))
+	lead := container.New(fixedWidth(findingsPillW), padded(8, 0, 0, 0, container.NewVBox(pill)))
+	return padded(8, 8, 0, 0, container.NewBorder(nil, nil, lead, nil, text))
 }
 
-// severityLabel names a finding's severity, in capitals for its pill.
+// severityLabel names a finding's severity, for its pill.
 func severityLabel(s analysis.Severity) string {
 	switch s {
 	case analysis.Good:
-		return "OPTIMAL"
+		return "Optimal"
 	case analysis.Warn:
-		return "WORTH A LOOK"
+		return "Worth a look"
 	case analysis.Bad:
-		return "PROBLEM"
+		return "Problem"
 	}
-	return "NOTE"
+	return "Note"
 }
 
 // fasterTable lists the resolvers faster than the user's own, each with a
 // button that copies its address.
 func (f *findingsView) fasterTable(v *view, faster []analysis.Comparison) fyne.CanvasObject {
 	cols := columnsLayout(fasterWidths)
-	head := func(s string, align fyne.TextAlign) *themedText {
-		t := newThemedText(s, colorTextMuted, theme.SizeNameCaptionText, fyne.TextStyle{Bold: true})
-		t.SetAlignment(align)
-		return t
-	}
 	trailing := fyne.TextAlignTrailing
 	table := container.New(layout.NewCustomPaddedVBoxLayout(0),
-		container.New(cols, head("RESOLVER", fyne.TextAlignLeading), head("PROTO", fyne.TextAlignLeading),
-			head("CACHED", trailing), head("SAVING", trailing), head("P-VALUE", trailing), layout.NewSpacer()),
+		container.New(cols, columnHead("Resolver", fyne.TextAlignLeading), columnHead("Protocol", fyne.TextAlignLeading),
+			columnHead("Cached", trailing), columnHead("Saving", trailing), columnHead("p-value", trailing), layout.NewSpacer()),
 		spacer(6), newHairline(false))
 	for _, c := range faster {
 		row := v.rowAt(c.Index)
@@ -145,16 +137,15 @@ func (f *findingsView) fasterTable(v *view, faster []analysis.Comparison) fyne.C
 			t.SetAlignment(trailing)
 			return t
 		}
-		var copyBtn *widget.Button
-		copyBtn = widget.NewButtonWithIcon("Copy", theme.ContentCopyIcon(), func() { f.copySpec(copyBtn, row.key) })
-		copyBtn.Importance = widget.LowImportance
-		table.Add(container.New(cols,
-			newThemedText(row.title, theme.ColorNameForeground, theme.SizeNameText, fyne.TextStyle{}),
-			monoText(row.res.Resolver.Protocol.Label(), colorTextSecondary, theme.SizeNameText),
+		var copyBtn *uiButton
+		copyBtn = newCopyButton(func() { f.copySpec(copyBtn, row.key) })
+		table.Add(padded(3, 3, 0, 0, container.New(cols,
+			newThemedText(row.title, theme.ColorNameForeground, theme.SizeNameText, fyne.TextStyle{}).truncating(),
+			newThemedText(row.res.Resolver.Protocol.Label(), colorTextSecondary, theme.SizeNameText, fyne.TextStyle{}),
 			num(msText(row.res.Cached.Mean), theme.ColorNameForeground),
-			num(msText(c.Saving), toneGood.color()),
+			num(msText(c.Saving), toneGood.ink()),
 			num(pText(c.P), colorTextSecondary),
-			container.NewHBox(layout.NewSpacer(), copyBtn)))
+			hbox(0, layout.NewSpacer(), copyBtn))))
 		table.Add(newHairline(false))
 	}
 	return table
@@ -162,21 +153,26 @@ func (f *findingsView) fasterTable(v *view, faster []analysis.Comparison) fyne.C
 
 // copySpec copies a resolver's address, and says so on its button for a
 // moment.
-func (f *findingsView) copySpec(b *widget.Button, spec string) {
+func (f *findingsView) copySpec(b *uiButton, spec string) {
 	fyne.CurrentApp().Clipboard().SetContent(spec)
 	f.resetCopy()
 	b.SetText("Copied")
-	b.SetIcon(theme.ConfirmIcon())
+	b.SetIcon(iconCheck)
 	f.copied = b
+	f.copyGen++
+	gen := f.copyGen
 	// The timer's own goroutine only hands over to the UI goroutine, which
-	// owns every field read here.
-	f.timer = time.AfterFunc(copiedFor, func() {
-		fyne.Do(func() {
-			if !f.closed {
-				f.resetCopy()
-			}
-		})
-	})
+	// owns every field read there.
+	f.timer = time.AfterFunc(copiedFor, func() { fyne.Do(func() { f.endCopy(gen) }) })
+}
+
+// endCopy ends the Copied feedback that started as generation gen. A
+// timer can fire just as a newer Copy stops it, too late: its callback is
+// then stale, and must not end the newer feedback.
+func (f *findingsView) endCopy(gen uint64) {
+	if !f.closed && f.copyGen == gen {
+		f.resetCopy()
+	}
 }
 
 // close ends any Copied feedback for good, as the window closes.
@@ -187,13 +183,14 @@ func (f *findingsView) close() {
 
 // resetCopy ends any Copied feedback.
 func (f *findingsView) resetCopy() {
+	f.copyGen++
 	if f.timer != nil {
 		f.timer.Stop()
 		f.timer = nil
 	}
 	if f.copied != nil {
 		f.copied.SetText("Copy")
-		f.copied.SetIcon(theme.ContentCopyIcon())
+		f.copied.SetIcon(iconCopy)
 		f.copied = nil
 	}
 }
@@ -208,9 +205,9 @@ func (readableLayout) MinSize(objs []fyne.CanvasObject) fyne.Size {
 }
 
 func (readableLayout) Layout(objs []fyne.CanvasObject, size fyne.Size) {
-	w := min(size.Width-2*findingsPadX, findingsMaxW)
+	w := max(min(size.Width-2*findingsPadX, findingsMaxW), 0)
 	objs[0].Move(fyne.NewPos(findingsPadX, findingsPadY))
-	objs[0].Resize(fyne.NewSize(w, size.Height-2*findingsPadY))
+	objs[0].Resize(fyne.NewSize(w, max(size.Height-2*findingsPadY, 0)))
 }
 
 // columnsLayout lays out a table row: the first object takes the width

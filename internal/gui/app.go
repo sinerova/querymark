@@ -13,12 +13,11 @@ import (
 	"time"
 
 	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/dialog"
 	"fyne.io/fyne/v2/driver/desktop"
-	"fyne.io/fyne/v2/layout"
 	"fyne.io/fyne/v2/theme"
-	"fyne.io/fyne/v2/widget"
 
 	"github.com/sinerova/querymark/internal/bench"
 	"github.com/sinerova/querymark/internal/history"
@@ -26,15 +25,37 @@ import (
 	"github.com/sinerova/querymark/internal/resolver"
 )
 
-// Workspaces, in rail order.
+// Pages, in tab order. Chart, Table and Findings are three views of the
+// run on show, in the Benchmark workspace; Resolvers and History are
+// workspaces of their own.
 const (
-	pageBenchmark = iota
+	pageChart = iota
+	pageTable
+	pageFindings
 	pageResolvers
 	pageHistory
 )
 
-// railW is the width of the navigation rail.
-const railW = 180
+// pageNames are the header's tabs, by page.
+var pageNames = []string{"Chart", "Table", "Findings", "Resolvers", "History"}
+
+// Workspaces, the panes the pages are shown in.
+const (
+	wsBenchmark = iota
+	wsResolvers
+	wsHistory
+)
+
+// workspaceOf is the workspace that shows page.
+func workspaceOf(page int) int {
+	switch page {
+	case pageResolvers:
+		return wsResolvers
+	case pageHistory:
+		return wsHistory
+	}
+	return wsBenchmark
+}
 
 // liveRefresh is how often a running benchmark's views are refreshed.
 const liveRefresh = 250 * time.Millisecond
@@ -47,13 +68,13 @@ type ui struct {
 	settings settings
 	catalog  *catalog
 
-	rail      *rail
-	bench     *benchmarkView
-	resolvers *resolversView
-	history   *historyView
-	pages     []fyne.CanvasObject
-	page      int
-	shortcuts map[string]func() // the window's shortcuts' actions, by shortcut name
+	header     *headerBar
+	bench      *benchmarkView
+	resolvers  *resolversView
+	history    *historyView
+	workspaces []fyne.CanvasObject
+	page       int
+	shortcuts  map[string]func() // the window's shortcuts' actions, by shortcut name
 
 	current        *view
 	cancel         context.CancelFunc // set while a run is in progress
@@ -90,33 +111,33 @@ func newUI(a fyne.App, version string, system []resolver.Resolver, sysErr error)
 	u.win = a.NewWindow("Querymark")
 	u.win.SetPadded(false) // the workspaces run edge to edge
 
-	// The rail and the Benchmark workspace come first: building the other
-	// workspaces updates their counts.
-	u.rail = newRail(u)
+	// The header and the Benchmark workspace come first: building the
+	// other workspaces updates their counts.
+	u.header = newHeaderBar(u)
 	u.bench = newBenchmarkView(u.startRun)
 	u.resolvers = newResolversView(u, u.catalog)
 	u.history = newHistoryView(u)
-	u.pages = []fyne.CanvasObject{u.bench.root, u.resolvers.root, u.history.root}
-	rail := newFlushBorder(nil, nil, nil, newHairline(true), u.rail.root)
-	u.win.SetContent(newFlushBorder(nil, nil, rail, nil, u.pages...))
+	u.workspaces = []fyne.CanvasObject{u.bench.root, u.resolvers.root, u.history.root}
+	u.win.SetContent(newFlushBorder(u.header.root, nil, nil, nil, u.workspaces...))
 	u.win.Resize(fyne.NewSize(1280, 820))
 
 	u.addShortcut(fyne.KeyR, u.toggleRun)
-	for i, k := range []fyne.KeyName{fyne.Key1, fyne.Key2, fyne.Key3} {
+	for i, k := range []fyne.KeyName{fyne.Key1, fyne.Key2, fyne.Key3, fyne.Key4, fyne.Key5} {
 		u.addShortcut(k, func() { u.showPage(i) })
 	}
 	u.win.SetOnClosed(func() {
 		u.closed = true
 		u.bench.close()
+		u.history.close()
 		if u.cancel != nil {
 			u.cancel()
 		}
 	})
 
-	u.showPage(pageBenchmark)
+	u.showPage(pageChart)
 	u.history.reload()
 	if !u.history.showLatest() {
-		u.rail.idle(nil)
+		u.header.idle(nil)
 	}
 	return u
 }
@@ -144,34 +165,55 @@ func (u *ui) applyTheme() {
 	u.app.Settings().SetTheme(newTheme(u.settings.themeMode()))
 }
 
-// showPage switches to workspace i, bringing it up to date with the run
-// on show.
+// showPage switches to page i, bringing it up to date with the run on
+// show. Chart, Table and Findings share the Benchmark workspace, which
+// keeps its selection, filter and inspector across them.
 func (u *ui) showPage(i int) {
 	u.page = i
-	for j, p := range u.pages {
-		setVisible(p, j == i)
-		u.rail.nav[j].setActive(j == i)
+	ws := workspaceOf(i)
+	for j, w := range u.workspaces {
+		setVisible(w, j == ws)
 	}
-	switch {
-	case i == pageBenchmark && u.benchDirty:
-		u.benchDirty = false
-		u.bench.set(u.current)
-	case i == pageResolvers && u.resolversDirty:
-		u.resolversDirty = false
-		u.resolvers.setStatuses(u.current)
+	for j, t := range u.header.tabs {
+		t.setActive(j == i)
 	}
+	switch ws {
+	case wsBenchmark:
+		u.bench.setMode(i)
+		if u.benchDirty {
+			u.benchDirty = false
+			u.bench.set(u.current)
+		}
+	case wsResolvers:
+		if u.resolversDirty {
+			u.resolversDirty = false
+			u.resolvers.setStatuses(u.current)
+		}
+	}
+	u.syncStatus()
 }
 
-// setNavCount shows a workspace's count on the rail. History shows no
-// badge until there is a saved run; Resolvers always shows one, so that
-// none selected is plain. The number of resolvers selected also goes to
-// the Benchmark workspace's ready banner.
+// syncStatus shows the header's status except where it would repeat the
+// verdict and figures just below it: on the Benchmark pages, with a
+// finished run on show. Before the first run it says how to start one,
+// during a run how far it has got, and on Resolvers and History it sums up
+// the run on show.
+func (u *ui) syncStatus() {
+	finished := u.current != nil && !u.current.live && !u.header.running
+	u.header.showStatus(!finished || workspaceOf(u.page) != wsBenchmark)
+}
+
+// setNavCount shows a page's count on its tab. History shows none until
+// there is a saved run; Resolvers always shows one, so that none selected
+// is plain. The number of resolvers selected also goes to the Benchmark
+// workspace's ready headline.
 func (u *ui) setNavCount(page, n int) {
 	count := strconv.Itoa(n)
 	if page == pageHistory && n == 0 {
 		count = ""
 	}
-	u.rail.nav[page].setCount(count)
+	u.header.tabs[page].setCount(count)
+	u.header.root.Refresh() // the tab may have changed width
 	if page == pageResolvers {
 		u.bench.setCount(n)
 	}
@@ -182,7 +224,7 @@ func (u *ui) setNavCount(page, n int) {
 func (u *ui) showDoc(doc *report.Document, live bool) {
 	v := newView(doc, live)
 	u.current = v
-	if !live || u.page == pageBenchmark {
+	if !live || workspaceOf(u.page) == wsBenchmark {
 		u.benchDirty = false
 		u.bench.set(v)
 	} else {
@@ -195,13 +237,14 @@ func (u *ui) showDoc(doc *report.Document, live bool) {
 		u.resolversDirty = true
 	}
 	if !live {
-		u.rail.idle(doc)
+		u.header.idle(doc)
 	}
+	u.syncStatus()
 }
 
 func (u *ui) setProgress(p progress) {
 	u.bench.setProgress(p)
-	u.rail.status.SetText(p.short())
+	u.header.setStatus(p.short())
 }
 
 func (u *ui) toggleRun() {
@@ -238,12 +281,14 @@ func (u *ui) startRun() {
 		return
 	}
 	u.cancel, u.stopping, u.started = cancel, false, time.Now()
-	u.rail.setRunning(true)
+	u.header.setRunning(true)
 	u.bench.setRunning(true)
 	u.history.setRunning(true)
 	u.history.setLoaded("")
 	u.setProgress(progress{step: 1, label: "Checking resolvers", detail: fmt.Sprintf("0/%d", len(list))})
-	u.showPage(pageBenchmark)
+	if u.page != pageChart && u.page != pageTable {
+		u.showPage(pageChart) // the findings come when the run ends
+	}
 	u.showDoc(report.NewDocument(u.version, run.Snapshot()), true)
 	go u.pump(run, len(list))
 }
@@ -252,7 +297,7 @@ func (u *ui) stopRun() {
 	if u.cancel != nil && !u.stopping {
 		u.stopping = true
 		u.cancel()
-		u.rail.run.Disable()
+		u.header.run.Disable()
 		u.setProgress(progress{label: "Stopping…", frac: -1})
 	}
 }
@@ -347,7 +392,7 @@ func (u *ui) finishRun(doc *report.Document, path string, err, saveErr error) {
 		}
 		return
 	}
-	u.rail.setRunning(false)
+	u.header.setRunning(false)
 	u.bench.setRunning(false)
 	u.history.setRunning(false)
 	u.showDoc(doc, false)
@@ -373,78 +418,126 @@ func (u *ui) finishRun(doc *report.Document, path string, err, saveErr error) {
 	}
 }
 
-// rail is the navigation rail down the left of the window: the brand, the
-// run button, the workspaces, and the run's status at the foot.
-type rail struct {
-	root   fyne.CanvasObject
-	run    *widget.Button
-	nav    []*navItem
-	status *themedText
-	export *widget.Button
+// headerBar runs along the top of the window: the brand and the page
+// tabs on the left; the run's status, Export, Settings and the run button
+// on the right.
+type headerBar struct {
+	root                  *fyne.Container
+	tabs                  []*navTab
+	status                *themedText
+	export, settings, run *uiButton
+
+	running    bool // a run is in progress
+	statusWant bool // the status says something the page does not
 }
 
-func newRail(u *ui) *rail {
-	r := &rail{status: monoText("", colorTextSecondary, theme.SizeNameCaptionText)}
-	name := newThemedText("Querymark", theme.ColorNameForeground, theme.SizeNameSubHeadingText, fyne.TextStyle{Bold: true})
-	version := monoText(u.version, colorTextMuted, theme.SizeNameCaptionText)
-	brand := container.New(layout.NewCustomPaddedHBoxLayout(8))
-	if icon := u.app.Icon(); icon != nil {
-		brand.Add(container.NewCenter(container.NewGridWrap(fyne.NewSize(22, 22), widget.NewIcon(icon))))
-	}
-	brand.Add(container.New(layout.NewCustomPaddedVBoxLayout(0), name, version))
+func newHeaderBar(u *ui) *headerBar {
+	h := &headerBar{status: newThemedText("", colorTextMuted, theme.SizeNameCaptionText, fyne.TextStyle{}), statusWant: true}
 
-	r.run = widget.NewButtonWithIcon("", nil, u.toggleRun)
-	for i, label := range []string{"Benchmark", "Resolvers", "History"} {
-		r.nav = append(r.nav, newNavItem(label, func() { u.showPage(i) }))
+	brand := hbox(8)
+	if res := u.app.Icon(); res != nil {
+		img := canvas.NewImageFromResource(res)
+		img.FillMode = canvas.ImageFillContain
+		brand.Add(container.NewCenter(container.NewGridWrap(fyne.NewSquareSize(20), img)))
 	}
-	r.export = widget.NewButtonWithIcon("Export", theme.DownloadIcon(), nil)
-	r.export.OnTapped = func() { u.showExportMenu(r.export) }
-	settingsBtn := widget.NewButtonWithIcon("Settings", theme.SettingsIcon(), u.showSettings)
-	for _, b := range []*widget.Button{r.export, settingsBtn} {
-		b.Importance = widget.LowImportance
-		b.Alignment = widget.ButtonAlignLeading
+	brand.Add(container.NewCenter(newThemedText("Querymark", theme.ColorNameForeground, sizeNameHeadline, fyne.TextStyle{Bold: true})))
+	tabs := hbox(0)
+	for i, name := range pageNames {
+		t := newNavTab(name, func() { u.showPage(i) })
+		h.tabs = append(h.tabs, t)
+		tabs.Add(t)
 	}
+	left := hbox(0, padded(0, 0, 0, 16, brand), padded(15, 15, 0, 6, newHairline(true)), tabs)
 
-	top := container.New(layout.NewCustomPaddedVBoxLayout(2),
-		container.New(layout.NewCustomPaddedLayout(2, 14, 4, 0), brand),
-		container.New(layout.NewCustomPaddedLayout(0, 14, 0, 0), r.run))
-	for _, n := range r.nav {
-		top.Add(n)
-	}
-	foot := container.New(layout.NewCustomPaddedVBoxLayout(6),
-		container.New(layout.NewCustomPaddedLayout(0, 0, 4, 0), r.status),
-		newHairline(false),
-		container.New(layout.NewCustomPaddedVBoxLayout(0), r.export, settingsBtn))
-	r.root = container.New(fixedWidth(railW), onFill(colorRail,
-		container.New(layout.NewCustomPaddedLayout(12, 10, 10, 10), container.NewBorder(top, foot, nil, nil))))
-	r.setRunning(false)
-	return r
+	h.export = newButton("Export", iconExport, btnGhost, nil)
+	h.export.OnTapped = func() { u.showExportMenu(h.export) }
+	h.settings = newButton("Settings", iconSettings, btnGhost, func() { u.showSettings() })
+	h.run = newButton("Run benchmark", iconPlay, btnPrimary, u.toggleRun)
+	// Stop is shorter: keep the width, so the header does not shift.
+	h.run.minWidth = h.run.MinSize().Width
+	actions := hbox(4, h.export, h.settings, padded(0, 0, 6, 0, h.run))
+
+	bg := newThemedRect(colorRail, "", 0)
+	bg.min = fyne.NewSize(0, headerH-1)
+	bar := container.NewStack(bg, padded(0, 0, 16, 12, container.New(headerLayout{h}, left, h.status, actions)))
+	h.root = flushVBox(bar, newHairline(false))
+	h.setRunning(false)
+	return h
 }
 
-func (r *rail) setRunning(running bool) {
-	r.run.Enable()
+// Header metrics.
+const (
+	headerGap = 16 // the least space between the tabs and what follows them
+	statusGap = 12 // between the status and the actions
+)
+
+// headerLayout lays out the header: the brand and the tabs on the left,
+// the actions on the right, and the run's status just before the actions
+// when it is wanted and there is room for it. The status asks for no
+// width, so a narrow window drops it rather than crowding the tabs or
+// holding the window wide.
+type headerLayout struct{ h *headerBar }
+
+func (l headerLayout) MinSize(objs []fyne.CanvasObject) fyne.Size {
+	left, status, actions := objs[0].MinSize(), objs[1].MinSize(), objs[2].MinSize()
+	return fyne.NewSize(left.Width+headerGap+actions.Width, max(left.Height, status.Height, actions.Height))
+}
+
+func (l headerLayout) Layout(objs []fyne.CanvasObject, size fyne.Size) {
+	left, status, actions := objs[0], objs[1], objs[2]
+	lw, as := left.MinSize().Width, actions.MinSize()
+	left.Move(fyne.NewPos(0, 0))
+	left.Resize(fyne.NewSize(lw, size.Height))
+	ax := max(size.Width-as.Width, lw+headerGap)
+	actions.Move(fyne.NewPos(ax, (size.Height-as.Height)/2))
+	actions.Resize(as)
+
+	ss := status.MinSize()
+	sx := ax - statusGap - ss.Width
+	setVisible(status, l.h.statusWant && sx >= lw+headerGap)
+	status.Move(fyne.NewPos(sx, (size.Height-ss.Height)/2))
+	status.Resize(ss)
+}
+
+// setStatus shows the run's status, briefly. The header is laid out
+// again only when the status changes width, as runs update it often.
+func (h *headerBar) setStatus(s string) {
+	w := h.status.MinSize().Width
+	h.status.SetText(s)
+	if h.status.MinSize().Width != w {
+		h.root.Refresh()
+	}
+}
+
+// showStatus shows or hides the status, as the page needs it. It shows
+// only if there is room for it, too.
+func (h *headerBar) showStatus(on bool) {
+	if h.statusWant != on {
+		h.statusWant = on
+		h.root.Refresh()
+	}
+}
+
+func (h *headerBar) setRunning(running bool) {
+	h.running = running
+	h.run.Enable()
 	if running {
-		r.run.SetText("Stop")
-		r.run.SetIcon(theme.MediaStopIcon())
-		r.run.Importance = widget.DangerImportance
-		r.export.Disable()
+		h.run.SetText("Stop")
+		h.run.SetIcon(iconStop)
+		h.run.SetVariant(btnDanger)
+		h.export.Disable()
 	} else {
-		r.run.SetText("Run benchmark")
-		r.run.SetIcon(theme.MediaPlayIcon())
-		r.run.Importance = widget.HighImportance
-		r.export.Enable()
+		h.run.SetText("Run benchmark")
+		h.run.SetIcon(iconPlay)
+		h.run.SetVariant(btnPrimary)
+		h.export.Enable()
 	}
-	r.run.Refresh()
 }
 
 // idle sums up the run on show, or says how to start one.
-func (r *rail) idle(doc *report.Document) {
+func (h *headerBar) idle(doc *report.Document) {
 	if doc == nil {
-		shortcut := "Ctrl+R"
-		if runtime.GOOS == "darwin" {
-			shortcut = "Cmd+R"
-		}
-		r.status.SetText("Ready · " + shortcut)
+		h.setStatus("Ready · " + shortcutText("R"))
 		return
 	}
 	res := doc.Result
@@ -455,5 +548,14 @@ func (r *rail) idle(doc *report.Document) {
 	if res.Interrupted {
 		text += " · partial"
 	}
-	r.status.SetText(text)
+	h.setStatus(text)
+}
+
+// shortcutText names the platform's shortcut for key: "Ctrl+R", or
+// "Cmd+R" on macOS.
+func shortcutText(key string) string {
+	if runtime.GOOS == "darwin" {
+		return "Cmd+" + key
+	}
+	return "Ctrl+" + key
 }

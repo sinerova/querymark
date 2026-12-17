@@ -2,16 +2,24 @@ package gui
 
 import (
 	"image/color"
+	"slices"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
-	"fyne.io/fyne/v2/driver/desktop"
 	"fyne.io/fyne/v2/layout"
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 
 	"github.com/sinerova/querymark/internal/bench"
+)
+
+// Chrome heights.
+const (
+	headerH  = 48 // the window's header
+	stripH   = 64 // a workspace's summary strip
+	toolbarH = 42 // a workspace's toolbar
+	footerH  = 30 // the chart's legend
 )
 
 // fixedWidth is a layout that stacks its objects at a set width and the
@@ -35,8 +43,118 @@ func (fixedWidth) Layout(objs []fyne.CanvasObject, size fyne.Size) {
 	}
 }
 
-// accentW is the width of the bar that marks a selected or active row.
-const accentW = 3
+// vcenter is a layout that stretches its objects across the width and
+// centers them vertically at their own height.
+type vcenter struct{}
+
+func (vcenter) MinSize(objs []fyne.CanvasObject) fyne.Size {
+	var s fyne.Size
+	for _, o := range objs {
+		if o.Visible() {
+			s = s.Max(o.MinSize())
+		}
+	}
+	return s
+}
+
+func (vcenter) Layout(objs []fyne.CanvasObject, size fyne.Size) {
+	for _, o := range objs {
+		h := min(o.MinSize().Height, size.Height)
+		o.Move(fyne.NewPos(0, (size.Height-h)/2))
+		o.Resize(fyne.NewSize(size.Width, h))
+	}
+}
+
+// inlineFit is a layout that sets objects side by side, gap apart and
+// centered vertically, giving the first whatever width the others leave,
+// up to its natural width. It keeps a badge right after a title that
+// shortens itself to fit.
+type inlineFit float32
+
+// naturalSizer is an object that can say how wide it would like to be
+// when its MinSize does not, such as text that shortens to fit.
+type naturalSizer interface{ naturalWidth() float32 }
+
+func (g inlineFit) MinSize(objs []fyne.CanvasObject) fyne.Size {
+	var w, h float32
+	n := 0
+	for _, o := range objs {
+		if !o.Visible() {
+			continue
+		}
+		m := o.MinSize()
+		w, h = w+m.Width, max(h, m.Height)
+		n++
+	}
+	if n > 1 {
+		w += float32(n-1) * float32(g)
+	}
+	return fyne.NewSize(w, h)
+}
+
+func (g inlineFit) Layout(objs []fyne.CanvasObject, size fyne.Size) {
+	var rest float32
+	first := true
+	for _, o := range objs {
+		if !o.Visible() {
+			continue
+		}
+		if !first {
+			rest += o.MinSize().Width + float32(g)
+		}
+		first = false
+	}
+	x := float32(0)
+	first = true
+	for _, o := range objs {
+		if !o.Visible() {
+			continue
+		}
+		m := o.MinSize()
+		w := m.Width
+		if first {
+			natural := m.Width
+			if ns, ok := o.(naturalSizer); ok {
+				natural = max(natural, ns.naturalWidth())
+			}
+			w = max(min(natural, size.Width-rest), 0)
+		}
+		h := min(m.Height, size.Height)
+		o.Move(fyne.NewPos(x, (size.Height-h)/2))
+		o.Resize(fyne.NewSize(w, h))
+		x += w + float32(g)
+		first = false
+	}
+}
+
+// bulletLayout sets a small mark before a block of lines: the mark
+// centered on the first line, and every line from one left edge, gap
+// after the mark. Its objects are the mark, then the block.
+type bulletLayout struct {
+	first fyne.CanvasObject // the block's first line
+	gap   float32
+}
+
+func (l bulletLayout) MinSize(objs []fyne.CanvasObject) fyne.Size {
+	if len(objs) < 2 {
+		return fyne.Size{}
+	}
+	mark, block := objs[0].MinSize(), objs[1].MinSize()
+	return fyne.NewSize(mark.Width+l.gap+block.Width, max(mark.Height, block.Height))
+}
+
+func (l bulletLayout) Layout(objs []fyne.CanvasObject, size fyne.Size) {
+	if len(objs) < 2 {
+		return
+	}
+	mark, block := objs[0], objs[1]
+	m := mark.MinSize()
+	mark.Move(fyne.NewPos(0, (l.first.MinSize().Height-m.Height)/2))
+	mark.Resize(m)
+	x := m.Width + l.gap
+	block.Move(fyne.NewPos(x, 0))
+	block.Resize(fyne.NewSize(max(size.Width-x, 0), size.Height))
+}
 
 // flushBorder is a border layout without padding, so that strips, bars
 // and panes meet edge to edge at their hairlines. Any edge may be nil; the
@@ -73,7 +191,7 @@ func (l flushBorder) Layout(objs []fyne.CanvasObject, size fyne.Size) {
 		l.bottom.Move(fyne.NewPos(0, size.Height-bottom))
 		l.bottom.Resize(fyne.NewSize(size.Width, bottom))
 	}
-	middle := size.Height - top - bottom
+	middle := max(size.Height-top-bottom, 0)
 	if shown(l.left) {
 		left = l.left.MinSize().Width
 		l.left.Move(fyne.NewPos(0, top))
@@ -87,7 +205,7 @@ func (l flushBorder) Layout(objs []fyne.CanvasObject, size fyne.Size) {
 	for _, o := range objs {
 		if !l.isEdge(o) {
 			o.Move(fyne.NewPos(left, top))
-			o.Resize(fyne.NewSize(size.Width-left-right, middle))
+			o.Resize(fyne.NewSize(max(size.Width-left-right, 0), middle))
 		}
 	}
 }
@@ -122,6 +240,11 @@ func flushVBox(objs ...fyne.CanvasObject) *fyne.Container {
 	return container.New(layout.NewCustomPaddedVBoxLayout(0), objs...)
 }
 
+// padded insets o by top, bottom, left and right.
+func padded(top, bottom, left, right float32, o fyne.CanvasObject) *fyne.Container {
+	return container.New(layout.NewCustomPaddedLayout(top, bottom, left, right), o)
+}
+
 // setVisible shows or hides o, reporting whether that changed anything.
 // Its container must then be refreshed to lay out again.
 func setVisible(o fyne.CanvasObject, on bool) bool {
@@ -135,6 +258,24 @@ func setVisible(o fyne.CanvasObject, on bool) bool {
 	}
 	return true
 }
+
+// reuse returns s with at least n objects, made by mk as needed. Objects
+// past n are kept for later, unless there are far more than needed, as
+// after a long list is cleared: then the spare ones are let go, keeping
+// keep at least.
+func reuse[T any](s []T, n, keep int, mk func() T) []T {
+	if len(s) > max(2*n, keep) {
+		clear(s[n:])
+		s = slices.Clone(s[:n])
+	}
+	for len(s) < n {
+		s = append(s, mk())
+	}
+	return s
+}
+
+// newRect is a rectangle, to be styled when laid out.
+func newRect() *canvas.Rectangle { return canvas.NewRectangle(color.Transparent) }
 
 // themedRect is a rectangle whose fill and stroke follow theme colors, so
 // it restyles itself when the theme or variant changes.
@@ -159,6 +300,13 @@ func newHairline(vertical bool) *themedRect {
 	if vertical {
 		r.min = fyne.NewSize(1, 0)
 	}
+	return r
+}
+
+// newDot is a small round status mark in tone t's color.
+func newDot(t tone) *themedRect {
+	r := newThemedRect(t.color(), "", 3)
+	r.min = fyne.NewSize(6, 6)
 	return r
 }
 
@@ -194,38 +342,73 @@ func (r *themedRect) style() {
 
 type themedRectRenderer struct{ r *themedRect }
 
-func (t *themedRectRenderer) Layout(s fyne.Size)           { t.r.rect.Resize(s) }
+// Layout draws the rectangle across the space, except that a small round
+// mark keeps its size, centered, so it stays round in any row.
+func (t *themedRectRenderer) Layout(s fyne.Size) {
+	if m := t.r.min; m.Width > 0 && m.Height > 0 && t.r.radius*2 >= m.Height {
+		t.r.rect.Move(fyne.NewPos((s.Width-m.Width)/2, (s.Height-m.Height)/2))
+		t.r.rect.Resize(m)
+		return
+	}
+	t.r.rect.Move(fyne.Position{})
+	t.r.rect.Resize(s)
+}
+
 func (t *themedRectRenderer) MinSize() fyne.Size           { return t.r.min }
 func (t *themedRectRenderer) Objects() []fyne.CanvasObject { return []fyne.CanvasObject{t.r.rect} }
 func (t *themedRectRenderer) Destroy()                     {}
 func (t *themedRectRenderer) Refresh() {
 	t.r.style()
+	t.Layout(t.r.Size())
 	t.r.rect.Refresh()
 }
 
-// themedText is one line of canvas text in a theme color and size.
+// themedText is one line of canvas text in a theme color and size. Text
+// that truncates asks for no width, and shortens itself with an ellipsis
+// to whatever it is given.
 type themedText struct {
 	widget.BaseWidget
-	text  *canvas.Text
-	color fyne.ThemeColorName
-	size  fyne.ThemeSizeName
+	text     *canvas.Text
+	full     string // the whole text; text.Text may be shortened to fit
+	color    fyne.ThemeColorName
+	size     fyne.ThemeSizeName
+	line     fyne.ThemeSizeName // if set, the size of the text whose baseline it sits on
+	truncate bool
+	fitted   fitKey
 }
 
 func newThemedText(s string, c fyne.ThemeColorName, size fyne.ThemeSizeName, style fyne.TextStyle) *themedText {
-	t := &themedText{text: canvas.NewText(s, color.Transparent), color: c, size: size}
+	t := &themedText{text: canvas.NewText(s, color.Transparent), full: s, color: c, size: size}
 	t.text.TextStyle = style
 	t.ExtendBaseWidget(t)
 	return t
 }
 
-// monoText is themedText in the monospace face, for numbers and addresses.
+// monoText is themedText in the monospace face, for figures and addresses.
 func monoText(s string, c fyne.ThemeColorName, size fyne.ThemeSizeName) *themedText {
 	return newThemedText(s, c, size, fyne.TextStyle{Monospace: true})
 }
 
+// truncating makes t shorten itself to fit, and returns it.
+func (t *themedText) truncating() *themedText {
+	t.truncate = true
+	return t
+}
+
+// onLine sets t on the baseline of text in size beside it, as a small
+// label beside larger figures, rather than centered beside them; it takes
+// that text's height. It returns t.
+func (t *themedText) onLine(size fyne.ThemeSizeName) *themedText {
+	t.line = size
+	return t
+}
+
+// Text is the whole text, however much of it is drawn.
+func (t *themedText) Text() string { return t.full }
+
 func (t *themedText) SetText(s string) {
-	if t.text.Text != s {
-		t.text.Text = s
+	if t.full != s {
+		t.full = s
 		t.Refresh()
 	}
 }
@@ -242,6 +425,10 @@ func (t *themedText) SetAlignment(a fyne.TextAlign) {
 	t.Refresh()
 }
 
+func (t *themedText) naturalWidth() float32 {
+	return fyne.MeasureText(t.full, t.Theme().Size(t.size), t.text.TextStyle).Width
+}
+
 func (t *themedText) CreateRenderer() fyne.WidgetRenderer {
 	t.style()
 	return &themedTextRenderer{t}
@@ -251,16 +438,49 @@ func (t *themedText) style() {
 	th := t.Theme()
 	t.text.Color = themeColor(th, t.color)
 	t.text.TextSize = th.Size(t.size)
+	if !t.truncate {
+		t.text.Text = t.full
+	}
 }
 
 type themedTextRenderer struct{ t *themedText }
 
-func (r *themedTextRenderer) Layout(s fyne.Size)           { r.t.text.Resize(s) }
-func (r *themedTextRenderer) MinSize() fyne.Size           { return r.t.text.MinSize() }
+func (r *themedTextRenderer) Layout(s fyne.Size) {
+	t := r.t
+	if t.truncate {
+		fit(t.text, &t.fitted, t.full, s.Width)
+	}
+	if t.line == "" {
+		t.text.Move(fyne.Position{})
+		t.text.Resize(s)
+		return
+	}
+	// On the line's baseline, wherever the line sits in s: canvas text is
+	// centered in its height.
+	d := fyne.CurrentApp().Driver()
+	ls, lb := d.RenderedTextSize("Ag", t.Theme().Size(t.line), t.text.TextStyle, nil)
+	ts, tb := d.RenderedTextSize("Ag", t.text.TextSize, t.text.TextStyle, nil)
+	t.text.Move(fyne.NewPos(0, (s.Height-ls.Height)/2+lb-tb))
+	t.text.Resize(fyne.NewSize(s.Width, ts.Height))
+}
+
+func (r *themedTextRenderer) MinSize() fyne.Size {
+	t := r.t
+	s := t.text.MinSize()
+	if t.truncate {
+		s = fyne.NewSize(0, fyne.MeasureText("Ag", t.text.TextSize, t.text.TextStyle).Height)
+	}
+	if t.line != "" {
+		s.Height = max(s.Height, fyne.MeasureText("Ag", t.Theme().Size(t.line), t.text.TextStyle).Height)
+	}
+	return s
+}
+
 func (r *themedTextRenderer) Objects() []fyne.CanvasObject { return []fyne.CanvasObject{r.t.text} }
 func (r *themedTextRenderer) Destroy()                     {}
 func (r *themedTextRenderer) Refresh() {
 	r.t.style()
+	r.Layout(r.t.Size())
 	r.t.text.Refresh()
 }
 
@@ -284,34 +504,28 @@ func (l *secondaryText) SetText(s string) {
 	}
 }
 
-// readout is a strip's labeled figure: a small capitalized label, then
-// its value in the monospace face.
-func readout(label string) (*fyne.Container, *themedText) {
-	value := monoText("—", theme.ColorNameForeground, theme.SizeNameText)
-	name := newThemedText(label, colorTextMuted, theme.SizeNameCaptionText, fyne.TextStyle{Bold: true})
-	return container.New(layout.NewCustomPaddedHBoxLayout(6), container.NewCenter(name), container.NewCenter(value)), value
+// caption is wrapped secondary text.
+func caption(text string) *secondaryText {
+	l := newSecondaryText(text, theme.SizeNameCaptionText)
+	l.Wrapping = fyne.TextWrapWord
+	return l
 }
 
-// newStrip is a workspace's title strip: its title on the left and
-// figures on the right, on the rail color over a hairline. Refresh it when
-// a figure changes width.
-func newStrip(title string, right fyne.CanvasObject) *fyne.Container {
-	bg := newThemedRect(colorRail, "", 0)
-	bg.min = fyne.NewSize(0, stripH)
-	name := newThemedText(title, theme.ColorNameForeground, theme.SizeNameSubHeadingText, fyne.TextStyle{Bold: true})
-	content := container.New(layout.NewCustomPaddedLayout(0, 0, 16, 16),
-		container.NewBorder(nil, nil, container.NewCenter(name), right))
-	return flushVBox(container.NewStack(bg, content), newHairline(false))
+// title is a bold title in the subheading size.
+func title(text string) *themedText {
+	return newThemedText(text, theme.ColorNameForeground, theme.SizeNameSubHeadingText, fyne.TextStyle{Bold: true})
 }
 
-// newBar is a workspace's toolbar: controls on the surface, over a
-// hairline.
-func newBar(content fyne.CanvasObject) *fyne.Container {
-	bg := newThemedRect(colorSurface, "", 0)
-	bg.min = fyne.NewSize(0, toolbarH)
-	return flushVBox(
-		container.NewStack(bg, container.New(layout.NewCustomPaddedLayout(0, 0, 10, 10), content)),
-		newHairline(false))
+// sectionLabel is the small heading of a section.
+func sectionLabel(text string) *themedText {
+	return newThemedText(text, colorTextSecondary, theme.SizeNameCaptionText, fyne.TextStyle{Bold: true})
+}
+
+// columnHead is a table's column heading, aligned with its column.
+func columnHead(text string, align fyne.TextAlign) *themedText {
+	t := newThemedText(text, colorTextMuted, theme.SizeNameCaptionText, fyne.TextStyle{Bold: true})
+	t.text.Alignment = align
+	return t
 }
 
 // fitKey is what an ellipsized text depends on.
@@ -338,27 +552,8 @@ func spacer(h float32) fyne.CanvasObject {
 	return r
 }
 
-// sectionLabel is the small muted heading of a section.
-func sectionLabel(title string) *themedText {
-	return newThemedText(title, colorTextMuted, theme.SizeNameCaptionText, fyne.TextStyle{Bold: true})
-}
-
-// heading is a section title.
-func heading(text string) *widget.Label {
-	l := widget.NewLabelWithStyle(text, fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
-	l.SizeName = theme.SizeNameSubHeadingText
-	return l
-}
-
-// caption is wrapped secondary text.
-func caption(text string) *secondaryText {
-	l := newSecondaryText(text, theme.SizeNameCaptionText)
-	l.Wrapping = fyne.TextWrapWord
-	return l
-}
-
-// tone is the meaning a badge or accent carries. Color never carries it
-// alone: every toned element also says what it means in words.
+// tone is the meaning a badge, dot or figure carries. Color never
+// carries it alone: every toned element also says what it means in words.
 type tone int
 
 const (
@@ -369,7 +564,7 @@ const (
 	toneBad
 )
 
-// color is the color name of t's accents.
+// color is the color name of t's marks: dots, fills and bars.
 func (t tone) color() fyne.ThemeColorName {
 	switch t {
 	case toneAccent:
@@ -384,25 +579,35 @@ func (t tone) color() fyne.ThemeColorName {
 	return colorTextMuted
 }
 
+// ink is the color name of t as text, which in the dark palette is a
+// step lighter than its marks, for contrast.
+func (t tone) ink() fyne.ThemeColorName {
+	switch t {
+	case toneAccent:
+		return theme.ColorNameHyperlink
+	case toneGood:
+		return colorGoodInk
+	case toneWarn:
+		return colorWarnInk
+	case toneBad:
+		return colorBadInk
+	}
+	return colorTextSecondary
+}
+
 // colors resolves t to a badge's fill and text colors.
 func (t tone) colors(th fyne.Theme) (fill, ink color.Color) {
-	switch t {
-	case toneNeutral:
+	if t == toneNeutral {
 		return themeColor(th, colorPanel), themeColor(th, colorTextSecondary)
-	case toneAccent:
-		// The hyperlink teal is a step darker in light mode, for contrast
-		// on the tint.
-		return withAlpha(themeColor(th, theme.ColorNamePrimary), 0x24), themeColor(th, theme.ColorNameHyperlink)
 	}
-	ink = themeColor(th, t.color())
-	return withAlpha(ink, 0x24), ink
+	return withAlpha(themeColor(th, t.color()), 0x22), themeColor(th, t.ink())
 }
 
 // Pill metrics.
 const (
 	pillPadX   = 6
-	pillPadY   = 1
-	pillRadius = 3
+	pillPadY   = 2
+	pillRadius = 4
 )
 
 // stylePill colors and sizes a pill's background and label for t.
@@ -410,13 +615,20 @@ func stylePill(th fyne.Theme, bg *canvas.Rectangle, text *canvas.Text, t tone) {
 	bg.FillColor, text.Color = t.colors(th)
 	bg.CornerRadius = pillRadius
 	text.TextSize = th.Size(theme.SizeNameCaptionText)
+	text.TextStyle = fyne.TextStyle{Bold: true}
+}
+
+// pillSize is the size of a pill around text.
+func pillSize(text *canvas.Text) fyne.Size {
+	ts := text.MinSize()
+	return fyne.NewSize(ts.Width+2*pillPadX, ts.Height+2*pillPadY)
 }
 
 // placePill lays out a styled pill with its left edge at x, centered on
 // cy, and returns its size.
 func placePill(bg *canvas.Rectangle, text *canvas.Text, x, cy float32) fyne.Size {
 	ts := text.MinSize()
-	s := fyne.NewSize(ts.Width+2*pillPadX, ts.Height+2*pillPadY)
+	s := pillSize(text)
 	bg.Move(fyne.NewPos(x, cy-s.Height/2))
 	bg.Resize(s)
 	text.Move(fyne.NewPos(x+pillPadX, cy-ts.Height/2))
@@ -424,17 +636,17 @@ func placePill(bg *canvas.Rectangle, text *canvas.Text, x, cy float32) fyne.Size
 	return s
 }
 
-// pillBadge is a compact rounded label, such as a protocol or a check's
-// outcome. It draws at its natural size at the left of its space.
+// pillBadge is a compact rounded label, such as a finding's severity or a
+// check's outcome. It draws at its natural size at the left of its space,
+// centered vertically.
 type pillBadge struct {
 	widget.BaseWidget
 	label string
 	tone  tone
-	style fyne.TextStyle
 }
 
-func newPill(label string, t tone, style fyne.TextStyle) *pillBadge {
-	p := &pillBadge{label: label, tone: t, style: style}
+func newPill(label string, t tone) *pillBadge {
+	p := &pillBadge{label: label, tone: t}
 	p.ExtendBaseWidget(p)
 	return p
 }
@@ -448,7 +660,6 @@ func (p *pillBadge) set(label string, t tone) {
 
 func (p *pillBadge) CreateRenderer() fyne.WidgetRenderer {
 	r := &pillRenderer{p: p, bg: canvas.NewRectangle(color.Transparent), text: canvas.NewText("", color.Transparent)}
-	r.text.TextStyle = p.style
 	r.style()
 	return r
 }
@@ -464,13 +675,8 @@ func (r *pillRenderer) style() {
 	stylePill(r.p.Theme(), r.bg, r.text, r.p.tone)
 }
 
-func (r *pillRenderer) Layout(s fyne.Size) { placePill(r.bg, r.text, 0, s.Height/2) }
-
-func (r *pillRenderer) MinSize() fyne.Size {
-	ts := r.text.MinSize()
-	return fyne.NewSize(ts.Width+2*pillPadX, ts.Height+2*pillPadY)
-}
-
+func (r *pillRenderer) Layout(s fyne.Size)           { placePill(r.bg, r.text, 0, s.Height/2) }
+func (r *pillRenderer) MinSize() fyne.Size           { return pillSize(r.text) }
 func (r *pillRenderer) Objects() []fyne.CanvasObject { return []fyne.CanvasObject{r.bg, r.text} }
 func (r *pillRenderer) Destroy()                     {}
 func (r *pillRenderer) Refresh() {
@@ -479,331 +685,11 @@ func (r *pillRenderer) Refresh() {
 	canvas.Refresh(r.p)
 }
 
-// Segmented control metrics.
-const (
-	segInset = 2
-	segPadX  = 10
-	segPadY  = 3
-)
-
-// segmented is a compact row of mutually exclusive choices on a track,
-// the chosen one raised on a thumb. With focus, the arrow keys, Home and
-// End move the choice.
-type segmented struct {
-	widget.BaseWidget
-	labels   []string
-	selected int
-	hovered  int
-	focused  bool
-	onChange func(int)
-	edges    []float32 // right edge of each segment, set by layout
-}
-
-var (
-	_ fyne.Tappable      = (*segmented)(nil)
-	_ fyne.Focusable     = (*segmented)(nil)
-	_ desktop.Hoverable  = (*segmented)(nil)
-	_ desktop.Cursorable = (*segmented)(nil)
-)
-
-func newSegmented(labels []string, onChange func(int)) *segmented {
-	s := &segmented{labels: labels, hovered: -1, onChange: onChange}
-	s.ExtendBaseWidget(s)
-	return s
-}
-
-// Select chooses option i, calling onChange if it changed.
-func (s *segmented) Select(i int) {
-	if i < 0 || i >= len(s.labels) || i == s.selected {
-		return
-	}
-	s.selected = i
-	s.Refresh()
-	if s.onChange != nil {
-		s.onChange(i)
-	}
-}
-
-func (s *segmented) segmentAt(x float32) int {
-	for i, e := range s.edges {
-		if x < e {
-			return i
-		}
-	}
-	return -1
-}
-
-func (s *segmented) Tapped(e *fyne.PointEvent) {
-	s.Select(s.segmentAt(e.Position.X))
-	if c := fyne.CurrentApp().Driver().CanvasForObject(s); c != nil {
-		c.Focus(s)
-	}
-}
-
-func (s *segmented) FocusGained() {
-	s.focused = true
-	s.Refresh()
-}
-
-func (s *segmented) FocusLost() {
-	s.focused = false
-	s.Refresh()
-}
-
-func (s *segmented) TypedRune(rune) {}
-
-func (s *segmented) TypedKey(e *fyne.KeyEvent) {
-	switch e.Name {
-	case fyne.KeyLeft:
-		s.Select(s.selected - 1)
-	case fyne.KeyRight:
-		s.Select(s.selected + 1)
-	case fyne.KeyHome:
-		s.Select(0)
-	case fyne.KeyEnd:
-		s.Select(len(s.labels) - 1)
-	}
-}
-
-func (s *segmented) MouseIn(e *desktop.MouseEvent) { s.MouseMoved(e) }
-
-func (s *segmented) MouseMoved(e *desktop.MouseEvent) {
-	if i := s.segmentAt(e.Position.X); i != s.hovered {
-		s.hovered = i
-		s.Refresh()
-	}
-}
-
-func (s *segmented) MouseOut() {
-	s.hovered = -1
-	s.Refresh()
-}
-
-func (s *segmented) Cursor() desktop.Cursor { return desktop.PointerCursor }
-
-func (s *segmented) CreateRenderer() fyne.WidgetRenderer {
-	r := &segmentedRenderer{
-		s:     s,
-		track: canvas.NewRectangle(color.Transparent),
-		thumb: canvas.NewRectangle(color.Transparent),
-	}
-	r.objects = []fyne.CanvasObject{r.track, r.thumb}
-	for _, l := range s.labels {
-		t := canvas.NewText(l, color.Transparent)
-		r.texts = append(r.texts, t)
-		r.objects = append(r.objects, t)
-	}
-	return r
-}
-
-type segmentedRenderer struct {
-	s            *segmented
-	track, thumb *canvas.Rectangle
-	texts        []*canvas.Text
-	objects      []fyne.CanvasObject
-}
-
-// segmentWidth is the width of segment i: its label in bold, so that
-// choosing it does not shift its neighbors.
-func (r *segmentedRenderer) segmentWidth(i int, size float32) float32 {
-	return fyne.MeasureText(r.s.labels[i], size, fyne.TextStyle{Bold: true}).Width + 2*segPadX
-}
-
-func (r *segmentedRenderer) MinSize() fyne.Size {
-	size := r.s.Theme().Size(theme.SizeNameText)
-	w := float32(2 * segInset)
-	for i := range r.texts {
-		w += r.segmentWidth(i, size)
-	}
-	h := fyne.MeasureText("Ag", size, fyne.TextStyle{}).Height
-	return fyne.NewSize(w, h+2*segPadY+2*segInset)
-}
-
-func (r *segmentedRenderer) Layout(size fyne.Size) {
-	s := r.s
-	th := s.Theme()
-	textSize := th.Size(theme.SizeNameText)
-	natural := r.MinSize()
-	y := (size.Height - natural.Height) / 2
-	r.track.Move(fyne.NewPos(0, y))
-	r.track.Resize(natural)
-	r.track.FillColor = themeColor(th, colorPanel)
-	r.track.StrokeColor, r.track.StrokeWidth = themeColor(th, colorBorder), 1
-	if s.focused {
-		r.track.StrokeColor, r.track.StrokeWidth = themeColor(th, theme.ColorNameFocus), 1.5
-	}
-	r.track.CornerRadius = 5
-	r.thumb.FillColor = themeColor(th, colorThumb)
-	r.thumb.StrokeColor, r.thumb.StrokeWidth = themeColor(th, colorBorder), 1
-	r.thumb.CornerRadius = 4
-
-	s.edges = s.edges[:0]
-	x := float32(segInset)
-	inner := natural.Height - 2*segInset
-	for i, t := range r.texts {
-		w := r.segmentWidth(i, textSize)
-		t.TextSize = textSize
-		t.TextStyle.Bold = i == s.selected
-		switch {
-		case i == s.selected:
-			t.Color = themeColor(th, theme.ColorNameForeground)
-			r.thumb.Move(fyne.NewPos(x, y+segInset))
-			r.thumb.Resize(fyne.NewSize(w, inner))
-		case i == s.hovered:
-			t.Color = themeColor(th, theme.ColorNameForeground)
-		default:
-			t.Color = themeColor(th, colorTextSecondary)
-		}
-		ts := t.MinSize()
-		t.Move(fyne.NewPos(x+(w-ts.Width)/2, y+(natural.Height-ts.Height)/2))
-		t.Resize(ts)
-		x += w
-		s.edges = append(s.edges, x)
-	}
-}
-
-func (r *segmentedRenderer) Objects() []fyne.CanvasObject { return r.objects }
-func (r *segmentedRenderer) Destroy()                     {}
-func (r *segmentedRenderer) Refresh() {
-	r.Layout(r.s.Size())
-	canvas.Refresh(r.s)
-}
-
-// navItem is a row of the navigation rail: a label with an optional count,
-// marked by an accent bar when active.
-type navItem struct {
-	widget.BaseWidget
-	label   string
-	count   string // badge text; empty hides the badge
-	active  bool
-	hovered bool
-	onTap   func()
-}
-
-var (
-	_ fyne.Tappable      = (*navItem)(nil)
-	_ desktop.Hoverable  = (*navItem)(nil)
-	_ desktop.Cursorable = (*navItem)(nil)
-)
-
-func newNavItem(label string, onTap func()) *navItem {
-	n := &navItem{label: label, onTap: onTap}
-	n.ExtendBaseWidget(n)
-	return n
-}
-
-func (n *navItem) setActive(on bool) {
-	if n.active != on {
-		n.active = on
-		n.Refresh()
-	}
-}
-
-func (n *navItem) setCount(s string) {
-	if n.count != s {
-		n.count = s
-		n.Refresh()
-	}
-}
-
-func (n *navItem) Tapped(*fyne.PointEvent) {
-	if n.onTap != nil {
-		n.onTap()
-	}
-}
-
-func (n *navItem) MouseIn(*desktop.MouseEvent)    { n.setHovered(true) }
-func (n *navItem) MouseMoved(*desktop.MouseEvent) {}
-func (n *navItem) MouseOut()                      { n.setHovered(false) }
-func (n *navItem) Cursor() desktop.Cursor         { return desktop.PointerCursor }
-
-func (n *navItem) setHovered(on bool) {
-	n.hovered = on
-	n.Refresh()
-}
-
-func (n *navItem) CreateRenderer() fyne.WidgetRenderer {
-	r := &navItemRenderer{
-		n:         n,
-		bg:        canvas.NewRectangle(color.Transparent),
-		accent:    canvas.NewRectangle(color.Transparent),
-		text:      canvas.NewText(n.label, color.Transparent),
-		badge:     canvas.NewRectangle(color.Transparent),
-		badgeText: canvas.NewText("", color.Transparent),
-	}
-	r.badgeText.TextStyle.Monospace = true
-	r.objects = []fyne.CanvasObject{r.bg, r.accent, r.text, r.badge, r.badgeText}
-	return r
-}
-
-const navItemH = 30
-
-type navItemRenderer struct {
-	n                 *navItem
-	bg, accent, badge *canvas.Rectangle
-	text, badgeText   *canvas.Text
-	objects           []fyne.CanvasObject
-}
-
-func (r *navItemRenderer) MinSize() fyne.Size {
-	ts := fyne.MeasureText(r.n.label, r.n.Theme().Size(theme.SizeNameText), fyne.TextStyle{Bold: true})
-	return fyne.NewSize(ts.Width+56, navItemH)
-}
-
-func (r *navItemRenderer) Layout(size fyne.Size) {
-	n := r.n
-	th := n.Theme()
-	r.bg.CornerRadius = 4
-	switch {
-	case n.active:
-		r.bg.FillColor = themeColor(th, colorPanel)
-	case n.hovered:
-		r.bg.FillColor = themeColor(th, colorHover)
-	default:
-		r.bg.FillColor = color.Transparent
-	}
-	r.bg.Resize(size)
-
-	r.accent.Hidden = !n.active
-	r.accent.FillColor = themeColor(th, theme.ColorNamePrimary)
-	r.accent.CornerRadius = 1
-	r.accent.Move(fyne.NewPos(0, 7))
-	r.accent.Resize(fyne.NewSize(accentW, size.Height-14))
-
-	r.text.TextSize = th.Size(theme.SizeNameText)
-	r.text.TextStyle.Bold = n.active
-	r.text.Color = themeColor(th, colorTextSecondary)
-	if n.active || n.hovered {
-		r.text.Color = themeColor(th, theme.ColorNameForeground)
-	}
-	ts := r.text.MinSize()
-	r.text.Move(fyne.NewPos(12, (size.Height-ts.Height)/2))
-	r.text.Resize(ts)
-
-	r.badge.Hidden, r.badgeText.Hidden = n.count == "", n.count == ""
-	if n.count != "" {
-		t := toneNeutral
-		if n.active {
-			t = toneAccent
-		}
-		r.badgeText.Text = n.count
-		stylePill(th, r.badge, r.badgeText, t)
-		w := r.badgeText.MinSize().Width + 2*pillPadX
-		placePill(r.badge, r.badgeText, size.Width-8-w, size.Height/2)
-	}
-}
-
-func (r *navItemRenderer) Objects() []fyne.CanvasObject { return r.objects }
-func (r *navItemRenderer) Destroy()                     {}
-func (r *navItemRenderer) Refresh() {
-	r.Layout(r.n.Size())
-	canvas.Refresh(r.n)
-}
-
 // progressH is the thickness of a thinProgress line.
-const progressH = 3
+const progressH = 2
 
-// thinProgress is a precise 3px progress line.
+// thinProgress is a precise 2px progress line along the bottom of its
+// space.
 type thinProgress struct {
 	widget.BaseWidget
 	frac float64 // 0 to 1; negative hides the line
@@ -834,7 +720,7 @@ type thinProgressRenderer struct {
 func (r *thinProgressRenderer) Layout(s fyne.Size) {
 	th, frac := r.p.Theme(), r.p.frac
 	r.track.Hidden, r.fill.Hidden = frac < 0, frac < 0
-	r.track.FillColor = themeColor(th, colorPanel)
+	r.track.FillColor = themeColor(th, colorBorder)
 	r.fill.FillColor = themeColor(th, theme.ColorNamePrimary)
 	y := s.Height - progressH
 	r.track.Move(fyne.NewPos(0, y))
@@ -853,14 +739,258 @@ func (r *thinProgressRenderer) Refresh() {
 	canvas.Refresh(r.p)
 }
 
-// legend names the chart's series, each keyed by a swatch of its color.
-func legend(kinds []bench.Kind) fyne.CanvasObject {
-	box := container.New(layout.NewCustomPaddedHBoxLayout(12))
+// legend names the marks of the chart of every kind, each keyed by the
+// mark itself.
+func legend(kinds []bench.Kind) *fyne.Container {
+	box := container.New(layout.NewCustomPaddedHBoxLayout(14))
 	for _, k := range kinds {
-		sw := newThemedRect(seriesColor(k), "", 2)
-		sw.min = fyne.NewSize(8, 8)
-		label := newThemedText(kindLabel(k), colorTextSecondary, theme.SizeNameCaptionText, fyne.TextStyle{})
-		box.Add(container.New(layout.NewCustomPaddedHBoxLayout(5), container.NewCenter(sw), container.NewCenter(label)))
+		box.Add(legendItem(newChartKey(k, false), kindLabel(k)))
 	}
 	return box
+}
+
+// legendItem is a legend's key and its label.
+func legendItem(key fyne.CanvasObject, label string) *fyne.Container {
+	text := newThemedText(label, colorTextSecondary, theme.SizeNameCaptionText, fyne.TextStyle{})
+	return hbox(6, container.NewCenter(key), container.NewCenter(text))
+}
+
+// Legend key metrics: room for the largest mark, and for the dashes of the
+// line at the user's own resolver.
+const (
+	keyW      = markDot + 2
+	keyDashes = 3
+	keyH      = keyDashes*dashLen + (keyDashes-1)*dashGap
+)
+
+// chartKey is a legend's key: the mark the chart draws for a lookup kind,
+// or the dashed line it draws at the user's own resolver.
+type chartKey struct {
+	widget.BaseWidget
+	kind     bench.Kind
+	single   bool // the mean's dot of a chart of one kind, not the kind's own mark
+	baseline bool // the line at the user's own resolver, not a mark
+}
+
+// newChartKey keys kind k's mark: its own in the chart of every kind, or
+// in the chart of k alone, the dot of its mean.
+func newChartKey(k bench.Kind, single bool) *chartKey {
+	c := &chartKey{kind: k, single: single}
+	c.ExtendBaseWidget(c)
+	return c
+}
+
+// newBaselineKey keys the line at the user's own resolver.
+func newBaselineKey() *chartKey {
+	c := &chartKey{baseline: true}
+	c.ExtendBaseWidget(c)
+	return c
+}
+
+// setKind keys kind k instead.
+func (c *chartKey) setKind(k bench.Kind) {
+	if c.kind != k {
+		c.kind = k
+		c.Refresh()
+	}
+}
+
+func (c *chartKey) CreateRenderer() fyne.WidgetRenderer {
+	r := &chartKeyRenderer{c: c, mark: newRect()}
+	for i := range r.dashes {
+		r.dashes[i] = newRect()
+	}
+	return r
+}
+
+type chartKeyRenderer struct {
+	c      *chartKey
+	mark   *canvas.Rectangle
+	dashes [keyDashes]*canvas.Rectangle
+}
+
+func (r *chartKeyRenderer) MinSize() fyne.Size { return fyne.NewSize(keyW, keyH) }
+
+func (r *chartKeyRenderer) Layout(size fyne.Size) {
+	c := r.c
+	th := c.Theme()
+	r.mark.Hidden = c.baseline
+	for _, d := range r.dashes {
+		d.Hidden = !c.baseline
+	}
+	if c.baseline {
+		ink := withAlpha(themeColor(th, theme.ColorNamePrimary), 0x68)
+		x := float32(int((size.Width - 1) / 2))
+		y := (size.Height - keyH) / 2
+		for i, d := range r.dashes {
+			d.FillColor = ink
+			d.Move(fyne.NewPos(x, y+float32(i*(dashLen+dashGap))))
+			d.Resize(fyne.NewSize(1, dashLen))
+		}
+		return
+	}
+	series := themeColor(th, seriesColor(c.kind))
+	var s float32
+	if c.single {
+		s = styleDot(r.mark, series)
+	} else {
+		s = styleMark(r.mark, c.kind, series)
+		if c.kind == bench.Uncached {
+			r.mark.FillColor = color.Transparent // the ring's hollow: nothing runs under it here
+		}
+	}
+	place(r.mark, size.Width/2, size.Height/2, s)
+}
+
+func (r *chartKeyRenderer) Objects() []fyne.CanvasObject {
+	return []fyne.CanvasObject{r.mark, r.dashes[0], r.dashes[1], r.dashes[2]}
+}
+func (r *chartKeyRenderer) Destroy() {}
+func (r *chartKeyRenderer) Refresh() {
+	r.Layout(r.c.Size())
+	canvas.Refresh(r.c)
+}
+
+// kpiGap is the space between a KPI's value and its unit.
+const kpiGap = 4
+
+// kpi is a summary figure: a small muted label over a large figure in
+// Geist SemiBold, with an optional unit or note after it on the same
+// baseline. It asks for at least minW, so live updates do not shift the
+// figures beside it.
+type kpi struct {
+	widget.BaseWidget
+	label, value, unit string
+	ink                fyne.ThemeColorName
+	minW               float32
+}
+
+func newKPI(label string, minW float32) *kpi {
+	k := &kpi{label: label, value: "—", ink: theme.ColorNameForeground, minW: minW}
+	k.ExtendBaseWidget(k)
+	return k
+}
+
+// set shows value, followed by unit, with the value in ink.
+func (k *kpi) set(value, unit string, ink fyne.ThemeColorName) {
+	if k.value != value || k.unit != unit || k.ink != ink {
+		k.value, k.unit, k.ink = value, unit, ink
+		k.Refresh()
+	}
+}
+
+func (k *kpi) CreateRenderer() fyne.WidgetRenderer {
+	r := &kpiRenderer{
+		k:     k,
+		label: canvas.NewText("", color.Transparent),
+		value: canvas.NewText("", color.Transparent),
+		unit:  canvas.NewText("", color.Transparent),
+	}
+	r.value.TextStyle = fyne.TextStyle{Bold: true}
+	r.style()
+	return r
+}
+
+type kpiRenderer struct {
+	k                  *kpi
+	label, value, unit *canvas.Text
+}
+
+func (r *kpiRenderer) style() {
+	k := r.k
+	th := k.Theme()
+	r.label.Text, r.value.Text, r.unit.Text = k.label, k.value, k.unit
+	r.label.TextSize, r.label.Color = th.Size(theme.SizeNameCaptionText), themeColor(th, colorTextMuted)
+	r.value.TextSize, r.value.Color = th.Size(theme.SizeNameHeadingText), themeColor(th, k.ink)
+	r.unit.TextSize, r.unit.Color = th.Size(theme.SizeNameCaptionText), themeColor(th, colorTextMuted)
+	r.unit.Hidden = k.unit == ""
+}
+
+// figureWidth is the width of the value and its unit.
+func (r *kpiRenderer) figureWidth() float32 {
+	w := r.value.MinSize().Width
+	if r.k.unit != "" {
+		w += kpiGap + r.unit.MinSize().Width
+	}
+	return w
+}
+
+func (r *kpiRenderer) MinSize() fyne.Size {
+	w := max(r.k.minW, r.label.MinSize().Width, r.figureWidth())
+	return fyne.NewSize(w, r.label.MinSize().Height+2+r.value.MinSize().Height)
+}
+
+func (r *kpiRenderer) Layout(size fyne.Size) {
+	ls, vs := r.label.MinSize(), r.value.MinSize()
+	top := (size.Height - (ls.Height + 2 + vs.Height)) / 2
+	r.label.Move(fyne.NewPos(0, top))
+	r.label.Resize(ls)
+	vy := top + ls.Height + 2
+	r.value.Move(fyne.NewPos(0, vy))
+	r.value.Resize(vs)
+	if r.k.unit != "" {
+		// The unit sits on the value's baseline.
+		d := fyne.CurrentApp().Driver()
+		_, vb := d.RenderedTextSize(r.value.Text, r.value.TextSize, r.value.TextStyle, nil)
+		us, ub := d.RenderedTextSize(r.unit.Text, r.unit.TextSize, r.unit.TextStyle, nil)
+		r.unit.Move(fyne.NewPos(vs.Width+kpiGap, vy+vb-ub))
+		r.unit.Resize(us)
+	}
+}
+
+func (r *kpiRenderer) Objects() []fyne.CanvasObject {
+	return []fyne.CanvasObject{r.label, r.value, r.unit}
+}
+func (r *kpiRenderer) Destroy() {}
+func (r *kpiRenderer) Refresh() {
+	r.style()
+	r.Layout(r.k.Size())
+	canvas.Refresh(r.k)
+}
+
+// kpiRow sets KPI figures side by side, divided by short vertical
+// hairlines.
+func kpiRow(figures ...fyne.CanvasObject) *fyne.Container {
+	row := container.New(layout.NewCustomPaddedHBoxLayout(0))
+	for i, f := range figures {
+		if i > 0 {
+			row.Add(padded(16, 16, 0, 0, newHairline(true)))
+		}
+		row.Add(padded(0, 0, 18, 18, f))
+	}
+	return row
+}
+
+// newSummaryStrip is a workspace's summary: its title over a line about it
+// on the left and KPI figures on the right, on the chrome color over a
+// hairline. Refresh it when a figure changes width.
+func newSummaryStrip(name, about string, right fyne.CanvasObject) *fyne.Container {
+	bg := newThemedRect(colorRail, "", 0)
+	bg.min = fyne.NewSize(0, stripH)
+	sub := newThemedText(about, colorTextSecondary, theme.SizeNameCaptionText, fyne.TextStyle{}).truncating()
+	left := container.New(vcenter{}, container.New(layout.NewCustomPaddedVBoxLayout(3), title(name), sub))
+	content := padded(0, 0, 16, 2, container.NewBorder(nil, nil, nil, right, left))
+	return flushVBox(container.NewStack(bg, content), newHairline(false))
+}
+
+// newBar is a workspace's toolbar: controls on the left and the right,
+// centered on the surface, over a hairline.
+func newBar(left, right fyne.CanvasObject) *fyne.Container {
+	bg := newThemedRect(colorSurface, "", 0)
+	bg.min = fyne.NewSize(0, toolbarH)
+	var l, r fyne.CanvasObject
+	if left != nil {
+		l = container.NewCenter(left)
+	}
+	if right != nil {
+		r = container.NewCenter(right)
+	}
+	return flushVBox(
+		container.NewStack(bg, padded(0, 0, 16, 16, container.NewBorder(nil, nil, l, r))),
+		newHairline(false))
+}
+
+// hbox sets objects side by side, gap apart.
+func hbox(gap float32, objs ...fyne.CanvasObject) *fyne.Container {
+	return container.New(layout.NewCustomPaddedHBoxLayout(gap), objs...)
 }

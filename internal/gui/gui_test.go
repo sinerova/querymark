@@ -2,19 +2,27 @@ package gui
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
+	"image"
 	"image/color"
 	"image/png"
+	"math"
 	"math/rand/v2"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/canvas"
+	"fyne.io/fyne/v2/container"
+	"fyne.io/fyne/v2/dialog"
 	"fyne.io/fyne/v2/driver/desktop"
 	"fyne.io/fyne/v2/test"
 	"fyne.io/fyne/v2/theme"
@@ -29,6 +37,67 @@ import (
 	"github.com/sinerova/querymark/internal/resolver"
 	"github.com/sinerova/querymark/internal/stats"
 )
+
+// TestMain points toUI at uiQueue. Fyne's test driver runs fyne.Do at
+// once, on the calling goroutine, which for a reader's goroutine would race
+// with the test's own; the tests run what is queued on their goroutine
+// instead, in drainUI.
+func TestMain(m *testing.M) {
+	toUI = uiQueue.post
+	os.Exit(m.Run())
+}
+
+// uiQueue holds the functions handed to the UI goroutine, in order.
+var uiQueue funcQueue
+
+type funcQueue struct {
+	mu  sync.Mutex
+	fns []func()
+}
+
+func (q *funcQueue) post(f func()) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.fns = append(q.fns, f)
+}
+
+// drainUI runs the functions queued for the UI goroutine on the calling
+// goroutine, as the UI goroutine would, reporting whether there were any.
+func drainUI() bool {
+	uiQueue.mu.Lock()
+	fns := uiQueue.fns
+	uiQueue.fns = nil
+	uiQueue.mu.Unlock()
+	for _, f := range fns {
+		f()
+	}
+	return len(fns) > 0
+}
+
+// waitBest waits for the fastest resolvers asked for to be read and
+// drawn: it waits for the readers' goroutines to finish, of every
+// generation, and runs what they handed to the UI goroutine. Drawing what
+// they read asks for no more, so this settles.
+func (h *historyView) waitBest() {
+	for {
+		h.reads.Wait()
+		if !drainUI() {
+			return
+		}
+	}
+}
+
+// pressKey presses key k on canvas c as Fyne's desktop driver does: the
+// focused object gets it, or with nothing focused, the canvas's key
+// handler.
+func pressKey(c fyne.Canvas, k fyne.KeyName) {
+	e := &fyne.KeyEvent{Name: k}
+	if f := c.Focused(); f != nil {
+		f.TypedKey(e)
+	} else if h := c.OnTypedKey(); h != nil {
+		h(e)
+	}
+}
 
 // sampleDoc is a finished run: the system's router, three public
 // resolvers and one that never answered.
@@ -170,7 +239,7 @@ func richDoc(earlier bool) *report.Document {
 
 func TestThemeForcedVariant(t *testing.T) {
 	dark := newTheme(ModeDark)
-	if got := dark.Color(theme.ColorNameBackground, theme.VariantLight); got != hex("#0C0F14") {
+	if got := dark.Color(theme.ColorNameBackground, theme.VariantLight); got != hex("#0B0C0E") {
 		t.Errorf("dark theme background = %v", got)
 	}
 	light := newTheme(ModeLight)
@@ -178,7 +247,7 @@ func TestThemeForcedVariant(t *testing.T) {
 		t.Errorf("light theme cached series = %v", got)
 	}
 	sys := newTheme(ModeSystem)
-	if got := sys.Color(colorSurface, theme.VariantDark); got != hex("#131820") {
+	if got := sys.Color(colorSurface, theme.VariantDark); got != hex("#0B0C0E") {
 		t.Errorf("system theme in dark variant: surface = %v", got)
 	}
 	if got := sys.Color(colorSurface, 2); got != hex("#FFFFFF") {
@@ -196,11 +265,25 @@ func TestThemeForcedVariant(t *testing.T) {
 			t.Errorf("dark palette lacks %s", n)
 		}
 	}
-	for _, n := range []fyne.ThemeColorName{colorSurface, colorRail, colorPanel, colorThumb, colorHover, colorBorder,
-		colorTextSecondary, colorTextMuted, colorGrid, colorAxis, colorHighlight,
-		colorSeriesCached, colorSeriesUncached, colorSeriesDotCom} {
+	for _, n := range []fyne.ThemeColorName{colorSurface, colorRail, colorPanel, colorInput, colorTrack, colorThumb,
+		colorHover, colorBorder, colorBorderStrong, colorTextSecondary, colorTextMuted, colorGrid, colorAxis,
+		colorHighlight, colorCTABg, colorCTAFg, colorCTAHover, colorPrimaryHover, colorDangerHover,
+		colorGoodInk, colorWarnInk, colorBadInk, colorSeriesCached, colorSeriesUncached, colorSeriesDotCom} {
 		if lightP[n] == nil {
 			t.Errorf("palettes lack %s", n)
+		}
+	}
+	// Ondra-inspired mint-teal primary accent, monochrome ink CTA, and
+	// three distinct color-coded series for Cached, Uncached and .com.
+	for v, want := range map[fyne.ThemeVariant][4]string{
+		theme.VariantDark:  {"#2DD4BF", "#EDF0F5", "#A78BFA", "#F5A623"},
+		theme.VariantLight: {"#0D9488", "#111318", "#7C3AED", "#D97706"},
+	} {
+		p := palettes[v]
+		if p[theme.ColorNamePrimary] != hex(want[0]) || p[colorSeriesCached] != p[theme.ColorNamePrimary] ||
+			p[colorCTABg] != hex(want[1]) || p[colorSeriesUncached] != hex(want[2]) || p[colorSeriesDotCom] != hex(want[3]) {
+			t.Errorf("variant %d: accent %v, CTA %v, series %v/%v/%v", v,
+				p[theme.ColorNamePrimary], p[colorCTABg], p[colorSeriesCached], p[colorSeriesUncached], p[colorSeriesDotCom])
 		}
 	}
 }
@@ -253,6 +336,16 @@ func TestView(t *testing.T) {
 	if got := durationText(112 * time.Second); got != "1m 52s" {
 		t.Errorf("durationText = %q", got)
 	}
+	for spec, want := range map[string]string{
+		"https://dns.quad9.net/dns-query": "dns.quad9.net/dns-query",
+		"tls://one.one.one.one":           "one.one.one.one",
+		"2606:4700:4700::1111":            "2606:4700:4700::1111",
+		"192.0.2.1:5353":                  "192.0.2.1:5353",
+	} {
+		if got := displayAddress(spec); got != want {
+			t.Errorf("displayAddress(%q) = %q, want %q", spec, got, want)
+		}
+	}
 }
 
 func newChartWindow(t *testing.T) (*barChart, fyne.Window, chartData) {
@@ -266,29 +359,151 @@ func newChartWindow(t *testing.T) (*barChart, fyne.Window, chartData) {
 	return c, w, d
 }
 
+// TestChartGeometry checks the chart of every kind: each row's means as a
+// dot, a ring and a square on a span from the fastest to the slowest, the
+// cached dot on top, and a dashed line down the rows at the user's own
+// resolver, from a notch on the axis.
 func TestChartGeometry(t *testing.T) {
-	c, _, d := newChartWindow(t)
+	c, w, d := newChartWindow(t)
+	light := palettes[theme.VariantLight]
 	g := c.body.rend.geom
 	if g.max < d.max() || g.ticks[len(g.ticks)-1] != g.max {
 		t.Fatalf("scale %v does not cover the data maximum %v", g.max, d.max())
 	}
+	objs := c.body.rend.Objects()
+	index := func(o fyne.CanvasObject) int { return slices.Index(objs, o) }
 	for i, row := range d.rows {
+		o := c.body.rend.rows[i]
+		cy := float32(chartPadY+i*chartRowH) + chartRowH/2
+		if !o.capsule.Hidden || !o.dot.Hidden || !o.median.Hidden || !o.ci.Hidden || !o.stub.Hidden {
+			t.Errorf("row %d draws a distribution in the chart of every kind", i)
+		}
+		lo, hi := math.Inf(1), math.Inf(-1)
 		for _, k := range bench.Kinds {
-			bar := c.body.rend.rows[i].bars[k]
-			want := g.x(row.t[k].Mean) - g.plotX0
-			if got := bar.Size().Width; got < want-0.5 || got > want+0.5 {
-				t.Errorf("row %d %v: bar width %v, want %v", i, k, got, want)
+			m, tm := o.marks[k], row.t[k]
+			if tm.N == 0 {
+				if !m.Hidden {
+					t.Errorf("row %d %v: unmeasured, but marked", i, k)
+				}
+				continue
 			}
-			if bar.Position().X != g.plotX0 {
-				t.Errorf("row %d %v: bar starts at %v, not the baseline %v", i, k, bar.Position().X, g.plotX0)
+			lo, hi = math.Min(lo, tm.Mean), math.Max(hi, tm.Mean)
+			center := m.Position().AddXY(m.Size().Width/2, m.Size().Height/2)
+			if m.Hidden || math.Abs(float64(center.X-g.x(tm.Mean))) > 0.01 || center.Y != cy {
+				t.Errorf("row %d %v: mark at %v, want %v, %v", i, k, center, g.x(tm.Mean), cy)
+			}
+			if index(m) < 0 || index(m) < index(o.spans[0]) || index(m) < index(o.wash) {
+				t.Errorf("row %d %v: mark not drawn over wash and spans", i, k)
 			}
 		}
+		if math.IsInf(lo, 1) {
+			if o.spans[0].Visible() || o.wash.Visible() {
+				t.Errorf("row %d: unmeasured, but spanned", i)
+			}
+			continue
+		}
+		if !o.wash.Visible() || o.wash.Position().X != g.plotX0 ||
+			math.Abs(float64(o.wash.Size().Width-(g.x(row.t[bench.Cached].Mean)-g.plotX0))) > 0.01 {
+			t.Errorf("row %d: wash %v %v", i, o.wash.Position(), o.wash.Size())
+		}
+		if !o.spans[0].Visible() || !o.spans[1].Visible() ||
+			o.spans[0].Position().X != g.x(lo) ||
+			math.Abs(float64(o.spans[1].Position().X+o.spans[1].Size().Width-g.x(hi))) > 0.01 ||
+			o.spans[0].Size().Height != spanH || o.spans[0].Position().Y != cy-spanH/2 {
+			t.Errorf("row %d: spans %v/%v, want %v to %v", i, o.spans[0].Position(), o.spans[1].Position(), g.x(lo), g.x(hi))
+		}
+		// The cached dot is drawn last, over the other marks.
+		if index(o.marks[bench.Cached]) < index(o.marks[bench.Uncached]) || index(o.marks[bench.Uncached]) < index(o.marks[bench.DotCom]) {
+			t.Errorf("row %d: marks drawn out of order", i)
+		}
 	}
-	// The baseline end of a bar is square, the data end rounded.
-	bar := c.body.rend.rows[0].bars[bench.Cached]
-	if bar.TopLeftCornerRadius != 0 || bar.TopRightCornerRadius == 0 {
-		t.Errorf("bar corners: left %v, right %v", bar.TopLeftCornerRadius, bar.TopRightCornerRadius)
+
+	// Each kind has its own shape, so that the marks tell apart in
+	// grayscale: a solid dot, a hollow ring and a small rounded square.
+	o := c.body.rend.rows[0]
+	sys := slices.IndexFunc(d.rows, func(r chartRow) bool { return r.system })
+	for _, m := range []struct {
+		k            bench.Kind
+		size, radius float32
+		stroke       float32
+	}{
+		{bench.Cached, markDot, markDot / 2, 0},
+		{bench.Uncached, markRing, markRing / 2, ringStroke},
+		{bench.DotCom, markSquare, 2, 0},
+	} {
+		r := o.marks[m.k]
+		if r.Size() != fyne.NewSquareSize(m.size) || r.CornerRadius != m.radius || r.StrokeWidth != m.stroke {
+			t.Errorf("%v mark: size %v, radius %v, stroke %v", m.k, r.Size(), r.CornerRadius, r.StrokeWidth)
+		}
+		series := light[seriesColor(m.k)]
+		if (m.stroke == 0 && r.FillColor != series) || (m.stroke > 0 && r.StrokeColor != series) {
+			t.Errorf("%v mark: fill %v, stroke %v, want %v", m.k, r.FillColor, r.StrokeColor, series)
+		}
 	}
+	// The ring's hollow is the row's own background, so the span does not
+	// run through it: plain, or the user's own resolver's highlight.
+	if got := o.marks[bench.Uncached].FillColor; got != over(light[colorSurface], color.Transparent) {
+		t.Errorf("ring hollow %v, want the surface", got)
+	}
+	if got, want := c.body.rend.rows[sys].marks[bench.Uncached].FillColor, over(light[colorSurface], light[colorHighlight]); got != want {
+		t.Errorf("ring hollow on the highlighted row %v, want %v", got, want)
+	}
+	if o.spans[0].StartColor != withAlpha(light[colorSeriesCached], 0x70) || o.spans[0].EndColor != withAlpha(light[colorSeriesUncached], 0x70) {
+		t.Errorf("span 0 colors %v -> %v", o.spans[0].StartColor, o.spans[0].EndColor)
+	}
+	// The pointer strengthens a row's color-blended spans, and tints its ring's hollow.
+	origin := fyne.CurrentApp().Driver().AbsolutePositionForObject(c.body)
+	test.MoveMouse(w.Canvas(), origin.Add(fyne.NewPos(300, chartPadY+chartRowH/2)))
+	if o.spans[0].StartColor != withAlpha(light[colorSeriesCached], 0xB8) || o.marks[bench.Uncached].FillColor != over(light[colorSurface], light[colorHover]) {
+		t.Errorf("hovered: span %v, ring hollow %v", o.spans[0].StartColor, o.marks[bench.Uncached].FillColor)
+	}
+	test.MoveMouse(w.Canvas(), fyne.NewPos(0, 0))
+
+	// Rows are divided by quiet rules.
+	for i := range d.rows {
+		r := c.body.rend.rows[i].rule
+		if r.FillColor != light[colorGrid] || r.Size().Height != 1 || r.Position().Y != float32(chartPadY+(i+1)*chartRowH-1) {
+			t.Errorf("row %d: rule %v at %v", i, r.FillColor, r.Position())
+		}
+	}
+
+	// The user's own resolver's cached mean is marked down the chart by a
+	// dashed line, over the rows' backgrounds and under their marks, and on
+	// the axis by a notch.
+	base := d.rows[sys].t[bench.Cached].Mean
+	if d.baselineVal != base || !d.hasBaseline() {
+		t.Fatalf("baseline %v, want %v", d.baselineVal, base)
+	}
+	x, ok := d.baselineX(&g)
+	if !ok || math.Abs(float64(x+0.5-g.x(base))) > 0.5 || x != float32(math.Trunc(float64(x))) {
+		t.Fatalf("baseline at %v, want a whole pixel by %v", x, g.x(base))
+	}
+	h := c.body.Size().Height
+	dashes := drawnDashes(c)
+	if n := int(math.Ceil(float64(h / (dashLen + dashGap)))); len(dashes) != n {
+		t.Fatalf("%d dashes down %v, want %d", len(dashes), h, n)
+	}
+	for i, dash := range dashes {
+		if dash.Position() != fyne.NewPos(x, float32(i*(dashLen+dashGap))) || dash.Size().Width != 1 ||
+			dash.FillColor != withAlpha(light[theme.ColorNamePrimary], 0x68) {
+			t.Errorf("dash %d at %v, size %v, %v", i, dash.Position(), dash.Size(), dash.FillColor)
+		}
+	}
+	if first, last := index(dashes[0]), index(dashes[len(dashes)-1]); first < index(c.body.rend.rows[len(d.rows)-1].rule) ||
+		last > index(c.body.rend.rows[0].marks[bench.DotCom]) {
+		t.Error("the dashed line is not between the rows' backgrounds and their marks")
+	}
+	ar := test.WidgetRenderer(c.axis).(*chartAxisRenderer)
+	if !slices.Contains(ar.Objects(), fyne.CanvasObject(ar.notch)) || ar.notch.Position().X != x-1 || ar.notch.Size() != fyne.NewSize(notchW, notchH) ||
+		ar.notch.Position().Y+notchH != chartAxisH-1 || ar.notch.FillColor != light[theme.ColorNamePrimary] {
+		t.Errorf("axis notch at %v, size %v", ar.notch.Position(), ar.notch.Size())
+	}
+	for _, tick := range ar.ticks {
+		if tick.Position().Y+tick.Size().Height > ar.notch.Position().Y+1 {
+			t.Errorf("tick label %q runs into the notch", tick.Text)
+		}
+	}
+
 	if got := c.body.rend.rows[0].value.Text; got != msText(d.rows[0].t[bench.Cached].Mean) {
 		t.Errorf("value column = %q", got)
 	}
@@ -303,12 +518,92 @@ func TestChartGeometry(t *testing.T) {
 	if d.rows[0].title != "Cloudflare" || d.rows[0].deltaTone != toneGood || !strings.HasPrefix(d.rows[0].delta, "−") {
 		t.Errorf("fastest row: %q %v", d.rows[0].delta, d.rows[0].deltaTone)
 	}
+
+	// Every row reads as two lines across: the rank and the value on the
+	// title's baseline, the delta on the protocol's line, and the Your DNS
+	// pill centered on the title.
+	drv := fyne.CurrentApp().Driver()
+	_, titleBase := drv.RenderedTextSize("Ag", 13, fyne.TextStyle{}, nil)
+	_, smallBase := drv.RenderedTextSize("Ag", 11, fyne.TextStyle{Monospace: true}, nil)
+	for i := range d.rows {
+		o := c.body.rend.rows[i]
+		top := o.title.Position().Y
+		if rb := o.rank.Position().Y + (o.rank.Size().Height-o.rank.MinSize().Height)/2 + smallBase; math.Abs(float64(rb-top-titleBase)) > 0.01 {
+			t.Errorf("row %d: rank baseline %v, title baseline %v", i, rb, top+titleBase)
+		}
+		if o.value.Position().Y != top || o.delta.Position().Y != top+o.title.MinSize().Height || o.address.Position().Y != o.delta.Position().Y {
+			t.Errorf("row %d: value at %v, delta at %v, title at %v, address at %v", i, o.value.Position().Y, o.delta.Position().Y, top, o.address.Position().Y)
+		}
+		if top != float32(math.Trunc(float64(top))) {
+			t.Errorf("row %d: title at %v, not on a whole pixel", i, top)
+		}
+	}
+	so := c.body.rend.rows[sys]
+	if pc, tc := so.sysBg.Position().Y+so.sysBg.Size().Height/2, so.title.Position().Y+so.title.Size().Height/2; math.Abs(float64(pc-tc)) > 0.01 {
+		t.Errorf("Your DNS pill centered at %v, title at %v", pc, tc)
+	}
+
+	// The delta is text, so it is drawn in its tone's text color, as the
+	// table, findings and inspector draw savings: in the dark palette,
+	// lighter than the tone's fill.
+	fyne.CurrentApp().Settings().SetTheme(newTheme(ModeDark))
+	c.body.Refresh()
+	if got, want := c.body.rend.rows[0].delta.Color, palettes[theme.VariantDark][colorGoodInk]; got != want {
+		t.Errorf("dark: delta color %v, want %v", got, want)
+	}
+	fyne.CurrentApp().Settings().SetTheme(newTheme(ModeLight))
+	c.body.Refresh()
+	// Under each title, the protocol and address in quiet text; the Your
+	// DNS pill marks only the user's own resolver, whose title is its
+	// address.
+	for i, row := range d.rows {
+		o := c.body.rend.rows[i]
+		line := o.proto.Text + o.address.Text
+		switch {
+		case row.system:
+			if line != "IPv4" || o.sysBg.Hidden {
+				t.Errorf("system row: %q, pill shown %v", line, !o.sysBg.Hidden)
+			}
+		case row.title == "Quad9":
+			if line != "DoH · dns.quad9.net/dns-query" || !o.sysBg.Hidden {
+				t.Errorf("Quad9 row: %q", line)
+			}
+		case !o.sysBg.Hidden:
+			t.Errorf("row %s shows the Your DNS pill", row.title)
+		}
+		if o.address.TextStyle != (fyne.TextStyle{Monospace: true}) || o.proto.TextStyle.Monospace {
+			t.Errorf("row %d: only the address should be monospace", i)
+		}
+	}
+
+	// Without a resolver of the user's own, there is no line.
+	doc := sampleDoc()
+	doc.Result.Results[0].Resolver.System = false
+	nd := buildChartData(newView(report.NewDocument("test", doc.Result), false), bench.Cached, bench.Kinds, nil)
+	c.SetData(nd)
+	if nd.hasBaseline() || len(drawnDashes(c)) != 0 || slices.Contains(ar.Objects(), fyne.CanvasObject(ar.notch)) {
+		t.Errorf("no baseline: %d dashes, notch drawn %v", len(drawnDashes(c)), slices.Contains(ar.Objects(), fyne.CanvasObject(ar.notch)))
+	}
+}
+
+// drawnDashes are the dashes of the line at the user's own resolver that
+// the chart draws.
+func drawnDashes(c *barChart) []*canvas.Rectangle {
+	var drawn []*canvas.Rectangle
+	for _, d := range c.body.rend.dashes {
+		if slices.Contains(c.body.rend.Objects(), fyne.CanvasObject(d)) {
+			drawn = append(drawn, d)
+		}
+	}
+	return drawn
 }
 
 // TestChartSingleKind checks the distribution drawn for one lookup kind:
-// a track from the fastest lookup to p95, the mean bar and a median tick.
+// a capsule from the fastest lookup to p95, the confidence interval's core
+// bar, the mean's dot and a median tick, with no whiskers.
 func TestChartSingleKind(t *testing.T) {
 	test.NewTempApp(t).Settings().SetTheme(newTheme(ModeLight))
+	light := palettes[theme.VariantLight]
 	v := newView(sampleDoc(), false)
 	c := newBarChart(true)
 	d := buildChartData(v, bench.Uncached, []bench.Kind{bench.Uncached}, nil)
@@ -319,17 +614,42 @@ func TestChartSingleKind(t *testing.T) {
 	if g.max < d.rows[len(d.rows)-1].t[bench.Uncached].P95 {
 		t.Errorf("scale %v does not reach the slowest p95", g.max)
 	}
+	series := light[colorSeriesUncached]
+	near := func(a, b float32) bool { return math.Abs(float64(a-b)) < 0.01 }
 	for i, row := range d.rows {
 		o := c.body.rend.rows[i]
 		u := row.t[bench.Uncached]
-		if o.track.Hidden || o.median.Hidden || o.bars[bench.Uncached].Hidden || !o.bars[bench.Cached].Hidden {
-			t.Fatalf("row %d: track %v, median %v, bar %v", i, !o.track.Hidden, !o.median.Hidden, !o.bars[bench.Uncached].Hidden)
+		cy := float32(chartPadY+i*chartRowH) + chartRowH/2
+		if u.N == 0 {
+			if !o.capsule.Hidden || !o.dot.Hidden {
+				t.Errorf("row %d: unmeasured, but drawn", i)
+			}
+			continue
 		}
-		if x := o.track.Position().X; x != g.x(u.Min) {
-			t.Errorf("row %d: track starts at %v, want min %v", i, x, g.x(u.Min))
+		if o.capsule.Hidden || o.dot.Hidden || o.median.Hidden || o.ci.Hidden || o.spans[0].Visible() || !o.stub.Hidden || !o.wash.Visible() {
+			t.Fatalf("row %d: capsule %v, dot %v, median %v, ci %v, span %v, wash %v", i, !o.capsule.Hidden, !o.dot.Hidden, !o.median.Hidden, !o.ci.Hidden, o.spans[0].Visible(), o.wash.Visible())
 		}
-		if x := o.median.Position1.X; x != g.x(u.Median) {
-			t.Errorf("row %d: median tick at %v, want %v", i, x, g.x(u.Median))
+		for _, m := range o.marks {
+			if !m.Hidden {
+				t.Errorf("row %d: a mark of the chart of every kind", i)
+			}
+		}
+		if cp, cs := o.capsule.Position(), o.capsule.Size(); cp.X != g.x(u.Min) || !near(cp.X+cs.Width, g.x(u.P95)) ||
+			cs.Height != capsuleH || cp.Y != cy-capsuleH/2 || o.capsule.TopRightCornerRadius != capsuleH/2 ||
+			o.capsule.FillColor != withAlpha(series, 0x22) {
+			t.Errorf("row %d: capsule %v %v, want %v to %v", i, cp, cs, g.x(u.Min), g.x(u.P95))
+		}
+		if ci, lo := o.ci, g.x(u.Mean-u.CI95); !near(ci.Position().X, lo) || !near(ci.Position().X+ci.Size().Width, g.x(u.Mean+u.CI95)) ||
+			ci.Size().Height != ciH || ci.FillColor != withAlpha(series, 0x99) {
+			t.Errorf("row %d: CI bar %v %v", i, ci.Position(), ci.Size())
+		}
+		if c := o.dot.Position().AddXY(markDot/2, markDot/2); !near(c.X, g.x(u.Mean)) || c.Y != cy || o.dot.FillColor != series ||
+			o.dot.Size() != fyne.NewSquareSize(markDot) {
+			t.Errorf("row %d: mean dot at %v, want %v", i, c, g.x(u.Mean))
+		}
+		if m := o.median; !near(m.Position().X+medianW/2, g.x(u.Median)) || m.Size() != fyne.NewSize(medianW, medianH) ||
+			m.FillColor != withAlpha(light[theme.ColorNameForeground], 0xCC) {
+			t.Errorf("row %d: median tick at %v, want %v", i, m.Position().X+medianW/2, g.x(u.Median))
 		}
 		if got := o.value.Text; got != msText(u.Mean) {
 			t.Errorf("row %d: value %q", i, got)
@@ -338,20 +658,38 @@ func TestChartSingleKind(t *testing.T) {
 			t.Errorf("rows not ranked by uncached time at %d", i)
 		}
 	}
+	// The line at the user's own resolver follows the kind shown.
+	if base := v.baseline().res.Uncached.Mean; d.baselineVal != base || len(drawnDashes(c)) == 0 {
+		t.Errorf("baseline %v, want the uncached mean %v", d.baselineVal, base)
+	}
+	// In the dark, the capsule's tint is stronger and the mean dot gets a soft halo.
+	fyne.CurrentApp().Settings().SetTheme(newTheme(ModeDark))
+	c.body.Refresh()
+	if got := c.body.rend.rows[0].capsule.FillColor; got != withAlpha(palettes[theme.VariantDark][colorSeriesUncached], 0x26) {
+		t.Errorf("dark capsule %v", got)
+	}
+	if c.body.rend.rows[0].dotHalo.Hidden {
+		t.Error("dark mode should draw the glow halo behind the mean dot")
+	}
 }
 
 // TestChartLongTail checks that a few slow resolvers do not squeeze the
-// rest: the scale fits most rows and the slow bars are drawn broken.
+// rest: the scale fits most rows, and the slow marks past it are cut off,
+// a gap short of a stub at the end of the plot.
 func TestChartLongTail(t *testing.T) {
 	test.NewTempApp(t).Settings().SetTheme(newTheme(ModeLight))
+	light := palettes[theme.VariantLight]
 	d := chartData{kinds: bench.Kinds, valueKind: bench.Cached}
 	for i := range 12 {
 		mean := 10 + float64(i)*2
-		if i >= 10 {
-			mean = 300 // the long tail
+		t3 := [3]stats.Summary{{N: 50, Mean: mean}, {N: 50, Mean: mean * 1.5}, {N: 50, Mean: mean * 2}}
+		switch i {
+		case 10: // only .com past the scale
+			t3[bench.DotCom].Mean = 300
+		case 11: // all of it
+			t3 = [3]stats.Summary{{N: 50, Mean: 300}, {N: 50, Mean: 450}, {N: 50, Mean: 600}}
 		}
-		d.rows = append(d.rows, chartRow{key: fmt.Sprint(i), rank: i + 1, title: fmt.Sprint(i),
-			t: [3]stats.Summary{{N: 50, Mean: mean}, {N: 50, Mean: mean * 1.5}, {N: 50, Mean: mean * 2}}})
+		d.rows = append(d.rows, chartRow{key: fmt.Sprint(i), rank: i + 1, title: fmt.Sprint(i), t: t3})
 	}
 	if !d.clips() || d.scale() > 100 {
 		t.Fatalf("scale %v (data max %v) does not zoom to the bulk of the rows", d.scale(), d.max())
@@ -361,21 +699,84 @@ func TestChartLongTail(t *testing.T) {
 	w := test.NewTempWindow(t, c)
 	w.Resize(fyne.NewSize(900, 700))
 	g := c.body.rend.geom
-	slow, fast := c.body.rend.rows[11], c.body.rend.rows[0]
-	if slow.stubs[bench.DotCom].Hidden || slow.bars[bench.DotCom].TopRightCornerRadius != 0 {
-		t.Error("a bar past the scale is not drawn broken")
+	stubAt := func(o *rowObjects) bool {
+		return !o.stub.Hidden && o.stub.Position().X+o.stub.Size().Width == g.plotX1 && o.stub.Position().X == g.plotX1-stubW
 	}
-	if end := slow.stubs[bench.DotCom].Position().X + slow.stubs[bench.DotCom].Size().Width; end != g.plotX1 {
-		t.Errorf("broken bar ends at %v, not the end of the plot %v", end, g.plotX1)
+	fast, some, slow := c.body.rend.rows[0], c.body.rend.rows[10], c.body.rend.rows[11]
+	if !fast.stub.Hidden || math.Abs(float64(fast.spans[1].Position().X+fast.spans[1].Size().Width-g.x(d.rows[0].t[bench.DotCom].Mean))) > 0.01 {
+		t.Error("a row within the scale is drawn broken")
 	}
-	if !fast.stubs[bench.Cached].Hidden {
-		t.Error("a bar within the scale is drawn broken")
+	// Part of a row past the scale: its marks on the scale are drawn, and
+	// its span runs on to the cut, a gap short of a stub in the color of
+	// the fastest mark past it.
+	if some.marks[bench.Cached].Hidden || some.marks[bench.Uncached].Hidden || !some.marks[bench.DotCom].Hidden ||
+		!stubAt(some) || some.stub.FillColor != light[colorSeriesDotCom] {
+		t.Errorf("partly past the scale: marks %v %v %v, stub %v", !some.marks[0].Hidden, !some.marks[1].Hidden, !some.marks[2].Hidden, !some.stub.Hidden)
+	}
+	if end := some.spans[1].Position().X + some.spans[1].Size().Width; end != g.cut() || g.plotX1-end != stubW+stubGap ||
+		some.spans[0].Position().X != g.x(d.rows[10].t[bench.Cached].Mean) {
+		t.Errorf("spans from %v to %v, want to the cut %v", some.spans[0].Position().X, end, g.cut())
+	}
+	// All of a row past the scale: no marks, a short lead-in to the cut,
+	// and a stub in the cached color.
+	for k, m := range slow.marks {
+		if !m.Hidden {
+			t.Errorf("%v mark past the scale is drawn", bench.Kind(k))
+		}
+	}
+	if !stubAt(slow) || slow.stub.FillColor != light[colorSeriesCached] || !slow.spans[0].Visible() ||
+		slow.spans[0].Position().X != g.cut()-stubLead || slow.spans[0].Size().Width != stubLead || slow.wash.Visible() {
+		t.Errorf("wholly past the scale: stub %v %v, span %v %v", slow.stub.Position(), slow.stub.FillColor, slow.spans[0].Position(), slow.spans[0].Size())
 	}
 
+	// Full scale draws every mark, none broken.
 	d.fullScale, d.scaled = true, false
 	c.SetData(d)
-	if d.clips() || !c.body.rend.rows[11].stubs[bench.DotCom].Hidden {
-		t.Error("full scale still breaks bars")
+	for i := range d.rows {
+		o := c.body.rend.rows[i]
+		if !o.stub.Hidden || o.marks[bench.DotCom].Hidden {
+			t.Errorf("full scale: row %d still broken", i)
+		}
+	}
+
+	// A single kind past the scale: the capsule cut square at the cut, and
+	// the stub solid when the mean is past it too.
+	one := chartData{kinds: []bench.Kind{bench.Cached}, valueKind: bench.Cached}
+	for i := range 12 {
+		m := 10 + float64(i)
+		sum := stats.Summary{N: 50, Mean: m, Min: m - 2, Median: m, P95: m + 3, CI95: 0.5}
+		switch i {
+		case 10:
+			sum.P95 = 400
+		case 11:
+			sum = stats.Summary{N: 50, Mean: 300, Min: 280, Median: 300, P95: 330, CI95: 2}
+		}
+		one.rows = append(one.rows, chartRow{key: fmt.Sprint(i), rank: i + 1, title: fmt.Sprint(i), t: [3]stats.Summary{sum}})
+	}
+	c.SetData(one)
+	g = c.body.rend.geom
+	tail, gone := c.body.rend.rows[10], c.body.rend.rows[11]
+	tint := withAlpha(light[colorSeriesCached], 0x22)
+	if !stubAt(tail) || tail.stub.FillColor != tint || tail.capsule.TopRightCornerRadius != 0 || tail.capsule.TopLeftCornerRadius != capsuleH/2 ||
+		tail.capsule.Position().X+tail.capsule.Size().Width != g.cut() || tail.dot.Hidden {
+		t.Errorf("tail past the scale: capsule %v %v, stub %v", tail.capsule.Position(), tail.capsule.Size(), tail.stub.FillColor)
+	}
+	if !stubAt(gone) || gone.stub.FillColor != light[colorSeriesCached] || !gone.dot.Hidden || !gone.ci.Hidden || !gone.median.Hidden ||
+		gone.capsule.Position().X != g.cut()-stubLead {
+		t.Errorf("mean past the scale: dot %v, stub %v, capsule %v", !gone.dot.Hidden, gone.stub.FillColor, gone.capsule.Position())
+	}
+
+	// A Min just inside the scale edge while P95 runs past it must not push
+	// the cut capsule into the break gap or stub.
+	edge := one
+	edge.rows = slices.Clone(one.rows)
+	edge.rows[10].t[0] = stats.Summary{N: 50, Min: g.max - 0.1, Mean: g.max + 5, Median: g.max + 5, P95: 400}
+	edge.scaled = false
+	c.SetData(edge)
+	g = c.body.rend.geom
+	nearEdge := c.body.rend.rows[10]
+	if end := nearEdge.capsule.Position().X + nearEdge.capsule.Size().Width; end > g.cut()+0.01 {
+		t.Errorf("edge-clamped capsule overflows cut: ends at %v, cut %v", end, g.cut())
 	}
 }
 
@@ -398,8 +799,9 @@ func TestChartSelection(t *testing.T) {
 	if c.body.sel != 2 || len(picked) != 1 || picked[0] != d.rows[2].key {
 		t.Fatalf("after clicking row 2: selected %d, picked %v", c.body.sel, picked)
 	}
-	if o := c.body.rend.rows[2]; o.accent.Hidden || o.bg.FillColor != light[theme.ColorNameSelection] || o.accent.Size().Width != accentW {
-		t.Errorf("selected row: accent shown %v, background %v", !o.accent.Hidden, o.bg.FillColor)
+	if o := c.body.rend.rows[2]; o.bg.FillColor != light[theme.ColorNameSelection] || o.bg.StrokeWidth != 1 ||
+		o.bg.StrokeColor != light[theme.ColorNameFocus] {
+		t.Errorf("selected, focused row: background %v, outline %v %v", o.bg.FillColor, o.bg.StrokeWidth, o.bg.StrokeColor)
 	}
 
 	c.body.TypedKey(&fyne.KeyEvent{Name: fyne.KeyDown})
@@ -407,8 +809,12 @@ func TestChartSelection(t *testing.T) {
 		t.Errorf("after Down: selected %d, picked %v", c.body.sel, picked)
 	}
 	c.body.TypedKey(&fyne.KeyEvent{Name: fyne.KeyHome})
-	if c.body.sel != 0 || !c.body.rend.rows[3].accent.Hidden {
-		t.Errorf("after Home: selected %d", c.body.sel)
+	if o := c.body.rend.rows[3]; c.body.sel != 0 || o.bg.StrokeWidth != 0 || o.bg.FillColor == light[theme.ColorNameSelection] {
+		t.Errorf("after Home: selected %d; row 3 still styled as selected", c.body.sel)
+	}
+	w.Canvas().Unfocus()
+	if o := c.body.rend.rows[0]; o.bg.FillColor != light[theme.ColorNameSelection] || o.bg.StrokeWidth != 0 {
+		t.Errorf("unfocused selection: background %v, outline %v", o.bg.FillColor, o.bg.StrokeWidth)
 	}
 	c.body.TypedKey(&fyne.KeyEvent{Name: fyne.KeyEnd})
 	if c.body.sel != len(d.rows)-1 {
@@ -496,14 +902,33 @@ func TestRenderChartPNG(t *testing.T) {
 	if h := img.Bounds().Dy(); h < 2*(chartAxisH+4*chartRowH) {
 		t.Errorf("height %d is too short for 4 rows", h)
 	}
+	// It draws the chart of every kind, its cached dots in the accent.
+	accent := color.NRGBAModel.Convert(palettes[theme.VariantDark][theme.ColorNamePrimary]).(color.NRGBA)
+	accented := 0
+	for y := img.Bounds().Min.Y; y < img.Bounds().Max.Y; y++ {
+		for x := img.Bounds().Min.X; x < img.Bounds().Max.X; x++ {
+			if color.NRGBAModel.Convert(img.At(x, y)) == accent {
+				accented++
+			}
+		}
+	}
+	if dots := 4 * (2 * markDot) * (2 * markDot) / 2; accented < dots {
+		t.Errorf("%d pixels in the accent, want at least %d for the cached dots", accented, dots)
+	}
 }
 
-// isolate points the history at a temporary directory.
+// isolate points the history at a temporary directory. Functions handed
+// to the UI goroutine and never run are dropped at the end of the test.
 func isolate(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("APPDATA", dir)
 	t.Setenv("XDG_CONFIG_HOME", dir)
 	t.Setenv("HOME", dir)
+	t.Cleanup(func() {
+		uiQueue.mu.Lock()
+		uiQueue.fns = nil
+		uiQueue.mu.Unlock()
+	})
 }
 
 // TestRunEndToEnd runs a benchmark of fake resolvers through the window,
@@ -539,6 +964,8 @@ func TestRunEndToEnd(t *testing.T) {
 	}
 	done := make(chan struct{})
 	u.onFinish = func() { close(done) }
+	// A run started from the Table stays there, updating it live.
+	u.showPage(pageTable)
 	// The test driver runs fyne.Do on the calling goroutine, so from here
 	// the run owns the window until it signals done.
 	u.startRun()
@@ -553,30 +980,50 @@ func TestRunEndToEnd(t *testing.T) {
 		t.Fatalf("after the run: live %v, measured %d, first %q", v.live, v.measured, v.rows[0].title)
 	}
 	b := u.bench
+	if u.page != pageTable || len(b.table.rows) != 2 || b.table.rows[0].title != "Fast" {
+		t.Errorf("after a run from the Table: page %d, %d table rows", u.page, len(b.table.rows))
+	}
+	if b.yours.value != "—" || b.saving.value != "—" {
+		t.Errorf("without the system's resolvers there is no baseline: %q, %q", b.yours.value, b.saving.value)
+	}
+	u.showPage(pageChart)
 	if got := b.chart.data.rows; len(got) != 2 || got[0].title != "Fast" {
 		t.Errorf("chart rows = %+v", got)
 	}
-	if got := b.fastest.text.Text; got != msText(v.rows[0].res.Cached.Mean) {
-		t.Errorf("fastest readout = %q", got)
+	if got := b.fastest.value + " " + b.fastest.unit; got != msText(v.rows[0].res.Cached.Mean) {
+		t.Errorf("fastest figure = %q", got)
 	}
-	if got := b.measured.text.Text; got != "2/2" {
-		t.Errorf("measured readout = %q", got)
+	if got := b.measured.value; got != "2/2" {
+		t.Errorf("measured figure = %q", got)
+	}
+	if got := b.eyebrow.Text(); !strings.HasPrefix(got, "Completed · 5 rounds · ") {
+		t.Errorf("status line = %q", got)
 	}
 	if b.inspector.row == nil || b.inspector.row.key != v.rows[0].key {
 		t.Errorf("the inspector should show the fastest resolver when there is no baseline")
 	}
-	b.modes.Select(subTable)
+	u.showPage(pageTable)
 	if len(b.table.rows) != 2 {
 		t.Errorf("table has %d rows", len(b.table.rows))
 	}
-	if len(u.history.entries) != 1 || u.rail.nav[pageHistory].count != "1" {
-		t.Errorf("history has %d runs (badge %q), want 1", len(u.history.entries), u.rail.nav[pageHistory].count)
+	if len(u.history.entries) != 1 || u.header.tabs[pageHistory].count != "1" {
+		t.Errorf("history has %d runs (count %q), want 1", len(u.history.entries), u.header.tabs[pageHistory].count)
 	}
-	if got := u.rail.status.text.Text; !strings.HasPrefix(got, "2/2 measured · ") {
-		t.Errorf("rail status = %q", got)
+	if got := u.header.status.Text(); !strings.HasPrefix(got, "2/2 measured · ") {
+		t.Errorf("header status = %q", got)
 	}
-	if u.rail.run.Text != "Run benchmark" || u.rail.export.Disabled() {
-		t.Errorf("run button = %q, export disabled %v", u.rail.run.Text, u.rail.export.Disabled())
+	// The verdict strip already says so on the Table, so the header does
+	// not; on History it does.
+	if u.header.status.Visible() {
+		t.Error("the header repeats the verdict strip on the Table")
+	}
+	u.showPage(pageHistory)
+	if !u.header.status.Visible() {
+		t.Error("the header's status is hidden on History")
+	}
+	u.showPage(pageTable)
+	if h := u.header; h.run.Text() != "Run benchmark" || h.run.variant != btnPrimary || h.export.Disabled() {
+		t.Errorf("run button = %q (variant %d), export disabled %v", h.run.Text(), h.run.variant, h.export.Disabled())
 	}
 	if b.progress.frac >= 0 {
 		t.Errorf("progress line still showing at %v", b.progress.frac)
@@ -667,6 +1114,55 @@ func TestChartEdgeCases(t *testing.T) {
 		t.Fatalf("renderer rows = %d, want %d", len(c.body.rend.rows), len(c.data.rows))
 	}
 
+	// Drawn for many rows, then few, as when a long imported list is
+	// removed, it lets the spare rows go and keeps nothing past the
+	// objects it draws.
+	few := c.data.rows
+	c.data.rows = slices.Repeat(few, 300/len(few)+1)
+	rend.Layout(fyne.NewSize(900, 400))
+	if got := len(c.body.rend.rows); got != len(c.data.rows) {
+		t.Fatalf("renderer rows = %d, want %d", got, len(c.data.rows))
+	}
+	c.data.rows = few
+	rend.Layout(fyne.NewSize(900, 400))
+	if got := c.body.rend.rows; len(got) != len(few) || cap(got) > chartKeepRows {
+		t.Errorf("after shrinking: %d rows, room for %d", len(got), cap(got))
+	}
+	objs := rend.Objects()
+	for i, o := range objs[len(objs):cap(objs)] {
+		if o != nil {
+			t.Fatalf("object %d past the drawn ones is kept", len(objs)+i)
+		}
+	}
+
+	// So too the dashes of the line at the user's own resolver, drawn down
+	// a long chart and then a short one.
+	c.data.rows = slices.Repeat(few, 300/len(few)+1)
+	rend.Layout(fyne.NewSize(900, float32(len(c.data.rows)*chartRowH)))
+	long := len(c.body.rend.dashes)
+	c.data.rows = few
+	rend.Layout(fyne.NewSize(900, 400))
+	if got := c.body.rend.dashes; long <= chartKeepDashes || len(got) != int(math.Ceil(400.0/(dashLen+dashGap))) || cap(got) > chartKeepDashes {
+		t.Errorf("dashes: %d down the long chart, then %d with room for %d", long, len(got), cap(got))
+	}
+
+	// Laid out at no size, as before the window is, it sizes nothing
+	// negatively; with no rows, it draws nothing.
+	for _, size := range []fyne.Size{{}, {Width: 1, Height: 1}} {
+		rend.Layout(size)
+		for _, o := range rend.Objects() {
+			if s := o.Size(); s.Width < 0 || s.Height < 0 {
+				t.Errorf("at %v: %T sized %v", size, o, s)
+			}
+		}
+	}
+	c.data.rows = nil
+	rend.Layout(fyne.NewSize(900, 400))
+	if n := len(rend.Objects()); n != 0 {
+		t.Errorf("with no rows: %d objects drawn", n)
+	}
+	c.data.rows = few
+
 	// Scale with >=75% zero-mean rows must fall back to max instead of returning 0.
 	d := chartData{kinds: []bench.Kind{bench.Cached}, valueKind: bench.Cached}
 	for i := range 10 {
@@ -754,8 +1250,9 @@ func TestHistoryLabelsAndDelete(t *testing.T) {
 }
 
 // TestHistoryFastestLazy checks the saved runs are read for their fastest
-// resolvers only as their rows are drawn, once each, and forgotten once
-// they are no longer saved.
+// resolvers only as their rows are drawn, once each, never on the UI
+// goroutine, and forgotten once they are no longer saved; and that a
+// reload or closing the window drops what is yet to be read.
 func TestHistoryFastestLazy(t *testing.T) {
 	isolate(t)
 	a := test.NewTempApp(t)
@@ -778,31 +1275,50 @@ func TestHistoryFastestLazy(t *testing.T) {
 	if len(h.entries) != n {
 		t.Fatalf("%d saved runs listed, want %d", len(h.entries), n)
 	}
+	h.waitBest()
 
-	// Only the runs drawn have been read.
-	drawn := make(map[string]bool)
+	// Only the runs drawn have been read, and they are drawn with what was
+	// read.
+	drawn := make(map[string]*runItemRenderer)
 	for _, it := range objectsOf[*runItem](h.root) {
 		if it.Visible() && it.id >= 0 && it.id < len(h.entries) {
-			drawn[h.entries[it.id].Path] = true
+			drawn[h.entries[it.id].Path] = test.WidgetRenderer(it).(*runItemRenderer)
 		}
 	}
 	if len(drawn) == 0 || len(drawn) == n {
 		t.Fatalf("%d of %d runs drawn; the test needs some, but not all", len(drawn), n)
 	}
 	for _, e := range h.entries {
-		if _, read := h.best[e.Path]; read != drawn[e.Path] {
-			t.Errorf("%s: read %v, drawn %v", filepath.Base(e.Path), read, drawn[e.Path])
+		r := drawn[e.Path]
+		if _, read := h.best[e.Path]; read != (r != nil) {
+			t.Errorf("%s: read %v, drawn %v", filepath.Base(e.Path), read, r != nil)
+		}
+		if r != nil && (r.best.Text != h.best[e.Path] || !strings.HasSuffix(r.best.Text, " ms · Cloudflare")) {
+			t.Errorf("%s: drawn with %q", filepath.Base(e.Path), r.best.Text)
 		}
 	}
+	if len(h.asked) != 0 {
+		t.Errorf("%d runs asked for and never read", len(h.asked))
+	}
 
-	// Asking for a run's label reads it once; the answer is kept even after
-	// the file is gone. A run that cannot be read is tried only once too.
-	oldest, older := h.entries[n-1].Path, h.entries[n-2].Path
-	if drawn[oldest] || drawn[older] {
+	// Asking for a run's label does not read it there and then: the answer
+	// comes from the reader, once, and is kept even after the file is gone.
+	// A run that cannot be read is tried only once too.
+	oldest, older, stale := h.entries[n-1].Path, h.entries[n-2].Path, h.entries[n-3].Path
+	if drawn[oldest] != nil || drawn[older] != nil || drawn[stale] != nil {
 		t.Fatal("the oldest runs should be out of view")
 	}
+	for range 2 {
+		if got := h.fastestLabel(oldest); got != "" || !h.asked[oldest] {
+			t.Fatalf("asked for the oldest run: %q, queued %v", got, h.asked[oldest])
+		}
+	}
+	if _, ok := h.best[oldest]; ok {
+		t.Fatal("the oldest run was read on the UI goroutine")
+	}
+	h.waitBest()
 	got := h.fastestLabel(oldest)
-	if !strings.HasSuffix(got, " ms · Cloudflare") || h.best[oldest] != got {
+	if !strings.HasSuffix(got, " ms · Cloudflare") || h.best[oldest] != got || h.asked[oldest] {
 		t.Errorf("fastest in the oldest run = %q", got)
 	}
 	if err := os.Remove(oldest); err != nil {
@@ -812,17 +1328,27 @@ func TestHistoryFastestLazy(t *testing.T) {
 		t.Errorf("the run was read again: %q, want %q", again, got)
 	}
 	missing := filepath.Join(dir, "missing.json")
-	if got := h.fastestLabel(missing); got != "" {
-		t.Errorf("an unreadable run's label = %q", got)
-	}
-	if _, ok := h.best[missing]; !ok {
-		t.Error("an unreadable run should be remembered")
+	h.fastestLabel(missing)
+	h.waitBest()
+	if b, ok := h.best[missing]; !ok || b != "" {
+		t.Errorf("an unreadable run: remembered %v as %q", ok, b)
 	}
 	h.fastestLabel(older)
+	h.waitBest()
 
 	// Reloading forgets the runs no longer saved, and keeps the rest
-	// without drawing them.
+	// without drawing them. What the last generation had yet to read is
+	// dropped: it is read again only when a row asks for it again.
+	h.fastestLabel(stale)
+	gen := h.loadGen
 	h.reload()
+	if h.loadGen == gen || h.reader != nil || len(h.asked) != 0 {
+		t.Errorf("reload kept generation %d's reader", gen)
+	}
+	h.waitBest()
+	if _, ok := h.best[stale]; ok {
+		t.Error("the last generation's read was kept")
+	}
 	if _, ok := h.best[oldest]; ok {
 		t.Error("a deleted run is still remembered")
 	}
@@ -831,6 +1357,50 @@ func TestHistoryFastestLazy(t *testing.T) {
 	}
 	if _, ok := h.best[older]; !ok {
 		t.Error("a run still saved was forgotten on reload")
+	}
+
+	// Closing the window stops reading for good.
+	h.fastestLabel(stale)
+	u.win.Close()
+	if got := h.fastestLabel(older); !h.closed || h.reader != nil || got != h.best[older] {
+		t.Errorf("after closing: closed %v, reader %v", h.closed, h.reader != nil)
+	}
+	h.fastestLabel(h.entries[n-4].Path)
+	h.waitBest()
+	if _, ok := h.best[stale]; ok || h.reader != nil {
+		t.Errorf("read after the window closed: %v, reader %v", ok, h.reader != nil)
+	}
+}
+
+// TestHistoryChangedTint checks the Changed figure is tinted by how the
+// runs compare: good news if every resolver that changed got faster, a
+// warning if every one got slower, muted if none changed, and plain if
+// some did each.
+func TestHistoryChangedTint(t *testing.T) {
+	isolate(t)
+	a := test.NewTempApp(t)
+	u := newUI(a, "test", nil, nil)
+	h := u.history
+	r := test.WidgetRenderer(h.changed).(*kpiRenderer)
+	for _, mode := range []ThemeMode{ModeLight, ModeDark} {
+		a.Settings().SetTheme(newTheme(mode))
+		p := palettes[newTheme(mode).variant(theme.VariantLight)]
+		for _, c := range []struct {
+			faster, slower int
+			ink            fyne.ThemeColorName
+		}{
+			{3, 0, colorGoodInk},
+			{0, 2, colorWarnInk},
+			{0, 0, colorTextMuted},
+			{2, 1, theme.ColorNameForeground},
+		} {
+			h.setChanged(c.faster, c.slower)
+			value, unit := strconv.Itoa(c.faster+c.slower), fmt.Sprintf("%d faster · %d slower", c.faster, c.slower)
+			if h.changed.ink != c.ink || r.value.Color != p[c.ink] || r.value.Text != value || r.unit.Text != unit {
+				t.Errorf("%d faster, %d slower in %s: %q %q in %v (%s), want %q %q in %v (%s)", c.faster, c.slower, mode,
+					r.value.Text, r.unit.Text, r.value.Color, h.changed.ink, value, unit, p[c.ink], c.ink)
+			}
+		}
 	}
 }
 
@@ -865,9 +1435,9 @@ func TestScreenshots(t *testing.T) {
 	modes := []ThemeMode{ModeLight, ModeDark}
 	icon, _ := os.ReadFile(filepath.Join("..", "..", "cmd", "querymark", "Icon.png"))
 	open := func(mode ThemeMode, sys []resolver.Resolver) *ui {
-		a := test.NewTempApp(t)
+		var a fyne.App = test.NewTempApp(t)
 		if icon != nil {
-			a.SetIcon(fyne.NewStaticResource("Icon.png", icon))
+			a = iconApp{a, fyne.NewStaticResource("Icon.png", icon)}
 		}
 		a.Preferences().SetString(prefTheme, string(mode))
 		u := newUI(a, "1.0.0", sys, nil)
@@ -912,7 +1482,7 @@ func TestScreenshots(t *testing.T) {
 		b := u.bench
 
 		// A run in progress: first before any timings, then while measuring.
-		u.rail.setRunning(true)
+		u.header.setRunning(true)
 		b.setRunning(true)
 		u.setProgress(progress{step: 1, label: "Checking resolvers", detail: "4/11", frac: 0.36})
 		pending := make([]bench.ResolverResult, len(doc.Result.Results))
@@ -924,7 +1494,7 @@ func TestScreenshots(t *testing.T) {
 		u.setProgress(progress{step: 3, label: "Measuring", detail: "64% · ~14s left", frac: 0.64})
 		u.showDoc(doc, true)
 		shot(u, "running-measuring", mode)
-		u.rail.setRunning(false)
+		u.header.setRunning(false)
 		b.setRunning(false)
 		u.showDoc(doc, false)
 
@@ -938,16 +1508,16 @@ func TestScreenshots(t *testing.T) {
 		shot(u, "benchmark-uncached", mode)
 		b.kinds.Select(0)
 		b.selectResolver(u.current.rows[0].key)
-		b.modes.Select(subTable)
+		u.showPage(pageTable)
 		shot(u, "benchmark-table", mode)
-		b.modes.Select(subFindings)
+		u.showPage(pageFindings)
 		shot(u, "benchmark-findings", mode)
-		b.modes.Select(subChart)
 		u.showPage(pageResolvers)
 		shot(u, "resolvers", mode)
 		u.showPage(pageHistory)
+		u.history.waitBest()
 		shot(u, "history", mode)
-		u.showPage(pageBenchmark)
+		u.showPage(pageChart)
 		u.showSettings()
 		shot(u, "settings", mode)
 		u.win.Canvas().Overlays().Remove(u.win.Canvas().Overlays().Top())
@@ -966,6 +1536,15 @@ func TestScreenshots(t *testing.T) {
 		}
 	}
 }
+
+// iconApp is an app with an icon. Fyne's test app has none, whatever it
+// is given, so the header's brand would draw without it.
+type iconApp struct {
+	fyne.App
+	icon fyne.Resource
+}
+
+func (a iconApp) Icon() fyne.Resource { return a.icon }
 
 // copyRuns copies the saved runs in src to dst.
 func copyRuns(t *testing.T, src, dst string) {
@@ -1013,33 +1592,43 @@ func TestThemeSwitchInPlace(t *testing.T) {
 	check := func(v fyne.ThemeVariant) {
 		t.Helper()
 		p := palettes[v]
-		for name, got := range map[string]color.Color{
-			"system row":         b.chart.body.rend.rows[sys].bg.FillColor,
-			"active nav item":    test.WidgetRenderer(u.rail.nav[pageBenchmark]).(*navItemRenderer).bg.FillColor,
-			"segmented track":    test.WidgetRenderer(b.modes).(*segmentedRenderer).track.FillColor,
-			"sparkline frame":    test.WidgetRenderer(b.inspector.spark).(*sparklineRenderer).frame.FillColor,
-			"verdict accent":     b.accent.rect.FillColor,
-			"readout text":       b.fastest.text.Color,
-			"axis heading":       test.WidgetRenderer(b.chart.axis).(*chartAxisRenderer).heading.Color,
-			"stat cell":          b.inspector.cells[0][0].text.Color,
-			"inspector pill":     test.WidgetRenderer(b.inspector.proto).(*pillRenderer).bg.FillColor,
-			"hidden empty state": b.empty.root.Objects[0].(*themedRect).rect.FillColor,
+		h := u.header
+		sr := test.WidgetRenderer(b.inspector.spark).(*sparklineRenderer)
+		for name, probe := range map[string]struct {
+			got  color.Color
+			want fyne.ThemeColorName
+		}{
+			"system row":         {b.chart.body.rend.rows[sys].bg.FillColor, colorHighlight},
+			"active tab":         {test.WidgetRenderer(h.tabs[pageChart]).(*navTabRenderer).indicator.FillColor, theme.ColorNamePrimary},
+			"inactive tab":       {test.WidgetRenderer(h.tabs[pageHistory]).(*navTabRenderer).text.Color, colorTextSecondary},
+			"run button":         {test.WidgetRenderer(h.run).(*uiButtonRenderer).bg.FillColor, colorCTABg},
+			"ghost button ink":   {test.WidgetRenderer(h.settings).(*uiButtonRenderer).text.Color, colorTextSecondary},
+			"segmented track":    {test.WidgetRenderer(b.kinds).(*segmentedRenderer).track.FillColor, colorTrack},
+			"input well":         {test.WidgetRenderer(b.search).(*uiInputRenderer).bg.FillColor, colorInput},
+			"check box":          {test.WidgetRenderer(b.full).(*uiCheckRenderer).box.FillColor, colorPanel},
+			"sparkline baseline": {sr.base.FillColor, colorAxis},
+			"sparkline guide":    {sr.guide.FillColor, colorGrid},
+			"chart cached dot":   {b.chart.body.rend.rows[0].marks[bench.Cached].FillColor, colorSeriesCached},
+			"chart row rule":     {b.chart.body.rend.rows[0].rule.FillColor, colorGrid},
+			"verdict dot":        {b.dot.rect.FillColor, theme.ColorNameWarning},
+			"KPI figure":         {test.WidgetRenderer(b.fastest).(*kpiRenderer).value.Color, theme.ColorNameForeground},
+			"KPI saving":         {test.WidgetRenderer(b.saving).(*kpiRenderer).value.Color, colorGoodInk},
+			"axis heading":       {test.WidgetRenderer(b.chart.axis).(*chartAxisRenderer).heading.Color, colorTextMuted},
+			"stat cell":          {b.inspector.cells[0][0].text.Color, theme.ColorNameForeground},
+			"check pill":         {test.WidgetRenderer(b.inspector.nx.pill).(*pillRenderer).bg.FillColor, colorPanel},
+			"hidden empty state": {b.empty.root.Objects[0].(*themedRect).rect.FillColor, colorSurface},
 		} {
-			want := map[string]fyne.ThemeColorName{
-				"system row":         colorHighlight,
-				"active nav item":    colorPanel,
-				"segmented track":    colorPanel,
-				"sparkline frame":    colorSurface,
-				"verdict accent":     theme.ColorNameWarning,
-				"readout text":       theme.ColorNameForeground,
-				"axis heading":       colorTextMuted,
-				"stat cell":          theme.ColorNameForeground,
-				"inspector pill":     colorPanel,
-				"hidden empty state": colorSurface,
-			}[name]
-			if got != p[want] {
-				t.Errorf("%s = %v, want %s %v", name, got, want, p[want])
+			if probe.got != p[probe.want] {
+				t.Errorf("%s = %v, want %s %v", name, probe.got, probe.want, p[probe.want])
 			}
+		}
+		if sr.buf == nil || sr.key.dark != (v == theme.VariantDark) {
+			t.Errorf("sparkline raster did not re-render for variant %v (dark=%v)", v, sr.key.dark)
+		}
+		// Icons are tinted for the variant: the run button's in its ink,
+		// the ghost buttons' in the secondary ink.
+		if got, want := test.WidgetRenderer(h.settings).(*uiButtonRenderer).img.Resource, iconSettings.tinted(p[colorTextSecondary]); got != want {
+			t.Errorf("settings icon = %v, want %v", got.Name(), want.Name())
 		}
 	}
 	check(theme.VariantLight)
@@ -1058,26 +1647,35 @@ func TestInspector(t *testing.T) {
 
 	in.show(v, "1.1.1.1")
 	cf := v.row("1.1.1.1").res
-	if in.title.Text != "Cloudflare" || in.rank.label != "#1 of 4" || !in.rank.Visible() || in.system.Visible() {
-		t.Errorf("header: %q, %q (shown %v), Your DNS shown %v", in.title.Text, in.rank.label, in.rank.Visible(), in.system.Visible())
+	if got := in.content.MinSize().Width; got > inspectorW-32 {
+		t.Errorf("the inspector's content needs %v, more than its pane's %v", got, inspectorW-32)
 	}
-	if !in.callout.Visible() || !strings.HasPrefix(in.calloutHead.text.Text, "−") ||
-		!strings.HasPrefix(in.calloutBody.text.Text, "Faster") || !strings.HasSuffix(in.calloutBody.text.Text, "p < 0.0001") {
-		t.Errorf("callout: %q / %q", in.calloutHead.text.Text, in.calloutBody.text.Text)
+	if in.title.Text() != "Cloudflare" || in.spec.Text() != "1.1.1.1" || in.system.Visible() || in.state.Visible() {
+		t.Errorf("header: %q, %q, Your DNS shown %v, state shown %v", in.title.Text(), in.spec.Text(), in.system.Visible(), in.state.Visible())
 	}
-	if got := in.cells[0][bench.Cached].text.Text; got != numText(cf.Cached.Mean, cf.Cached.N) {
+	if got := in.meta.Text(); got != "#1 of 4 · IPv4 · 100% answered" {
+		t.Errorf("metadata = %q", got)
+	}
+	if !in.callout.Visible() || !strings.HasPrefix(in.calloutHead.Text(), "−") ||
+		!strings.HasPrefix(in.calloutBody.Text(), "Faster") || !strings.HasSuffix(in.calloutBody.Text(), "p < 0.0001") {
+		t.Errorf("callout: %q / %q", in.calloutHead.Text(), in.calloutBody.Text())
+	}
+	if in.calloutDot.fill != theme.ColorNameSuccess {
+		t.Errorf("callout dot = %s", in.calloutDot.fill)
+	}
+	if got := in.cells[0][bench.Cached].Text(); got != numText(cf.Cached.Mean, cf.Cached.N) {
 		t.Errorf("cached mean cell = %q", got)
 	}
-	if got := in.cells[8][bench.DotCom].text.Text; got != "50/50" {
+	if got := in.cells[8][bench.DotCom].Text(); got != "50/50" {
 		t.Errorf("answered cell = %q", got)
 	}
 	spark := test.WidgetRenderer(in.spark).(*sparklineRenderer)
-	if len(spark.trace) < 49 || !strings.HasSuffix(in.sparkNote.text.Text, "50 samples") {
-		t.Errorf("sparkline: %d segments, note %q", len(spark.trace), in.sparkNote.text.Text)
+	if len(in.spark.series) != 3 || spark.buf == nil || !strings.HasPrefix(in.sparkNote.Text(), "median ") {
+		t.Errorf("default All sparkline: %d series, buf %v, note %q", len(in.spark.series), spark.buf != nil, in.sparkNote.Text())
 	}
-	in.kinds.Select(int(bench.Uncached))
-	if want := fmt.Sprintf("median %.1f", cf.Uncached.Median); !strings.HasPrefix(in.sparkNote.text.Text, want) {
-		t.Errorf("after choosing uncached: note %q, want %q…", in.sparkNote.text.Text, want)
+	in.kinds.Select(int(bench.Uncached) + 1)
+	if want := fmt.Sprintf("median %.1f", cf.Uncached.Median); !strings.HasPrefix(in.sparkNote.Text(), want) || !strings.HasSuffix(in.sparkNote.Text(), "50 samples") {
+		t.Errorf("after choosing uncached: note %q, want %q…", in.sparkNote.Text(), want)
 	}
 	if in.nx.pill.label != "Not tested" || in.sec.pill.label != "Off" || in.conn.root.Visible() {
 		t.Errorf("checks: %q, %q, connection shown %v", in.nx.pill.label, in.sec.pill.label, in.conn.root.Visible())
@@ -1085,24 +1683,218 @@ func TestInspector(t *testing.T) {
 
 	// Copying the address gives brief feedback, ended by the next resolver.
 	test.Tap(in.copyBtn)
-	if got := fyne.CurrentApp().Clipboard().Content(); got != "1.1.1.1" || in.copyBtn.Text != "Copied" {
-		t.Errorf("after Copy: clipboard %q, button %q", got, in.copyBtn.Text)
+	if got := fyne.CurrentApp().Clipboard().Content(); got != "1.1.1.1" || in.copyBtn.Text() != "Copied" || in.copyBtn.icon != iconCheck {
+		t.Errorf("after Copy: clipboard %q, button %q", got, in.copyBtn.Text())
 	}
 	in.show(v, "192.168.1.1")
-	if in.copyBtn.Text != "Copy" || in.copyTimer != nil {
-		t.Errorf("Copy feedback outlived its resolver: %q", in.copyBtn.Text)
+	if in.copyBtn.Text() != "Copy" || in.copyBtn.icon != iconCopy || in.copyTimer != nil {
+		t.Errorf("Copy feedback outlived its resolver: %q", in.copyBtn.Text())
 	}
 	if in.callout.Visible() || !in.system.Visible() {
 		t.Errorf("baseline: callout shown %v, Your DNS shown %v", in.callout.Visible(), in.system.Visible())
 	}
 
 	in.show(v, "192.0.2.1")
-	if in.rank.Visible() || in.cells[0][0].text.Text != "—" || in.sparkNote.text.Text != "no samples yet" {
-		t.Errorf("unmeasured: rank shown %v, mean %q, note %q", in.rank.Visible(), in.cells[0][0].text.Text, in.sparkNote.text.Text)
+	if got := in.meta.Text(); got != "Not measured · IPv4" || !in.state.Visible() || in.cells[0][0].Text() != "—" || in.sparkNote.Text() != "no samples yet" {
+		t.Errorf("unmeasured: metadata %q, state shown %v, mean %q, note %q", got, in.state.Visible(), in.cells[0][0].Text(), in.sparkNote.Text())
 	}
 	in.show(nil, "")
 	if in.content.Visible() || !in.empty.Visible() {
 		t.Error("with nothing to inspect, the placeholder should show")
+	}
+}
+
+// TestInspectorLayout checks the inspector in a 1280×820 window: open on
+// its pane with no boxes or edges, its lines aligned, and everything for
+// an encrypted resolver, its four checks included, in view unscrolled.
+func TestInspectorLayout(t *testing.T) {
+	isolate(t)
+	for _, mode := range []ThemeMode{ModeLight, ModeDark} {
+		a := test.NewTempApp(t)
+		a.Preferences().SetString(prefTheme, string(mode))
+		u := newUI(a, "test", nil, nil)
+		u.win.Resize(fyne.NewSize(1280, 820))
+		u.showDoc(richDoc(false), false)
+		u.bench.selectResolver("quic://dns.adguard-dns.com")
+		in := u.bench.inspector
+		p := palettes[newTheme(mode).variant(theme.VariantLight)]
+		d := fyne.CurrentApp().Driver()
+		pos := func(o fyne.CanvasObject) fyne.Position { return d.AbsolutePositionForObject(o) }
+		middle := func(o fyne.CanvasObject) float32 { return pos(o).Y + o.Size().Height/2 }
+		near := func(a, b float32) bool { return math.Abs(float64(a-b)) < 0.01 }
+
+		// No box in a box: not one edge, nor a card in the surface color.
+		// (The switcher's thumb is white in the light, as the surface is.)
+		thumb := test.WidgetRenderer(in.kinds).(*segmentedRenderer).thumb
+		for _, r := range objectsOf[*canvas.Rectangle](in.root) {
+			if r.Visible() && (r.StrokeWidth > 0 || r != thumb && r.FillColor == p[colorSurface]) {
+				t.Errorf("%s: the inspector draws a box: fill %v, edge %v %v, %v at %v", mode, r.FillColor, r.StrokeWidth, r.StrokeColor, r.Size(), pos(r))
+			}
+		}
+
+		// The comparison: the dot centered on its first line, and both
+		// lines from one edge.
+		if !in.callout.Visible() || !near(middle(in.calloutDot.rect), middle(in.calloutHead)) || pos(in.calloutHead).X != pos(in.calloutBody).X ||
+			pos(in.calloutDot.rect).X+in.calloutDot.rect.Size().Width >= pos(in.calloutHead).X {
+			t.Errorf("%s: callout dot at %v, head at %v, body at %v", mode, pos(in.calloutDot.rect), pos(in.calloutHead), pos(in.calloutBody))
+		}
+		// The address level with its Copy button.
+		if !near(middle(in.spec.text), middle(in.copyBtn)) {
+			t.Errorf("%s: address centered at %v, Copy at %v", mode, middle(in.spec.text), middle(in.copyBtn))
+		}
+		// The compact switcher level with its heading.
+		if in.kinds.MinSize().Height != segCompactH {
+			t.Errorf("%s: switcher %v tall", mode, in.kinds.MinSize().Height)
+		}
+		for _, l := range objectsOf[*themedText](in.content) {
+			if l.Text() == "RTT samples" && !near(middle(l.text), middle(in.kinds)) {
+				t.Errorf("%s: RTT samples centered at %v, switcher at %v", mode, middle(l.text), middle(in.kinds))
+			}
+		}
+		// Each statistic's name on its figures' baseline.
+		baseline := func(tx *canvas.Text) float32 {
+			_, b := d.RenderedTextSize(tx.Text, tx.TextSize, tx.TextStyle, nil)
+			return pos(tx).Y + (tx.Size().Height-tx.MinSize().Height)/2 + b
+		}
+		names := 0
+		for _, l := range objectsOf[*themedText](in.content) {
+			for i, st := range inspectorStats {
+				if l.Text() != st.name {
+					continue
+				}
+				names++
+				for k, cell := range in.cells[i] {
+					if !near(baseline(l.text), baseline(cell.text)) {
+						t.Errorf("%s: %s on %v, its %v figure on %v", mode, st.name, baseline(l.text), bench.Kind(k), baseline(cell.text))
+					}
+				}
+			}
+		}
+		if names != len(inspectorStats) {
+			t.Errorf("%s: %d statistics named", mode, names)
+		}
+
+		// Everything in view, unscrolled, down to the fourth check.
+		bottom := pos(in.root).Y + in.root.Size().Height
+		for _, c := range []*checkRow{in.nx, in.rebind, in.sec, in.conn} {
+			if !c.root.Visible() || pos(c.root).Y+c.root.Size().Height > bottom {
+				t.Errorf("%s: check %q at %v, out of view below %v", mode, c.pill.label, pos(c.root).Y+c.root.Size().Height, bottom)
+			}
+		}
+		u.win.Close()
+	}
+}
+
+// TestSparkline checks the inspector's smooth anti-aliased spline curves:
+// open on the pane with no frame, color-coded across Cached/Uncached/.com
+// in multi-series mode, single-kind wave with outlier dots, single-sample
+// dot, theme switching, and buffer release when empty or zero-sized.
+func TestSparkline(t *testing.T) {
+	test.NewTempApp(t).Settings().SetTheme(newTheme(ModeDark))
+	p := palettes[theme.VariantDark]
+	s := newSparkline()
+	w := test.NewTempWindow(t, s)
+	w.SetPadded(false)
+	w.Resize(fyne.NewSize(288, sparkH))
+	r := test.WidgetRenderer(s).(*sparklineRenderer)
+	for _, o := range r.Objects() {
+		if o != r.none {
+			t.Errorf("with no samples, it draws %T", o)
+		}
+	}
+	if r.buf != nil {
+		t.Error("empty sparkline should not retain an image buffer")
+	}
+
+	rng := rand.New(rand.NewPCG(1, 2))
+	mkSamples := func(base, spread float64) []float64 {
+		out := make([]float64, 50)
+		for i := range out {
+			out[i] = base + rng.Float64()*spread
+		}
+		out[7], out[30] = base+spread*2.6, base+spread*2.1
+		return out
+	}
+	cached := mkSamples(15, 5)
+	uncached := mkSamples(48, 12)
+	dotcom := mkSamples(82, 16)
+
+	hasNearColor := func(img *image.NRGBA, want color.Color) bool {
+		wc := color.NRGBAModel.Convert(want).(color.NRGBA)
+		diff := func(a, b uint8) int {
+			if a > b {
+				return int(a - b)
+			}
+			return int(b - a)
+		}
+		for i := 0; i+3 < len(img.Pix); i += 4 {
+			if img.Pix[i+3] >= 200 && diff(img.Pix[i], wc.R) <= 12 && diff(img.Pix[i+1], wc.G) <= 12 && diff(img.Pix[i+2], wc.B) <= 12 {
+				return true
+			}
+		}
+		return false
+	}
+
+	// Multi-series mode draws all three color-coded spline waves on open guides.
+	s.set([]sparkSeries{
+		{samples: dotcom, median: 90, p95: 108, color: colorSeriesDotCom},
+		{samples: uncached, median: 54, p95: 72, color: colorSeriesUncached},
+		{samples: cached, median: 17.5, p95: 22, color: colorSeriesCached},
+	})
+	y0, y1 := r.guide.Position().Y, r.base.Position().Y
+	if r.guide.FillColor != p[colorGrid] || r.mid.FillColor != p[colorGrid] || r.base.FillColor != p[colorAxis] ||
+		r.guide.Size().Height != 1 || r.base.Size().Height != 1 ||
+		y0 != float32(math.Trunc(float64(y0))) || y1 != float32(math.Trunc(float64(y1))) {
+		t.Errorf("guides %v/%v at %v, baseline %v at %v", r.guide.FillColor, r.mid.FillColor, y0, r.base.FillColor, y1)
+	}
+	if r.buf == nil || !slices.Contains(r.Objects(), fyne.CanvasObject(r.plot)) {
+		t.Fatal("multi-series sparkline did not render plot image")
+	}
+	for _, k := range bench.Kinds {
+		if !hasNearColor(r.buf, p[seriesColor(k)]) {
+			t.Errorf("multi-series plot missing %v wave color %v", k, p[seriesColor(k)])
+		}
+	}
+	for _, l := range []struct {
+		t    *canvas.Text
+		text string
+		y    float32
+	}{{r.hi, fmt.Sprintf("%.1f", slices.Max(dotcom)), y0 + 0.5}, {r.lo, fmt.Sprintf("%.1f", slices.Min(cached)), y1 + 0.5}} {
+		if l.t.Text != l.text || math.Abs(float64(l.t.Position().Y+l.t.Size().Height/2-l.y)) > 0.01 ||
+			l.t.Position().X+l.t.Size().Width != sparkGutter-sparkLabelGap || !l.t.TextStyle.Monospace || l.t.Position().Y < 0 {
+			t.Errorf("label %q at %v, %v; want %q centered on %v", l.t.Text, l.t.Position(), l.t.Size(), l.text, l.y)
+		}
+	}
+
+	// Single-kind mode draws only that kind's color-coded curve and reuses the buffer.
+	prevBuf := r.buf
+	s.set([]sparkSeries{{samples: uncached, median: 54, p95: 72, color: colorSeriesUncached}})
+	if r.buf != prevBuf {
+		t.Error("single-kind update at the same size should reuse the pixel buffer")
+	}
+	if !hasNearColor(r.buf, p[colorSeriesUncached]) || hasNearColor(r.buf, p[colorSeriesCached]) {
+		t.Error("single-kind Uncached plot has wrong series color")
+	}
+
+	// Single sample draws a crisp dot without panicking.
+	s.set([]sparkSeries{{samples: []float64{20}, median: 20, p95: 20, color: colorSeriesCached}})
+	if r.buf == nil || !hasNearColor(r.buf, p[colorSeriesCached]) {
+		t.Error("single-sample plot did not draw dot")
+	}
+
+	// Empty again: releases buffer and keeps nothing past drawn objects.
+	s.set(nil)
+	if r.buf != nil || r.plot.Image != nil {
+		t.Error("clearing sparkline did not release its pixel buffer")
+	}
+	objs := r.Objects()
+	if len(objs) != 1 || objs[0] != r.none {
+		t.Errorf("no samples again: %d objects", len(objs))
+	}
+	for i, o := range objs[len(objs):cap(objs)] {
+		if o != nil {
+			t.Fatalf("object %d past the drawn ones is kept", len(objs)+i)
+		}
 	}
 }
 
@@ -1169,9 +1961,9 @@ func TestBenchmarkView(t *testing.T) {
 	if rows := b.chart.data.rows; len(rows) != 1 || rows[0].title != "Quad9" || rows[0].rank != 4 {
 		t.Errorf("filtered chart = %+v", rows)
 	}
-	b.modes.Select(subTable)
-	if len(b.table.rows) != 1 {
-		t.Errorf("filtered table has %d rows", len(b.table.rows))
+	b.setMode(subTable)
+	if len(b.table.rows) != 1 || !b.tableHint.Visible() || b.chartTools.Visible() {
+		t.Errorf("filtered table has %d rows; hint shown %v, chart tools shown %v", len(b.table.rows), b.tableHint.Visible(), b.chartTools.Visible())
 	}
 	b.search.SetText("")
 	if len(b.table.rows) != 5 {
@@ -1185,19 +1977,22 @@ func TestBenchmarkView(t *testing.T) {
 	if b.selected != key || b.inspector.row.key != key {
 		t.Errorf("after selecting %s in the table: selected %q", key, b.selected)
 	}
-	b.modes.Select(subChart)
+	b.setMode(subChart)
 	if b.chart.body.sel < 0 || b.chart.data.rows[b.chart.body.sel].key != key {
 		t.Errorf("chart selection %d does not follow the table", b.chart.body.sel)
 	}
 
-	b.inspectBtn.OnTapped()
-	if b.side.Visible() {
-		t.Error("the inspector should hide")
+	test.Tap(b.inspectBtn)
+	if b.side.Visible() || b.inspectBtn.toggled {
+		t.Error("the inspector should hide, and its button show it off")
 	}
-	b.inspectBtn.OnTapped()
-	b.modes.Select(subFindings)
-	if b.side.Visible() || !b.findingsPane.Visible() || b.chartPane.Visible() {
-		t.Error("findings should fill the workspace")
+	test.Tap(b.inspectBtn)
+	if !b.side.Visible() || !b.inspectBtn.toggled {
+		t.Error("the inspector should show again")
+	}
+	b.setMode(subFindings)
+	if b.side.Visible() || b.toolbar.Visible() || !b.findingsPane.Visible() || b.chartPane.Visible() || !b.strip.Visible() {
+		t.Error("findings should fill the workspace under the verdict strip, without toolbar or inspector")
 	}
 }
 
@@ -1205,19 +2000,30 @@ func TestNavigation(t *testing.T) {
 	isolate(t)
 	a := test.NewTempApp(t)
 	u := newUI(a, "test", nil, nil)
-	if u.page != pageBenchmark || !u.rail.nav[pageBenchmark].active || u.rail.status.text.Text == "" {
-		t.Fatalf("start: page %d", u.page)
+	h := u.header
+	if u.page != pageChart || !h.tabs[pageChart].active || !strings.HasPrefix(h.status.Text(), "Ready · ") {
+		t.Fatalf("start: page %d, status %q", u.page, h.status.Text())
 	}
-	if got := u.rail.nav[pageResolvers].count; got != fmt.Sprint(len(u.catalog.selected())) {
-		t.Errorf("resolvers badge = %q, want %d", got, len(u.catalog.selected()))
+	if len(h.tabs) != 5 {
+		t.Fatalf("%d tabs, want 5", len(h.tabs))
 	}
-	if !strings.HasPrefix(u.bench.headline.Text, "Ready to benchmark · ") {
-		t.Errorf("headline = %q", u.bench.headline.Text)
+	if got := h.tabs[pageResolvers].count; got != fmt.Sprint(len(u.catalog.selected())) {
+		t.Errorf("resolvers count = %q, want %d", got, len(u.catalog.selected()))
 	}
-	test.Tap(u.rail.nav[pageHistory])
-	if u.page != pageHistory || !u.pages[pageHistory].Visible() || u.pages[pageBenchmark].Visible() ||
-		!u.rail.nav[pageHistory].active || u.rail.nav[pageBenchmark].active {
+	if got := h.tabs[pageHistory].count; got != "" {
+		t.Errorf("history count with nothing saved = %q, want none", got)
+	}
+	if !strings.HasPrefix(u.bench.headline.Text(), "Ready to benchmark · ") || u.bench.kpis.Visible() {
+		t.Errorf("headline = %q, figures shown %v", u.bench.headline.Text(), u.bench.kpis.Visible())
+	}
+	test.Tap(h.tabs[pageHistory])
+	if u.page != pageHistory || !u.workspaces[wsHistory].Visible() || u.workspaces[wsBenchmark].Visible() ||
+		!h.tabs[pageHistory].active || h.tabs[pageChart].active {
 		t.Errorf("after tapping History: page %d", u.page)
+	}
+	test.Tap(h.tabs[pageFindings])
+	if u.page != pageFindings || u.bench.mode != subFindings || !u.workspaces[wsBenchmark].Visible() || u.workspaces[wsHistory].Visible() {
+		t.Errorf("after tapping Findings: page %d, mode %d", u.page, u.bench.mode)
 	}
 }
 
@@ -1249,8 +2055,8 @@ func TestShortcuts(t *testing.T) {
 	isolate(t)
 	a := test.NewTempApp(t)
 	u := newUI(a, "test", nil, nil)
-	if len(u.shortcuts) != 4 {
-		t.Fatalf("%d shortcuts bound, want 4", len(u.shortcuts))
+	if len(u.shortcuts) != 6 {
+		t.Fatalf("%d shortcuts bound, want 6", len(u.shortcuts))
 	}
 	// The test canvas does not pass shortcuts on to the canvas that holds
 	// them, so press them on the handler every shortcut is bound to, as the
@@ -1261,10 +2067,19 @@ func TestShortcuts(t *testing.T) {
 	for _, s := range []struct {
 		key  fyne.KeyName
 		page int
-	}{{fyne.Key2, pageResolvers}, {fyne.Key3, pageHistory}, {fyne.Key1, pageBenchmark}} {
+	}{{fyne.Key4, pageResolvers}, {fyne.Key5, pageHistory}, {fyne.Key2, pageTable}, {fyne.Key3, pageFindings}, {fyne.Key1, pageChart}} {
 		press(s.key)
-		if u.page != s.page || !u.pages[s.page].Visible() || !u.rail.nav[s.page].active {
+		ws := workspaceOf(s.page)
+		if u.page != s.page || !u.workspaces[ws].Visible() || !u.header.tabs[s.page].active {
 			t.Errorf("after %s: page %d, want %d", s.key, u.page, s.page)
+		}
+		if ws == wsBenchmark && u.bench.mode != s.page {
+			t.Errorf("after %s: benchmark shows sub-view %d, want %d", s.key, u.bench.mode, s.page)
+		}
+		for i, tab := range u.header.tabs {
+			if tab.active != (i == s.page) {
+				t.Errorf("after %s: tab %d active %v", s.key, i, tab.active)
+			}
 		}
 	}
 
@@ -1297,8 +2112,54 @@ func TestSegmentedKeyboard(t *testing.T) {
 		t.Errorf("choices = %v, want %v", got, want)
 	}
 	w.Canvas().Unfocus()
-	if s.focused || track.StrokeColor != p[colorBorder] {
-		t.Errorf("unfocused: %v, stroke %v", s.focused, track.StrokeColor)
+	if s.focused || track.StrokeWidth != 0 {
+		t.Errorf("unfocused: %v, stroke %v", s.focused, track.StrokeWidth)
+	}
+}
+
+// TestSegmented checks a segmented control is drawn in fills alone, with
+// no edge on its track or its thumb, in either appearance and either
+// size, its labels centered in it.
+func TestSegmented(t *testing.T) {
+	a := test.NewTempApp(t)
+	labels := []string{"Cached", "Uncached", ".com"}
+	for _, mode := range []ThemeMode{ModeLight, ModeDark} {
+		a.Settings().SetTheme(newTheme(mode))
+		p := palettes[newTheme(mode).variant(theme.VariantLight)]
+		full, compact := newSegmented(labels, nil), newCompactSegmented(labels, nil)
+		w := test.NewTempWindow(t, container.NewVBox(container.NewHBox(full), container.NewHBox(compact)))
+		for _, c := range []struct {
+			s            *segmented
+			height, text float32
+		}{{full, controlH, 13}, {compact, segCompactH, 11}} {
+			c.s.Select(1)
+			r := test.WidgetRenderer(c.s).(*segmentedRenderer)
+			if c.s.MinSize().Height != c.height || r.track.Size().Height != c.height {
+				t.Errorf("%s, compact %v: height %v, track %v, want %v", mode, c.s.compact, c.s.MinSize().Height, r.track.Size().Height, c.height)
+			}
+			if r.track.FillColor != p[colorTrack] || r.track.StrokeWidth != 0 || r.thumb.FillColor != p[colorThumb] || r.thumb.StrokeWidth != 0 {
+				t.Errorf("%s, compact %v: track %v edge %v, thumb %v edge %v", mode, c.s.compact,
+					r.track.FillColor, r.track.StrokeWidth, r.thumb.FillColor, r.thumb.StrokeWidth)
+			}
+			mid := r.track.Position().Y + r.track.Size().Height/2
+			for i, tx := range r.texts {
+				if tx.TextSize != c.text || math.Abs(float64(tx.Position().Y+tx.Size().Height/2-mid)) > 0.01 {
+					t.Errorf("%s, compact %v: label %d in %v, centered at %v, want %v", mode, c.s.compact, i, tx.TextSize, tx.Position().Y+tx.Size().Height/2, mid)
+				}
+			}
+			if sel := r.texts[1]; r.thumb.Position().X > sel.Position().X || r.thumb.Position().X+r.thumb.Size().Width < sel.Position().X+sel.Size().Width ||
+				r.thumb.Size().Height != c.height-2*segInset {
+				t.Errorf("%s, compact %v: thumb %v %v not under the chosen label", mode, c.s.compact, r.thumb.Position(), r.thumb.Size())
+			}
+			w.Canvas().Focus(c.s)
+			if r.track.StrokeWidth != focusRing || r.thumb.StrokeWidth != 0 {
+				t.Errorf("%s, compact %v: focused track edge %v, thumb edge %v", mode, c.s.compact, r.track.StrokeWidth, r.thumb.StrokeWidth)
+			}
+			w.Canvas().Unfocus()
+		}
+		if compact.MinSize().Width >= full.MinSize().Width {
+			t.Errorf("%s: the compact control is %v wide, the full one %v", mode, compact.MinSize().Width, full.MinSize().Width)
+		}
 	}
 }
 
@@ -1340,8 +2201,8 @@ func TestTableSelection(t *testing.T) {
 	}
 	for col, c := range cells(pick) {
 		r := render(c)
-		if r.bg.FillColor != p[theme.ColorNameSelection] || r.accent.Visible() != (col == 0) || !r.top.Visible() {
-			t.Errorf("selected row, column %d: bg %v, accent %v, focus frame %v", col, r.bg.FillColor, r.accent.Visible(), r.top.Visible())
+		if r.bg.FillColor != p[theme.ColorNameSelection] || !r.top.Visible() || r.top.FillColor != p[theme.ColorNameFocus] {
+			t.Errorf("selected row, column %d: bg %v, focus outline %v", col, r.bg.FillColor, r.top.Visible())
 		}
 	}
 	for col, c := range cells(sys) {
@@ -1372,15 +2233,15 @@ func TestTableSelection(t *testing.T) {
 		t.Errorf("Up from the top: selected %q, %d more picks", tv.selected, len(picked)-n)
 	}
 	w.Canvas().Unfocus()
-	if r := render(cells(0)[0]); tv.focused || r.top.Visible() || !r.accent.Visible() {
-		t.Errorf("unfocused: focus frame %v, accent %v", r.top.Visible(), r.accent.Visible())
+	if r := render(cells(0)[0]); tv.focused || r.top.Visible() || r.bg.FillColor != p[theme.ColorNameSelection] {
+		t.Errorf("unfocused: focus outline %v, bg %v", r.top.Visible(), r.bg.FillColor)
 	}
 
 	// Clicking a heading sorts by it, unmeasured rows last either way.
 	dot := colIndex(t, ".com ms")
 	test.Tap(cells(-1)[dot])
 	head := render(cells(-1)[dot]).text.Text
-	if tv.sortCol != dot || tv.desc || !strings.HasPrefix(head, "↑ ") || tv.rows[len(tv.rows)-1].rank != 0 {
+	if tv.sortCol != dot || tv.desc || head != "↑ .com ms" || tv.rows[len(tv.rows)-1].rank != 0 {
 		t.Errorf("after clicking .com ms: column %d, desc %v, heading %q", tv.sortCol, tv.desc, head)
 	}
 	test.Tap(cells(-1)[dot])
@@ -1427,6 +2288,11 @@ func TestFindingsView(t *testing.T) {
 	for _, p := range objectsOf[*pillBadge](f.content) {
 		pills = append(pills, p.label)
 	}
+	for _, r := range objectsOf[*themedRect](f.content) {
+		if r.min.Width > 0 && r.min.Width <= 3 && r.min.Height == 0 {
+			t.Errorf("a finding still has an accent bar %v wide", r.min.Width)
+		}
+	}
 	var want []string
 	for _, fd := range doc.Analysis.Findings {
 		want = append(want, severityLabel(fd.Severity))
@@ -1440,9 +2306,9 @@ func TestFindingsView(t *testing.T) {
 
 	// Each resolver faster than the user's own has a Copy button for its
 	// address; copying says so until another is copied or the run changes.
-	var copies []*widget.Button
-	for _, b := range objectsOf[*widget.Button](f.content) {
-		if b.Text == "Copy" {
+	var copies []*uiButton
+	for _, b := range objectsOf[*uiButton](f.content) {
+		if b.Text() == "Copy" {
 			copies = append(copies, b)
 		}
 	}
@@ -1452,16 +2318,75 @@ func TestFindingsView(t *testing.T) {
 	}
 	clip := fyne.CurrentApp().Clipboard()
 	test.Tap(copies[0])
-	if got := clip.Content(); got != v.rowAt(faster[0].Index).key || copies[0].Text != "Copied" {
-		t.Errorf("first Copy: clipboard %q, button %q", got, copies[0].Text)
+	if got := clip.Content(); got != v.rowAt(faster[0].Index).key || copies[0].Text() != "Copied" {
+		t.Errorf("first Copy: clipboard %q, button %q", got, copies[0].Text())
 	}
 	test.Tap(copies[1])
-	if got := clip.Content(); got != v.rowAt(faster[1].Index).key || copies[0].Text != "Copy" || copies[1].Text != "Copied" {
-		t.Errorf("second Copy: clipboard %q, buttons %q, %q", got, copies[0].Text, copies[1].Text)
+	if got := clip.Content(); got != v.rowAt(faster[1].Index).key || copies[0].Text() != "Copy" || copies[1].Text() != "Copied" {
+		t.Errorf("second Copy: clipboard %q, buttons %q, %q", got, copies[0].Text(), copies[1].Text())
 	}
 	f.set(v)
-	if f.copied != nil || f.timer != nil || copies[1].Text != "Copy" {
-		t.Errorf("the Copied feedback outlived the report: %q", copies[1].Text)
+	if f.copied != nil || f.timer != nil || copies[1].Text() != "Copy" {
+		t.Errorf("the Copied feedback outlived the report: %q", copies[1].Text())
+	}
+}
+
+// TestStaleCopyFeedback checks a Copy timer that fires just as a newer
+// Copy stops it, too late, cannot end the newer Copied feedback: its
+// callback, already handed to the UI goroutine, is stale.
+func TestStaleCopyFeedback(t *testing.T) {
+	isolate(t)
+	a := test.NewTempApp(t)
+	dir, err := history.Dir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := history.Save(dir, richDoc(false)); err != nil {
+		t.Fatal(err)
+	}
+	u := newUI(a, "test", nil, nil)
+	defer u.win.Close()
+	b := u.bench
+
+	in := b.inspector
+	width := in.copyBtn.MinSize().Width
+	test.Tap(in.copyBtn)
+	stale := in.copyGen
+	test.Tap(in.copyBtn)
+	in.endCopy(stale) // the first timer's callback, run after the second Copy
+	if in.copyBtn.Text() != "Copied" || in.copyTimer == nil || in.copyBtn.MinSize().Width != width {
+		t.Errorf("inspector after a stale callback: %q, timer %v, width %v, want %v",
+			in.copyBtn.Text(), in.copyTimer != nil, in.copyBtn.MinSize().Width, width)
+	}
+	in.endCopy(in.copyGen)
+	if in.copyBtn.Text() != "Copy" || in.copyTimer != nil {
+		t.Errorf("inspector after its own callback: %q, timer %v", in.copyBtn.Text(), in.copyTimer != nil)
+	}
+
+	u.showPage(pageFindings)
+	f := b.findings
+	var copyBtn *uiButton
+	for _, btn := range objectsOf[*uiButton](f.content) {
+		if btn.Text() == "Copy" {
+			copyBtn = btn
+			break
+		}
+	}
+	if copyBtn == nil {
+		t.Fatal("no Copy button in the findings")
+	}
+	width = copyBtn.MinSize().Width
+	test.Tap(copyBtn)
+	stale = f.copyGen
+	test.Tap(copyBtn)
+	f.endCopy(stale)
+	if copyBtn.Text() != "Copied" || f.timer == nil || f.copied != copyBtn || copyBtn.MinSize().Width != width {
+		t.Errorf("findings after a stale callback: %q, timer %v, width %v, want %v",
+			copyBtn.Text(), f.timer != nil, copyBtn.MinSize().Width, width)
+	}
+	f.endCopy(f.copyGen)
+	if copyBtn.Text() != "Copy" || f.timer != nil || f.copied != nil {
+		t.Errorf("findings after its own callback: %q, timer %v", copyBtn.Text(), f.timer != nil)
 	}
 }
 
@@ -1486,10 +2411,10 @@ func TestCloseStopsCopyFeedback(t *testing.T) {
 	}
 
 	test.Tap(b.inspector.copyBtn)
-	b.setMode(subFindings)
-	var copyBtn *widget.Button
-	for _, btn := range objectsOf[*widget.Button](b.findings.content) {
-		if btn.Text == "Copy" {
+	u.showPage(pageFindings)
+	var copyBtn *uiButton
+	for _, btn := range objectsOf[*uiButton](b.findings.content) {
+		if btn.Text() == "Copy" {
 			copyBtn = btn
 			break
 		}
@@ -1500,19 +2425,19 @@ func TestCloseStopsCopyFeedback(t *testing.T) {
 	test.Tap(copyBtn)
 	b.empty.set(newView(report.NewDocument("test", &bench.Result{Started: time.Now()}), true))
 	inTimer, findingsTimer := b.inspector.copyTimer, b.findings.timer
-	if inTimer == nil || findingsTimer == nil || b.inspector.copyBtn.Text != "Copied" || copyBtn.Text != "Copied" || !b.empty.spinning {
+	if inTimer == nil || findingsTimer == nil || b.inspector.copyBtn.Text() != "Copied" || copyBtn.Text() != "Copied" || !b.empty.spinning {
 		t.Fatalf("before closing: inspector %q, findings %q, spinning %v",
-			b.inspector.copyBtn.Text, copyBtn.Text, b.empty.spinning)
+			b.inspector.copyBtn.Text(), copyBtn.Text(), b.empty.spinning)
 	}
 
 	u.win.Close()
-	if !b.inspector.closed || b.inspector.copyTimer != nil || b.inspector.copyBtn.Text != "Copy" {
+	if !b.inspector.closed || b.inspector.copyTimer != nil || b.inspector.copyBtn.Text() != "Copy" {
 		t.Errorf("inspector after closing: closed %v, timer %v, button %q",
-			b.inspector.closed, b.inspector.copyTimer != nil, b.inspector.copyBtn.Text)
+			b.inspector.closed, b.inspector.copyTimer != nil, b.inspector.copyBtn.Text())
 	}
-	if !b.findings.closed || b.findings.timer != nil || b.findings.copied != nil || copyBtn.Text != "Copy" {
+	if !b.findings.closed || b.findings.timer != nil || b.findings.copied != nil || copyBtn.Text() != "Copy" {
 		t.Errorf("findings after closing: closed %v, timer %v, button %q",
-			b.findings.closed, b.findings.timer != nil, copyBtn.Text)
+			b.findings.closed, b.findings.timer != nil, copyBtn.Text())
 	}
 	if b.empty.spinning {
 		t.Error("the empty state still spins after the window closed")
@@ -1549,10 +2474,10 @@ func TestResolversView(t *testing.T) {
 	if on == "" {
 		t.Fatal("no protocol is on")
 	}
-	badge := func() string { return u.rail.nav[pageResolvers].count }
+	badge := func() string { return u.header.tabs[pageResolvers].count }
 	sel := len(c.selected())
-	if badge() != fmt.Sprint(sel) || r.selected.text.Text != fmt.Sprintf("%d/%d", sel, len(c.all())) {
-		t.Errorf("selected %q, badge %q, want %d", r.selected.text.Text, badge(), sel)
+	if badge() != fmt.Sprint(sel) || r.selected.value != fmt.Sprintf("%d/%d", sel, len(c.all())) || !strings.HasPrefix(r.estimate.value, "~") {
+		t.Errorf("selected %q, count %q, estimate %q, want %d", r.selected.value, badge(), r.estimate.value, sel)
 	}
 
 	// Switching a protocol off hides its resolvers and drops them from the
@@ -1589,6 +2514,23 @@ func TestResolversView(t *testing.T) {
 	}
 	test.Tap(first)
 
+	// A row's remove button, hidden under the pointer as the row is
+	// recycled for a built-in resolver, is not hovered when it comes back.
+	first.remove.OnTapped = func() {}
+	first.Refresh()
+	first.remove.MouseIn(&desktop.MouseEvent{})
+	first.remove.OnTapped = nil
+	first.Refresh()
+	if first.remove.Visible() || first.remove.hovered {
+		t.Errorf("recycled for a built-in resolver: remove shown %v, hovered %v", first.remove.Visible(), first.remove.hovered)
+	}
+	first.remove.OnTapped = func() {}
+	first.Refresh()
+	if !first.remove.Visible() || first.remove.hovered {
+		t.Errorf("recycled for an added resolver: remove shown %v, hovered %v", first.remove.Visible(), first.remove.hovered)
+	}
+	first.show(0)
+
 	// With every protocol off, the list says why it is empty.
 	for _, p := range resolver.AllProtocols {
 		if c.protocols[p] {
@@ -1597,6 +2539,43 @@ func TestResolversView(t *testing.T) {
 	}
 	if len(r.entries) != 0 || !r.none.Visible() || !strings.HasPrefix(r.none.String(), "Every protocol") || badge() != "0" {
 		t.Errorf("all off: %d entries, note %q, badge %q", len(r.entries), r.none.String(), badge())
+	}
+}
+
+// TestResolversSystemError checks why Your DNS was not found, in the OS's
+// words, shortens itself rather than push the strip's figures out of the
+// window, and takes no more room than it needs when short.
+func TestResolversSystemError(t *testing.T) {
+	isolate(t)
+	a := test.NewTempApp(t)
+	a.Settings().SetTheme(newTheme(ModeLight))
+	for _, why := range []string{
+		"open /etc/resolv.conf: " + strings.Repeat("a long and winding operating system error ", 20),
+		"no resolv.conf",
+	} {
+		u := newUI(a, "test", nil, errors.New(why))
+		u.showPage(pageResolvers)
+		r := u.resolvers
+		var text *themedText
+		for _, o := range objectsOf[*themedText](r.strip) {
+			if o.Text() == why {
+				text = o
+			}
+		}
+		if text == nil {
+			t.Fatalf("the strip does not say %q", why)
+		}
+		want := min(text.naturalWidth(), sysErrMaxW)
+		if w := text.Size().Width; w != want {
+			t.Errorf("%.20q…: %v wide, want %v", why, w, want)
+		}
+		if w := r.strip.MinSize().Width; w > 1280 {
+			t.Errorf("%.20q…: strip needs %v, wider than the window", why, w)
+		}
+		if long := text.naturalWidth() > sysErrMaxW; long != strings.HasSuffix(text.text.Text, "…") {
+			t.Errorf("%.20q…: drawn as %q", why, text.text.Text)
+		}
+		u.win.Close()
 	}
 }
 
@@ -1622,10 +2601,11 @@ func TestHistoryLoadedAndDeltas(t *testing.T) {
 	if h.loaded != late || u.current == nil || u.current.doc.Result.Started != h.entries[0].Started {
 		t.Fatalf("at start: loaded %q, want the newest run", h.loaded)
 	}
-	if got := u.rail.nav[pageHistory].count; got != "2" {
-		t.Errorf("history badge = %q", got)
+	if got := u.header.tabs[pageHistory].count; got != "2" {
+		t.Errorf("history count = %q", got)
 	}
 	u.showPage(pageHistory)
+	h.waitBest()
 
 	// runs finds the drawn saved runs, by path.
 	runs := func() map[string]*runItemRenderer {
@@ -1645,8 +2625,8 @@ func TestHistoryLoadedAndDeltas(t *testing.T) {
 		}
 		for path, r := range rs {
 			on := path == loaded
-			if r.accent.Visible() != on || r.pillText.Visible() != on || r.title.TextStyle.Bold != on {
-				t.Errorf("%s: marked %v, want %v", filepath.Base(path), r.accent.Visible(), on)
+			if r.pillBg.Visible() != on || r.pillText.Visible() != on || r.title.TextStyle.Bold != on {
+				t.Errorf("%s: marked %v, want %v", filepath.Base(path), r.pillText.Visible(), on)
 			}
 			if r.measured.Text != "9/10 measured" {
 				t.Errorf("%s: %q", filepath.Base(path), r.measured.Text)
@@ -1663,8 +2643,11 @@ func TestHistoryLoadedAndDeltas(t *testing.T) {
 	if r := runs()[early]; r.bg.FillColor != p[theme.ColorNameSelection] {
 		t.Errorf("selected run: bg %v", r.bg.FillColor)
 	}
+	if h.open.Disabled() || h.remove.Disabled() {
+		t.Error("Load run and Delete should be enabled with a run selected")
+	}
 	test.Tap(h.open)
-	if h.loaded != early || u.page != pageBenchmark || !u.current.doc.Result.Started.Equal(richDoc(true).Result.Started) {
+	if h.loaded != early || u.page != pageChart || !u.current.doc.Result.Started.Equal(richDoc(true).Result.Started) {
 		t.Errorf("after Load run: loaded %q, page %d", h.loaded, u.page)
 	}
 	u.showPage(pageHistory)
@@ -1690,8 +2673,13 @@ func TestHistoryLoadedAndDeltas(t *testing.T) {
 			t.Errorf("%s: %q, want %q", spec, verdicts[spec], want)
 		}
 	}
-	if h.matched.text.Text == "—" || !strings.Contains(h.changed.text.Text, " faster · ") || !strings.HasPrefix(h.summary.String(), "Mean cached lookups") {
-		t.Errorf("comparison figures: %q, %q, %q", h.matched.text.Text, h.changed.text.Text, h.summary.String())
+	if h.matched.value == "—" || !strings.Contains(h.changed.unit, " faster · ") || !strings.HasPrefix(h.summary.String(), "Mean cached lookups") {
+		t.Errorf("comparison figures: %q, %q %q, %q", h.matched.value, h.changed.value, h.changed.unit, h.summary.String())
+	}
+	// Every resolver that changed got faster: good news.
+	if !strings.HasSuffix(h.changed.unit, " faster · 0 slower") || h.changed.value == "0" || h.changed.ink != colorGoodInk ||
+		test.WidgetRenderer(h.changed).(*kpiRenderer).value.Color != p[colorGoodInk] {
+		t.Errorf("Changed: %q %q in %s", h.changed.value, h.changed.unit, h.changed.ink)
 	}
 	drawn := 0
 	for _, it := range objectsOf[*deltaItem](h.root) {
@@ -1704,7 +2692,7 @@ func TestHistoryLoadedAndDeltas(t *testing.T) {
 		verdict, tn := deltaVerdict(d)
 		want := p[colorTextMuted]
 		if tn != toneNeutral {
-			want = p[tn.color()]
+			want = p[tn.ink()]
 		}
 		if r.cells[5].Text != verdict || r.cells[5].Color != want || r.cells[4].Color != want {
 			t.Errorf("%s: verdict %q in %v, want %q in %v", d.Spec, r.cells[5].Text, r.cells[5].Color, verdict, want)
@@ -1734,22 +2722,34 @@ func TestSettingsAppearance(t *testing.T) {
 	u.applyTheme()
 	mode := func() ThemeMode { return a.Settings().Theme().(*appTheme).mode }
 
-	open := func() (*segmented, map[string]*widget.Button) {
-		u.showSettings()
+	open := func() (dialog.Dialog, *segmented, map[string]*uiButton) {
+		d := u.showSettings()
 		top := u.win.Canvas().Overlays().Top()
 		segs := objectsOf[*segmented](top)
-		buttons := make(map[string]*widget.Button)
-		for _, b := range objectsOf[*widget.Button](top) {
-			buttons[b.Text] = b
+		buttons := make(map[string]*uiButton)
+		for _, b := range objectsOf[*uiButton](top) {
+			buttons[b.Text()] = b
 		}
 		if len(segs) != 1 || buttons["Save"] == nil || buttons["Cancel"] == nil {
 			t.Fatalf("settings: %d appearance controls, buttons %v", len(segs), buttons)
 		}
-		return segs[0], buttons
+		// The form keeps its own Submit and Cancel buttons, hidden.
+		for _, b := range objectsOf[*widget.Button](top) {
+			if b.Visible() {
+				t.Errorf("settings shows a stock Fyne button %q", b.Text)
+			}
+		}
+		if n := len(objectsOf[*widget.Check](top)); n != 0 {
+			t.Errorf("settings shows %d stock Fyne check boxes", n)
+		}
+		if checks := objectsOf[*uiCheck](top); len(checks) != 2 || !checks[0].Checked || !checks[1].Checked {
+			t.Errorf("settings check boxes: %d, want 2, both checked by default", len(checks))
+		}
+		return d, segs[0], buttons
 	}
 
 	// Choosing an appearance previews it; Cancel puts the saved one back.
-	seg, buttons := open()
+	_, seg, buttons := open()
 	if seg.selected != slices.Index(appearances, ModeLight) {
 		t.Errorf("appearance shows %d, want Light", seg.selected)
 	}
@@ -1761,9 +2761,93 @@ func TestSettingsAppearance(t *testing.T) {
 	if mode() != ModeLight || a.Preferences().String(prefTheme) != string(ModeLight) {
 		t.Errorf("after Cancel: theme %q, saved %q", mode(), a.Preferences().String(prefTheme))
 	}
+	if top := u.win.Canvas().Overlays().Top(); top != nil {
+		t.Error("Cancel should close the dialog")
+	}
 
-	// Save keeps it.
-	seg, buttons = open()
+	// Dismissing the dialog any other way, as Escape would, without Cancel
+	// or Save, puts the saved one back too.
+	d, seg, _ := open()
+	seg.Select(slices.Index(appearances, ModeDark))
+	if mode() != ModeDark {
+		t.Errorf("second preview: theme %q", mode())
+	}
+	d.Hide()
+	if mode() != ModeLight || a.Preferences().String(prefTheme) != string(ModeLight) {
+		t.Errorf("after dismissing: theme %q, saved %q", mode(), a.Preferences().String(prefTheme))
+	}
+	if top := u.win.Canvas().Overlays().Top(); top != nil {
+		t.Error("dismissing should close the dialog")
+	}
+
+	// Escape closes it as Cancel does, putting the saved appearance back,
+	// whether nothing in it has the focus or one of its controls has. Keys
+	// it has no use for go on to the window's own handler, which it gives
+	// back on closing.
+	c := u.win.Canvas()
+	var passed []fyne.KeyName
+	c.SetOnTypedKey(func(e *fyne.KeyEvent) { passed = append(passed, e.Name) })
+	for _, focus := range []string{"nothing", "appearance", "check box", "Cancel", "Save", "drop-down"} {
+		_, seg, buttons := open()
+		top := c.Overlays().Top()
+		var f fyne.Focusable
+		switch focus {
+		case "appearance":
+			f = seg
+		case "check box":
+			f = objectsOf[*uiCheck](top)[0]
+		case "Cancel", "Save":
+			f = buttons[focus]
+		case "drop-down":
+			f = objectsOf[*uiSelect](top)[0]
+		}
+		seg.Select(slices.Index(appearances, ModeDark))
+		if f != nil {
+			c.Focus(f)
+		}
+		if c.Focused() != f {
+			t.Fatalf("%s: focus %v", focus, c.Focused())
+		}
+		passed = nil
+		pressKey(c, fyne.KeyF2)
+		if !slices.Equal(passed, []fyne.KeyName{fyne.KeyF2}) || c.Overlays().Top() != top {
+			t.Errorf("%s focused, F2: passed on %v, dialog shown %v", focus, passed, c.Overlays().Top() == top)
+		}
+		pressKey(c, fyne.KeyEscape)
+		if c.Overlays().Top() != nil || len(passed) != 1 {
+			t.Errorf("%s focused, Escape: dialog shown %v, passed on %v", focus, c.Overlays().Top() != nil, passed)
+		}
+		if mode() != ModeLight || a.Preferences().String(prefTheme) != string(ModeLight) {
+			t.Errorf("%s focused, after Escape: theme %q, saved %q", focus, mode(), a.Preferences().String(prefTheme))
+		}
+		// The window's handler is its own again.
+		pressKey(c, fyne.KeyEscape)
+		if !slices.Equal(passed, []fyne.KeyName{fyne.KeyF2, fyne.KeyEscape}) {
+			t.Errorf("%s focused, after closing: the window's handler got %v", focus, passed)
+		}
+	}
+
+	// A drop-down's open list takes the first Escape; the next closes the
+	// dialog.
+	_, seg, _ = open()
+	top := c.Overlays().Top()
+	seg.Select(slices.Index(appearances, ModeDark))
+	test.Tap(objectsOf[*uiSelect](top)[0])
+	if c.Overlays().Top() == top {
+		t.Fatal("the drop-down did not open")
+	}
+	pressKey(c, fyne.KeyEscape)
+	if c.Overlays().Top() != top || mode() != ModeDark {
+		t.Errorf("Escape on an open list: dialog on top %v, theme %q", c.Overlays().Top() == top, mode())
+	}
+	pressKey(c, fyne.KeyEscape)
+	if c.Overlays().Top() != nil || mode() != ModeLight {
+		t.Errorf("second Escape: dialog shown %v, theme %q", c.Overlays().Top() != nil, mode())
+	}
+	c.SetOnTypedKey(nil)
+
+	// Save keeps it, and closing the dialog afterwards does not undo it.
+	_, seg, buttons = open()
 	seg.Select(slices.Index(appearances, ModeDark))
 	test.Tap(buttons["Save"])
 	if mode() != ModeDark || a.Preferences().String(prefTheme) != string(ModeDark) {
@@ -1812,31 +2896,37 @@ func TestThemeSwitchWorkspaces(t *testing.T) {
 		probes map[string]probe
 	}{
 		{"table", func() {
-			u.showPage(pageBenchmark)
-			b.modes.Select(subTable)
+			u.showPage(pageTable)
 			b.table.selectRow(0)
 		}, map[string]probe{
 			"selected cell": {func() color.Color { return cellAt(0, 1).bg.FillColor }, named(theme.ColorNameSelection)},
 			"cell text":     {func() color.Color { return cellAt(0, 1).text.Color }, named(theme.ColorNameForeground)},
 			"heading":       {func() color.Color { return cellAt(-1, 1).text.Color }, named(colorTextMuted)},
 		}},
-		{"findings", func() { b.modes.Select(subFindings) }, map[string]probe{
-			"accent bar": {func() color.Color {
-				for _, r := range objectsOf[*themedRect](b.findings.content) {
-					if r.min.Width == accentW {
-						return r.rect.FillColor
-					}
+		{"findings", func() { u.showPage(pageFindings) }, map[string]probe{
+			"severity pill": {func() color.Color {
+				if ps := objectsOf[*pillBadge](b.findings.content); len(ps) > 0 {
+					return test.WidgetRenderer(ps[0]).(*pillRenderer).text.Color
 				}
 				return nil
 			}, func(p map[fyne.ThemeColorName]color.Color) color.Color {
-				return p[severityTone(u.current.doc.Analysis.Findings[0].Severity).color()]
+				return p[severityTone(u.current.doc.Analysis.Findings[0].Severity).ink()]
 			}},
+			"copy button": {func() color.Color {
+				for _, btn := range objectsOf[*uiButton](b.findings.content) {
+					return test.WidgetRenderer(btn).(*uiButtonRenderer).text.Color
+				}
+				return nil
+			}, named(colorTextSecondary)},
 		}},
 		{"resolvers", func() { u.showPage(pageResolvers) }, map[string]probe{
 			"row title": {func() color.Color {
 				return test.WidgetRenderer(objectsOf[*resolverItem](u.resolvers.root)[0]).(*resolverItemRenderer).title.Color
 			}, named(theme.ColorNameForeground)},
-			"protocol pill": {func() color.Color {
+			"row check": {func() color.Color {
+				return test.WidgetRenderer(objectsOf[*resolverItem](u.resolvers.root)[0].check).(*uiCheckRenderer).box.FillColor
+			}, named(theme.ColorNamePrimary)},
+			"protocol chip": {func() color.Color {
 				for _, p := range u.resolvers.protos {
 					if p.on {
 						return test.WidgetRenderer(p).(*togglePillRenderer).bg.FillColor
@@ -1844,18 +2934,24 @@ func TestThemeSwitchWorkspaces(t *testing.T) {
 				}
 				return nil
 			}, func(p map[fyne.ThemeColorName]color.Color) color.Color {
-				return withAlpha(p[theme.ColorNamePrimary], 0x24)
+				return withAlpha(p[theme.ColorNamePrimary], 0x1F)
 			}},
+			"KPI figure": {func() color.Color {
+				return test.WidgetRenderer(u.resolvers.selected).(*kpiRenderer).value.Color
+			}, named(theme.ColorNameForeground)},
 		}},
 		{"history", func() { u.showPage(pageHistory) }, map[string]probe{
-			"loaded run accent": {func() color.Color {
+			"loaded run pill": {func() color.Color {
 				for _, it := range objectsOf[*runItem](u.history.root) {
-					if r := test.WidgetRenderer(it).(*runItemRenderer); it.Visible() && r.accent.Visible() {
-						return r.accent.FillColor
+					if r := test.WidgetRenderer(it).(*runItemRenderer); it.Visible() && r.pillText.Visible() {
+						return r.pillText.Color
 					}
 				}
 				return nil
-			}, named(theme.ColorNamePrimary)},
+			}, named(theme.ColorNameHyperlink)},
+			"picker frame": {func() color.Color {
+				return test.WidgetRenderer(u.history.selA.frame).(*selectFrameRenderer).bg.FillColor
+			}, named(colorInput)},
 			"comparison row": {func() color.Color {
 				for _, it := range objectsOf[*deltaItem](u.history.root) {
 					if it.Visible() && it.id == 0 {
@@ -1881,5 +2977,943 @@ func TestThemeSwitchWorkspaces(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// TestFonts checks the theme draws text in the embedded faces: Geist,
+// proportional, for prose and the large figures, and Geist Mono,
+// monospaced, for tabular figures and addresses.
+func TestFonts(t *testing.T) {
+	test.NewTempApp(t).Settings().SetTheme(newTheme(ModeLight))
+	th := newTheme(ModeLight)
+	for style, want := range map[fyne.TextStyle]fyne.Resource{
+		{}:                            fontText,
+		{Bold: true}:                  fontTextBold,
+		{Italic: true}:                fontTextItalic,
+		{Bold: true, Italic: true}:    fontTextBoldItalic,
+		{Monospace: true}:             fontMono,
+		{Monospace: true, Bold: true}: fontMonoBold,
+	} {
+		if got := th.Font(style); got != want {
+			t.Errorf("font for %+v = %s, want %s", style, got.Name(), want.Name())
+		}
+		if c := want.Content(); len(c) < 100_000 || !bytes.HasPrefix(c, []byte{0, 1, 0, 0}) {
+			t.Errorf("%s is not a TrueType font (%d bytes)", want.Name(), len(c))
+		}
+	}
+	symbol := fyne.TextStyle{Symbol: true}
+	if th.Font(symbol) != theme.DefaultTheme().Font(symbol) {
+		t.Error("symbols should come from Fyne's own font")
+	}
+
+	// Each face is the Geist or Geist Mono its file name says, in the
+	// weight and style it is drawn for; bold is drawn in SemiBold.
+	for res, want := range map[fyne.Resource][3]string{
+		fontText:           {"Geist-Regular.ttf", "Geist", "Regular"},
+		fontTextBold:       {"Geist-SemiBold.ttf", "Geist", "SemiBold"},
+		fontTextItalic:     {"Geist-Italic.ttf", "Geist", "Italic"},
+		fontTextBoldItalic: {"Geist-SemiBoldItalic.ttf", "Geist", "SemiBold Italic"},
+		fontMono:           {"GeistMono-Regular.ttf", "Geist Mono", "Regular"},
+		fontMonoBold:       {"GeistMono-SemiBold.ttf", "Geist Mono", "SemiBold"},
+	} {
+		family, style := ttfFamily(t, res.Content())
+		if res.Name() != want[0] || family != want[1] || style != want[2] {
+			t.Errorf("%s is %q %q, want %s, %q %q", res.Name(), family, style, want[0], want[1], want[2])
+		}
+		m := ttfMetrics(t, res.Content())
+		mono := res == fontMono || res == fontMonoBold
+		if m.fixedPitch != mono {
+			t.Errorf("%s: fixed pitch %v", res.Name(), m.fixedPitch)
+		}
+		// The line box centers the capitals: as much room above them as
+		// below the baseline. So centering a text's box centers its
+		// capitals, in a button, a pill or beside a dot, and both faces
+		// share a baseline at one size.
+		if m.ascent-m.capHeight != -m.descent || m.ascent != 1005 || m.descent != -295 {
+			t.Errorf("%s: ascent %d, descent %d, cap height %d", res.Name(), m.ascent, m.descent, m.capHeight)
+		}
+	}
+
+	width := func(s string, style fyne.TextStyle) float32 { return fyne.MeasureText(s, 13, style).Width }
+	for _, mono := range []fyne.TextStyle{{Monospace: true}, {Monospace: true, Bold: true}} {
+		if a, b := width("iiii", mono), width("MMMM", mono); a != b {
+			t.Errorf("the monospace face %+v is proportional: %v vs %v", mono, a, b)
+		}
+		if a, b := width("0123456789", mono), width("1111111111", mono); a != b {
+			t.Errorf("the figures of %+v are not tabular: %v vs %v", mono, a, b)
+		}
+		// No ligatures: an address draws one cell per character.
+		for _, addr := range []string{"https://dns.quad9.net", "2606:4700::1111", "->=>!="} {
+			if a, b := width(addr, mono), float32(len([]rune(addr)))*width("0", mono); math.Abs(float64(a-b)) > 0.01 {
+				t.Errorf("%q in %+v is %v wide, want %v", addr, mono, a, b)
+			}
+		}
+	}
+	if a, b := width("iiii", fyne.TextStyle{}), width("MMMM", fyne.TextStyle{}); a >= b {
+		t.Errorf("the text face is monospaced: %v vs %v", a, b)
+	}
+	// Text is measured in Geist, and figures in Geist Mono, not in Fyne's
+	// default faces.
+	d := fyne.CurrentApp().Driver()
+	for _, style := range []fyne.TextStyle{{}, {Bold: true}, {Monospace: true}, {Monospace: true, Bold: true}} {
+		const s = "Querymark 2606:4700::1111 8.9 ms"
+		def := theme.DefaultTheme().Font(style)
+		ours, _ := d.RenderedTextSize(s, 13, style, nil)
+		theirs, _ := d.RenderedTextSize(s, 13, style, def)
+		if ours == theirs {
+			t.Errorf("%+v text measures as Fyne's default face: %v", style, ours)
+		}
+		if bytes.Equal(th.Font(style).Content(), def.Content()) {
+			t.Errorf("%+v is Fyne's default face %s", style, def.Name())
+		}
+	}
+
+	for name, want := range map[fyne.ThemeSizeName]float32{
+		theme.SizeNameHeadingText:    20,
+		theme.SizeNameSubHeadingText: 15,
+		sizeNameHeadline:             14,
+		theme.SizeNameText:           13,
+		theme.SizeNameCaptionText:    11,
+		theme.SizeNameInputRadius:    controlRadius,
+	} {
+		if got := th.Size(name); got != want {
+			t.Errorf("size %s = %v, want %v", name, got, want)
+		}
+	}
+}
+
+// ttfTable finds a TrueType font's table by its tag, and returns its
+// offset.
+func ttfTable(t *testing.T, b []byte, tag string) int {
+	t.Helper()
+	for i := range int(ttfInt(t, b, 4, 2)) {
+		if rec := 12 + 16*i; string(b[rec:rec+4]) == tag {
+			return int(ttfInt(t, b, rec+8, 4))
+		}
+	}
+	t.Fatalf("font has no %s table", tag)
+	return 0
+}
+
+// ttfInt reads a big-endian unsigned integer of n bytes at off.
+func ttfInt(t *testing.T, b []byte, off, n int) uint32 {
+	t.Helper()
+	if off < 0 || off+n > len(b) {
+		t.Fatalf("font truncated at %d", off)
+	}
+	var v uint32
+	for _, c := range b[off : off+n] {
+		v = v<<8 | uint32(c)
+	}
+	return v
+}
+
+// ttfFamily reads a TrueType font's family and style from its name table:
+// the typographic names if it has them, else the legacy ones.
+func ttfFamily(t *testing.T, b []byte) (family, style string) {
+	t.Helper()
+	be := func(off, n int) uint32 { return ttfInt(t, b, off, n) }
+	name := ttfTable(t, b, "name")
+	names := make(map[uint32]string)
+	strs := name + int(be(name+4, 2))
+	for i := range int(be(name+2, 2)) {
+		rec := name + 6 + 12*i
+		platform, lang, id := be(rec, 2), be(rec+4, 2), be(rec+6, 2)
+		if platform != 3 || lang != 0x409 {
+			continue
+		}
+		n, off := int(be(rec+8, 2)), strs+int(be(rec+10, 2))
+		var r []rune
+		for j := 0; j+1 < n; j += 2 {
+			r = append(r, rune(be(off+j, 2)))
+		}
+		names[id] = string(r)
+	}
+	family, style = names[16], names[17]
+	if family == "" {
+		family, style = names[1], names[2]
+	}
+	return family, style
+}
+
+// fontMetrics are a font's vertical metrics, in font units, and whether
+// it says it is monospaced.
+type fontMetrics struct {
+	ascent, descent, capHeight int16
+	fixedPitch                 bool
+}
+
+// ttfMetrics reads a TrueType font's line metrics from its hhea table, its
+// cap height from its OS/2 table, and its pitch from its post table.
+func ttfMetrics(t *testing.T, b []byte) fontMetrics {
+	t.Helper()
+	be := func(off int) int16 { return int16(ttfInt(t, b, off, 2)) }
+	hhea, os2, post := ttfTable(t, b, "hhea"), ttfTable(t, b, "OS/2"), ttfTable(t, b, "post")
+	if v := be(os2); v < 2 {
+		t.Fatalf("OS/2 table version %d has no cap height", v)
+	}
+	return fontMetrics{
+		ascent:     be(hhea + 4),
+		descent:    be(hhea + 6),
+		capHeight:  be(os2 + 88),
+		fixedPitch: ttfInt(t, b, post+12, 4) != 0,
+	}
+}
+
+// TestIcons checks the line icons are tinted, cached per tint, and draw
+// in their tint.
+func TestIcons(t *testing.T) {
+	test.NewTempApp(t).Settings().SetTheme(newTheme(ModeLight))
+	red, blue := hex("#FF0000"), hex("#0000FF")
+	r := iconPlay.tinted(red)
+	if iconPlay.tinted(red) != r {
+		t.Error("a tinted icon is not cached")
+	}
+	if b := iconPlay.tinted(blue); b == r || b.Name() == r.Name() {
+		t.Error("tints share a resource")
+	}
+	if !strings.Contains(string(r.Content()), `stroke="#ff0000"`) || !strings.HasSuffix(r.Name(), ".svg") {
+		t.Errorf("tinted icon %s: %s", r.Name(), r.Content())
+	}
+	for _, ic := range []*icon{iconPlay, iconStop, iconExport, iconSettings, iconSearch, iconInspector,
+		iconCopy, iconCheck, iconAdd, iconDelete, iconFolder, iconClose, iconTick} {
+		img := canvas.NewImageFromResource(ic.tinted(red))
+		w := test.NewTempWindow(t, img)
+		w.SetPadded(false)
+		w.Resize(fyne.NewSquareSize(28))
+		inked := 0
+		pix := w.Canvas().Capture()
+		for y := pix.Bounds().Min.Y; y < pix.Bounds().Max.Y; y++ {
+			for x := pix.Bounds().Min.X; x < pix.Bounds().Max.X; x++ {
+				if r, g, b, _ := pix.At(x, y).RGBA(); r > 0xC000 && g < 0x6000 && b < 0x6000 {
+					inked++
+				}
+			}
+		}
+		if inked < 12 {
+			t.Errorf("icon %s draws %d pixels in its tint", ic.name, inked)
+		}
+	}
+	img := newIconImage()
+	if !setIcon(img, iconAdd, red) || img.Hidden || !setIcon(img, nil, red) || !img.Hidden || setIcon(img, nil, red) {
+		t.Error("setIcon does not report its changes")
+	}
+}
+
+// TestButton checks uiButton's variants, states and keyboard use.
+func TestButton(t *testing.T) {
+	test.NewTempApp(t).Settings().SetTheme(newTheme(ModeLight))
+	p := palettes[theme.VariantLight]
+	taps := 0
+	b := newButton("Run benchmark", iconPlay, btnPrimary, func() { taps++ })
+	w := test.NewTempWindow(t, container.NewCenter(b))
+	r := test.WidgetRenderer(b).(*uiButtonRenderer)
+	if s := b.MinSize(); s.Height != controlH || s.Width < 100 {
+		t.Errorf("size %v", s)
+	}
+	// The main action is drawn in ink, edgeless, not in the accent.
+	if r.bg.FillColor != p[colorCTABg] || r.text.Color != p[colorCTAFg] || r.bg.StrokeWidth != 0 ||
+		!r.text.TextStyle.Bold || r.img.Resource != iconPlay.tinted(p[colorCTAFg]) {
+		t.Errorf("primary: fill %v, ink %v, icon %v", r.bg.FillColor, r.text.Color, r.img.Resource)
+	}
+	if r.bg.FillColor == p[theme.ColorNamePrimary] {
+		t.Error("the main action is drawn in the accent")
+	}
+	// Its label is centered: Geist centers its capitals in its line.
+	if ty, ts := r.text.Position().Y, r.text.Size().Height; math.Abs(float64(ty+ts/2-r.bg.Position().Y-r.bg.Size().Height/2)) > 0.01 {
+		t.Errorf("label centered at %v in a button of %v", ty+ts/2, r.bg.Size().Height)
+	}
+	if r.img.Size() != fyne.NewSquareSize(iconSize) || r.bg.Size().Height != controlH {
+		t.Errorf("icon %v, chrome %v", r.img.Size(), r.bg.Size())
+	}
+
+	test.Tap(b)
+	b.MouseIn(&desktop.MouseEvent{})
+	if r.bg.FillColor != p[colorCTAHover] || b.Cursor() != desktop.PointerCursor {
+		t.Errorf("hovered: fill %v", r.bg.FillColor)
+	}
+	b.MouseDown(&desktop.MouseEvent{Button: desktop.MouseButtonPrimary})
+	if r.bg.FillColor == p[colorCTAHover] || r.bg.FillColor == p[colorCTABg] {
+		t.Errorf("pressed: fill %v", r.bg.FillColor)
+	}
+	b.MouseUp(&desktop.MouseEvent{})
+	b.MouseOut()
+	if r.bg.FillColor != p[colorCTABg] || b.hovered || b.pressed {
+		t.Errorf("after the pointer left: fill %v", r.bg.FillColor)
+	}
+
+	// Only the primary mouse button, which taps it, shows a press.
+	b.MouseIn(&desktop.MouseEvent{})
+	b.MouseDown(&desktop.MouseEvent{Button: desktop.MouseButtonSecondary})
+	if b.pressed || r.bg.FillColor != p[colorCTAHover] {
+		t.Errorf("right-clicked: pressed %v, fill %v", b.pressed, r.bg.FillColor)
+	}
+
+	// Hidden under the pointer, as a recycled list row's button is, it
+	// forgets it: shown again, it is neither hovered nor pressed.
+	b.MouseDown(&desktop.MouseEvent{Button: desktop.MouseButtonPrimary})
+	b.Hide()
+	b.Show()
+	if b.hovered || b.pressed || r.bg.FillColor != p[colorCTABg] {
+		t.Errorf("shown again: hovered %v, pressed %v, fill %v", b.hovered, b.pressed, r.bg.FillColor)
+	}
+
+	w.Canvas().Focus(b)
+	if r.bg.StrokeColor != p[theme.ColorNameFocus] || r.bg.StrokeWidth != focusRing {
+		t.Errorf("focused: stroke %v %v", r.bg.StrokeWidth, r.bg.StrokeColor)
+	}
+	for _, k := range []fyne.KeyName{fyne.KeySpace, fyne.KeyReturn, fyne.KeyEnter, fyne.KeyTab, fyne.KeyA} {
+		w.Canvas().Focused().TypedKey(&fyne.KeyEvent{Name: k})
+	}
+	if taps != 4 {
+		t.Errorf("%d presses, want 4: a tap, Space, Return and Enter", taps)
+	}
+
+	// Disabled with focus, as Stop is when a run ends, it gives the focus
+	// up, so that enabled again it shows no focus it does not have.
+	b.Disable()
+	if b.focused || w.Canvas().Focused() != nil || r.bg.StrokeWidth == focusRing {
+		t.Errorf("disabled with focus: focused %v, canvas focus %v, stroke %v", b.focused, w.Canvas().Focused(), r.bg.StrokeWidth)
+	}
+	test.Tap(b)
+	b.TypedKey(&fyne.KeyEvent{Name: fyne.KeySpace})
+	b.MouseIn(&desktop.MouseEvent{})
+	if taps != 4 || !b.Disabled() || b.hovered || b.Cursor() != desktop.DefaultCursor ||
+		r.bg.FillColor != p[colorPanel] || r.text.Color != p[theme.ColorNameDisabled] {
+		t.Errorf("disabled: %d presses, fill %v, ink %v", taps, r.bg.FillColor, r.text.Color)
+	}
+	var _ fyne.Disableable = b // the focus chain skips it
+	b.Enable()
+	if b.focused || r.bg.StrokeWidth == focusRing {
+		t.Errorf("enabled again: focused %v, stroke %v", b.focused, r.bg.StrokeWidth)
+	}
+
+	// The run button's other face, at the same width.
+	b.minWidth = b.MinSize().Width
+	b.SetText("Stop")
+	b.SetIcon(iconStop)
+	b.SetVariant(btnDanger)
+	if r.bg.FillColor != p[theme.ColorNameError] || b.MinSize().Width != b.minWidth || r.img.Resource != iconStop.tinted(p[theme.ColorNameForegroundOnError]) {
+		t.Errorf("danger: fill %v, width %v", r.bg.FillColor, b.MinSize().Width)
+	}
+
+	g := newButton("Inspector", iconInspector, btnGhost, nil)
+	gw := test.NewTempWindow(t, container.NewCenter(g))
+	gr := test.WidgetRenderer(g).(*uiButtonRenderer)
+	test.Tap(g) // no action set: nothing happens
+	if gr.bg.FillColor != color.Transparent || gr.bg.StrokeWidth != 0 || gr.text.Color != p[colorTextSecondary] || gr.text.TextStyle.Bold {
+		t.Errorf("ghost: fill %v, edge %v, ink %v", gr.bg.FillColor, gr.bg.StrokeWidth, gr.text.Color)
+	}
+	// Toggled on, it is raised a step, with no edge: no box in a box.
+	g.SetToggled(true)
+	if gr.bg.FillColor != p[colorPanel] || gr.bg.StrokeWidth != 0 || gr.text.Color != p[theme.ColorNameForeground] {
+		t.Errorf("toggled: fill %v, edge %v, ink %v", gr.bg.FillColor, gr.bg.StrokeWidth, gr.text.Color)
+	}
+	gw.Canvas().Focus(g)
+	if gr.bg.StrokeWidth != focusRing || gr.bg.StrokeColor != p[theme.ColorNameFocus] {
+		t.Errorf("toggled with focus: edge %v %v", gr.bg.StrokeWidth, gr.bg.StrokeColor)
+	}
+
+	// A secondary button's edge is a quiet hairline.
+	s := newButton("Import…", iconFolder, btnSecondary, nil)
+	test.NewTempWindow(t, container.NewCenter(s))
+	sr := test.WidgetRenderer(s).(*uiButtonRenderer)
+	if sr.bg.FillColor != p[colorPanel] || sr.bg.StrokeColor != p[colorBorder] || sr.bg.StrokeWidth != 1 {
+		t.Errorf("secondary: fill %v, edge %v %v", sr.bg.FillColor, sr.bg.StrokeWidth, sr.bg.StrokeColor)
+	}
+	s.Disable()
+	if sr.text.Color != p[theme.ColorNameDisabled] || sr.bg.StrokeColor != p[colorBorder] {
+		t.Errorf("disabled secondary: ink %v, edge %v", sr.text.Color, sr.bg.StrokeColor)
+	}
+	if got := newIconButton(iconDelete, nil).MinSize(); got != fyne.NewSquareSize(controlH) {
+		t.Errorf("icon button size %v", got)
+	}
+}
+
+// TestInput checks uiInput keeps the Entry's editing inside its own
+// frame: the Entry's chrome gone, focus shown on the frame, a clear button
+// while there is text.
+func TestInput(t *testing.T) {
+	test.NewTempApp(t).Settings().SetTheme(newTheme(ModeLight))
+	p := palettes[theme.VariantLight]
+	in := newInput("Filter resolvers", iconSearch)
+	var changed []string
+	submitted := ""
+	in.OnChanged = func(s string) { changed = append(changed, s) }
+	in.OnSubmitted = func(s string) { submitted = s }
+	w := test.NewTempWindow(t, container.NewCenter(container.New(fixedWidth(220), in)))
+	r := test.WidgetRenderer(in).(*uiInputRenderer)
+
+	if in.MinSize().Height != controlH || r.bg.Size().Height != controlH || r.bg.CornerRadius != controlRadius {
+		t.Errorf("size %v, chrome %v", in.MinSize(), r.bg.Size())
+	}
+	// Its edge is the quiet hairline the toggle pills and secondary
+	// buttons beside it have.
+	if r.bg.FillColor != p[colorInput] || r.bg.StrokeColor != p[colorBorder] || r.bg.StrokeWidth != 1 || in.clear.Visible() {
+		t.Errorf("idle: fill %v, edge %v %v, clear shown %v", r.bg.FillColor, r.bg.StrokeWidth, r.bg.StrokeColor, in.clear.Visible())
+	}
+	if et := in.entry.Theme(); et.Size(theme.SizeNameInputBorder) != 0 || et.Color(theme.ColorNameInputBackground, theme.VariantLight) != color.Transparent {
+		t.Error("the Entry still draws its own border or background")
+	}
+	if x := in.inner.Position().X; x < inputPadX+iconSize {
+		t.Errorf("the text starts at %v, over the search icon", x)
+	}
+	if in.entry.PlaceHolder != "Filter resolvers" {
+		t.Errorf("placeholder %q", in.entry.PlaceHolder)
+	}
+
+	w.Canvas().Focus(in.entry)
+	test.Type(in.entry, "quad")
+	if in.Text() != "quad" || changed[len(changed)-1] != "quad" || !in.clear.Visible() {
+		t.Errorf("typed: %q, changes %v, clear shown %v", in.Text(), changed, in.clear.Visible())
+	}
+	// Focused, it has the ring every control has.
+	if !in.focused || r.bg.StrokeColor != p[theme.ColorNameFocus] || r.bg.StrokeWidth != focusRing {
+		t.Errorf("focused: %v, edge %v %v", in.focused, r.bg.StrokeWidth, r.bg.StrokeColor)
+	}
+	w.Canvas().Focused().TypedKey(&fyne.KeyEvent{Name: fyne.KeyReturn})
+	if submitted != "quad" {
+		t.Errorf("submitted %q", submitted)
+	}
+	in.clear.MouseIn(&desktop.MouseEvent{})
+	test.Tap(in.clear)
+	if in.Text() != "" || changed[len(changed)-1] != "" || in.clear.Visible() || w.Canvas().Focused() != fyne.Focusable(in.entry) {
+		t.Errorf("cleared: %q, clear shown %v", in.Text(), in.clear.Visible())
+	}
+	w.Canvas().Unfocus()
+	if in.focused || r.bg.StrokeColor != p[colorBorder] || r.bg.StrokeWidth != 1 {
+		t.Errorf("unfocused: edge %v %v", r.bg.StrokeWidth, r.bg.StrokeColor)
+	}
+	in.SetText("9.9.9.9")
+	if changed[len(changed)-1] != "9.9.9.9" || !in.clear.Visible() || in.clear.hovered {
+		t.Errorf("SetText: changes %v, clear hovered %v", changed, in.clear.hovered)
+	}
+	in.Tapped(&fyne.PointEvent{})
+	if w.Canvas().Focused() != fyne.Focusable(in.entry) {
+		t.Error("clicking the frame should focus the text")
+	}
+
+	// Disabled, it gives up the focus, takes no clicks or typing, hides its
+	// clear button and goes flat and quiet, like a disabled button.
+	var _ fyne.Disableable = in
+	in.Disable()
+	if !in.Disabled() || !in.entry.Disabled() || in.focused || w.Canvas().Focused() != nil || in.clear.Visible() {
+		t.Errorf("disabled: focused %v, canvas focus %v, clear shown %v", in.focused, w.Canvas().Focused(), in.clear.Visible())
+	}
+	if r.bg.FillColor != p[colorPanel] || r.bg.StrokeColor != p[colorBorder] || r.img.Resource != iconSearch.tinted(p[theme.ColorNameDisabled]) {
+		t.Errorf("disabled: fill %v, edge %v", r.bg.FillColor, r.bg.StrokeColor)
+	}
+	if in.Cursor() != desktop.DefaultCursor || in.entry.Cursor() != desktop.DefaultCursor {
+		t.Error("disabled: the pointer still offers to edit")
+	}
+	in.Tapped(&fyne.PointEvent{})
+	in.entry.TypedRune('x')
+	if w.Canvas().Focused() != nil || in.focused || in.Text() != "9.9.9.9" {
+		t.Errorf("disabled: focus %v, text %q", w.Canvas().Focused(), in.Text())
+	}
+	in.Disable() // no change
+	in.Enable()
+	if in.Disabled() || !in.clear.Visible() || r.bg.FillColor != p[colorInput] || r.bg.StrokeColor != p[colorBorder] ||
+		in.Cursor() != desktop.TextCursor || in.entry.Cursor() != desktop.TextCursor {
+		t.Errorf("enabled again: fill %v, edge %v, clear shown %v", r.bg.FillColor, r.bg.StrokeColor, in.clear.Visible())
+	}
+}
+
+// TestSelect checks a drop-down is framed like an input, at the same
+// height, and that its frame, not the Select inside it, shows its focus
+// and its disabled state as the other controls do, in either appearance.
+func TestSelect(t *testing.T) {
+	a := test.NewTempApp(t)
+	a.Settings().SetTheme(newTheme(ModeLight))
+	var chosen []string
+	sel := newSelect([]string{"25", "50 (default)", "100"}, func(s string) { chosen = append(chosen, s) })
+	sel.SetSelected("50 (default)")
+	in := newInput("Filter resolvers", nil)
+	w := test.NewTempWindow(t, container.NewVBox(container.New(fixedWidth(220), sel.frame), container.New(fixedWidth(220), in)))
+	c := w.Canvas()
+	r := test.WidgetRenderer(sel.frame).(*selectFrameRenderer)
+	ir := test.WidgetRenderer(in).(*uiInputRenderer)
+	inner := test.WidgetRenderer(sel).Objects()[0].(*canvas.Rectangle) // the Select's own background
+
+	if sel.frame.MinSize().Height != controlH || r.bg.Size().Height != controlH || r.bg.CornerRadius != controlRadius {
+		t.Errorf("size %v, chrome %v, radius %v", sel.frame.MinSize(), r.bg.Size(), r.bg.CornerRadius)
+	}
+	// state checks the frame in each appearance, against a uiInput in the
+	// same state, and that the Select inside draws no chrome of its own.
+	state := func(name string, fill, edge fyne.ThemeColorName, width float32) {
+		t.Helper()
+		for _, mode := range []ThemeMode{ModeDark, ModeLight} {
+			a.Settings().SetTheme(newTheme(mode))
+			p := palettes[newTheme(mode).variant(theme.VariantLight)]
+			if r.bg.FillColor != p[fill] || r.bg.StrokeColor != p[edge] || r.bg.StrokeWidth != width {
+				t.Errorf("%s in %s: fill %v, edge %v %v; want %v, %v %v", name, mode,
+					r.bg.FillColor, r.bg.StrokeWidth, r.bg.StrokeColor, p[fill], width, p[edge])
+			}
+			if r.bg.FillColor != ir.bg.FillColor || r.bg.StrokeColor != ir.bg.StrokeColor || r.bg.StrokeWidth != ir.bg.StrokeWidth {
+				t.Errorf("%s in %s: the drop-down's frame differs from an input's", name, mode)
+			}
+			if inner.FillColor != color.Transparent {
+				t.Errorf("%s in %s: the Select fills itself with %v", name, mode, inner.FillColor)
+			}
+		}
+	}
+	state("idle", colorInput, colorBorder, 1)
+
+	// Focused, it has the ring every control has, and its keys.
+	c.Focus(sel)
+	in.setFocused(true) // drawn as focused too, to compare
+	if !sel.frame.focused {
+		t.Fatal("the frame does not know the Select has the focus")
+	}
+	state("focused", colorInput, theme.ColorNameFocus, focusRing)
+	pressKey(c, fyne.KeyRight)
+	if sel.Selected != "100" || chosen[len(chosen)-1] != "100" {
+		t.Errorf("Right chose %q", sel.Selected)
+	}
+	// It passes on the keys it has no use for, such as Escape.
+	var passed []fyne.KeyName
+	c.SetOnTypedKey(func(e *fyne.KeyEvent) { passed = append(passed, e.Name) })
+	pressKey(c, fyne.KeyEscape)
+	if !slices.Equal(passed, []fyne.KeyName{fyne.KeyEscape}) || sel.Selected != "100" {
+		t.Errorf("Escape: passed on %v, selected %q", passed, sel.Selected)
+	}
+	// Its open list takes its own Escape, and the Select keeps the focus.
+	test.Tap(sel)
+	if c.Overlays().Top() == nil || !sel.frame.focused {
+		t.Fatalf("tapped: list shown %v, focused %v", c.Overlays().Top() != nil, sel.frame.focused)
+	}
+	pressKey(c, fyne.KeyEscape)
+	if c.Overlays().Top() != nil || len(passed) != 1 || c.Focused() != fyne.Focusable(sel) {
+		t.Errorf("Escape on the open list: overlay %v, passed on %v, focus %v", c.Overlays().Top(), passed, c.Focused())
+	}
+	c.Unfocus()
+	in.setFocused(false)
+	if sel.frame.focused {
+		t.Error("the frame still shows the focus")
+	}
+	state("unfocused", colorInput, colorBorder, 1)
+
+	// Disabled, it gives up the focus and goes flat and quiet, like a
+	// disabled input, and does not open.
+	c.Focus(sel)
+	sel.Disable()
+	in.Disable()
+	if c.Focused() != nil || sel.frame.focused {
+		t.Errorf("disabled: focus %v, frame focused %v", c.Focused(), sel.frame.focused)
+	}
+	state("disabled", colorPanel, colorBorder, 1)
+	test.Tap(sel)
+	if c.Overlays().Top() != nil {
+		t.Error("a disabled drop-down opened")
+	}
+	sel.Enable()
+	in.Enable()
+	state("enabled again", colorInput, colorBorder, 1)
+}
+
+// TestFocusRings checks every control shows the focus with the same ring:
+// focusRing wide, in the theme's focus color.
+func TestFocusRings(t *testing.T) {
+	test.NewTempApp(t).Settings().SetTheme(newTheme(ModeLight))
+	p := palettes[theme.VariantLight]
+	btn := newButton("Export", nil, btnSecondary, nil)
+	check := newCheck("Full scale", nil)
+	seg := newSegmented([]string{"Cached", "Uncached"}, nil)
+	pill := newTogglePill("DoH", true, nil)
+	in := newInput("Filter resolvers", nil)
+	sel := newSelect([]string{"50 (default)"}, nil)
+	w := test.NewTempWindow(t, container.NewVBox(btn, check, seg, pill, in, sel.frame))
+	for _, c := range []struct {
+		name  string
+		focus fyne.Focusable
+		ring  func() *canvas.Rectangle
+	}{
+		{"button", btn, func() *canvas.Rectangle { return test.WidgetRenderer(btn).(*uiButtonRenderer).bg }},
+		{"check box", check, func() *canvas.Rectangle { return test.WidgetRenderer(check).(*uiCheckRenderer).ring }},
+		{"segmented control", seg, func() *canvas.Rectangle { return test.WidgetRenderer(seg).(*segmentedRenderer).track }},
+		{"toggle pill", pill, func() *canvas.Rectangle { return test.WidgetRenderer(pill).(*togglePillRenderer).bg }},
+		{"input", in.entry, func() *canvas.Rectangle { return test.WidgetRenderer(in).(*uiInputRenderer).bg }},
+		{"drop-down", sel, func() *canvas.Rectangle { return test.WidgetRenderer(sel.frame).(*selectFrameRenderer).bg }},
+	} {
+		w.Canvas().Focus(c.focus)
+		if ring := c.ring(); !ring.Visible() || ring.StrokeColor != p[theme.ColorNameFocus] || ring.StrokeWidth != focusRing {
+			t.Errorf("focused %s: ring %v %v (shown %v), want %v %v", c.name, ring.StrokeWidth, ring.StrokeColor, ring.Visible(), focusRing, p[theme.ColorNameFocus])
+		}
+		w.Canvas().Unfocus()
+		if ring := c.ring(); ring.Visible() && ring.StrokeColor == p[theme.ColorNameFocus] {
+			t.Errorf("unfocused %s still shows the ring", c.name)
+		}
+	}
+}
+
+// TestZeroSizeLayouts checks controls and layouts given no room, as
+// before the window is laid out, size nothing negatively.
+func TestZeroSizeLayouts(t *testing.T) {
+	test.NewTempApp(t).Settings().SetTheme(newTheme(ModeLight))
+	negative := func(s fyne.Size) bool { return s.Width < 0 || s.Height < 0 }
+
+	in := newInput("Filter resolvers", iconSearch)
+	test.WidgetRenderer(in).Layout(fyne.Size{})
+	if s := in.inner.Size(); negative(s) {
+		t.Errorf("input text at no size: %v", s)
+	}
+	tab := newNavTab("Chart", nil)
+	tab.setActive(true)
+	tr := test.WidgetRenderer(tab).(*navTabRenderer)
+	tr.Layout(fyne.Size{})
+	if s := tr.indicator.Size(); negative(s) {
+		t.Errorf("tab indicator at no size: %v", s)
+	}
+	content := canvas.NewRectangle(color.Transparent)
+	readableLayout{}.Layout([]fyne.CanvasObject{content}, fyne.NewSize(10, 10))
+	if s := content.Size(); negative(s) {
+		t.Errorf("findings report in a small space: %v", s)
+	}
+	sp := newSparkline()
+	sp.set([]sparkSeries{{samples: []float64{10, 20, 30}, median: 20, p95: 28, color: colorSeriesCached}})
+	sr := test.WidgetRenderer(sp).(*sparklineRenderer)
+	sr.Layout(fyne.NewSize(288, 0))
+	if len(sr.Objects()) != 0 || sr.buf != nil {
+		t.Errorf("sparkline at zero height draws %d objects (buf=%v)", len(sr.Objects()), sr.buf != nil)
+	}
+	c := newBarChart(false)
+	c.SetData(chartData{
+		kinds: bench.Kinds, valueKind: bench.Cached, baselineVal: 15,
+		rows: []chartRow{{key: "a", rank: 1, title: "A", t: [3]stats.Summary{{N: 10, Mean: 15}}}},
+	})
+	test.WidgetRenderer(c.body).Layout(fyne.NewSize(600, -10))
+}
+
+// TestHiddenControlsForgetPointer checks that a control hidden under the
+// pointer, which then gets no MouseOut, does not come back hovered.
+func TestHiddenControlsForgetPointer(t *testing.T) {
+	test.NewTempApp(t).Settings().SetTheme(newTheme(ModeLight))
+	c := newCheck("Full scale", nil)
+	pill := newTogglePill("DoH", false, nil)
+	test.NewTempWindow(t, container.NewHBox(c, pill))
+	c.MouseIn(&desktop.MouseEvent{})
+	pill.MouseIn(&desktop.MouseEvent{})
+	setVisible(c, false)
+	setVisible(pill, false)
+	setVisible(c, true)
+	setVisible(pill, true)
+	if c.hovered || pill.hovered {
+		t.Errorf("shown again: check hovered %v, pill hovered %v", c.hovered, pill.hovered)
+	}
+}
+
+// TestCopyButtonWidth checks a Copy button keeps room to say "Copied", so
+// its feedback neither overflows it nor shifts its neighbors.
+func TestCopyButtonWidth(t *testing.T) {
+	test.NewTempApp(t).Settings().SetTheme(newTheme(ModeLight))
+	b := newCopyButton(nil)
+	test.NewTempWindow(t, container.NewCenter(b))
+	r := test.WidgetRenderer(b).(*uiButtonRenderer)
+	w := b.MinSize().Width
+	if b.Text() != "Copy" || b.icon != iconCopy || r.text.Text != "Copy" {
+		t.Errorf("new: %q, drawn %q", b.Text(), r.text.Text)
+	}
+	b.SetText("Copied")
+	b.SetIcon(iconCheck)
+	if got := b.MinSize().Width; got != w || r.contentWidth()+2*btnPadX > w || r.bg.Size().Width != w {
+		t.Errorf("Copied: width %v, content %v, chrome %v, want %v", got, r.contentWidth()+2*btnPadX, r.bg.Size().Width, w)
+	}
+	b.SetText("Copy")
+	b.SetIcon(iconCopy)
+	if got := b.MinSize().Width; got != w {
+		t.Errorf("Copy again: width %v, want %v", got, w)
+	}
+}
+
+// TestCheck checks uiCheck by pointer and keyboard, and disabled.
+func TestCheck(t *testing.T) {
+	test.NewTempApp(t).Settings().SetTheme(newTheme(ModeLight))
+	p := palettes[theme.VariantLight]
+	var got []bool
+	c := newCheck("Full scale", func(on bool) { got = append(got, on) })
+	w := test.NewTempWindow(t, container.NewCenter(c))
+	r := test.WidgetRenderer(c).(*uiCheckRenderer)
+	if c.MinSize().Height != controlH || r.box.Size() != fyne.NewSquareSize(checkBox) || r.box.CornerRadius != checkRadius {
+		t.Errorf("size %v, box %v", c.MinSize(), r.box.Size())
+	}
+	if r.box.FillColor != p[colorInput] || r.box.StrokeColor != p[colorBorderStrong] || r.mark.Visible() {
+		t.Errorf("unchecked: fill %v, edge %v, mark %v", r.box.FillColor, r.box.StrokeColor, r.mark.Visible())
+	}
+	c.MouseIn(&desktop.MouseEvent{})
+	if r.box.StrokeColor != p[colorTextMuted] {
+		t.Errorf("hovered: edge %v", r.box.StrokeColor)
+	}
+	c.MouseOut()
+
+	test.Tap(c)
+	if !c.Checked || r.box.FillColor != p[theme.ColorNamePrimary] || !r.mark.Visible() ||
+		r.mark.Resource != iconTick.tinted(p[theme.ColorNameForegroundOnPrimary]) {
+		t.Errorf("checked: fill %v, mark %v", r.box.FillColor, r.mark.Visible())
+	}
+	w.Canvas().Focus(c)
+	if !r.ring.Visible() {
+		t.Error("focused: no ring")
+	}
+	w.Canvas().Focused().TypedKey(&fyne.KeyEvent{Name: fyne.KeySpace})
+	w.Canvas().Focused().TypedKey(&fyne.KeyEvent{Name: fyne.KeyReturn})
+	c.SetChecked(true) // no change, no call
+	if !slices.Equal(got, []bool{true, false, true}) {
+		t.Errorf("changes %v", got)
+	}
+
+	// Disabled with focus, it gives the focus up.
+	c.Disable()
+	if c.focused || w.Canvas().Focused() != nil || r.ring.Visible() {
+		t.Errorf("disabled with focus: focused %v, canvas focus %v", c.focused, w.Canvas().Focused())
+	}
+	test.Tap(c)
+	c.TypedKey(&fyne.KeyEvent{Name: fyne.KeySpace})
+	if !c.Checked || len(got) != 3 || r.label.Color != p[theme.ColorNameDisabled] || c.Cursor() != desktop.DefaultCursor {
+		t.Errorf("disabled: checked %v, %d changes, label %v", c.Checked, len(got), r.label.Color)
+	}
+	c.Enable()
+	if c.Disabled() || r.label.Color != p[theme.ColorNameForeground] || c.focused || r.ring.Visible() {
+		t.Errorf("enabled again: disabled %v, focused %v", c.Disabled(), c.focused)
+	}
+}
+
+// TestVerdictStrip checks the strip over the Benchmark workspace: its
+// status line, verdict and key figures before, during and after a run.
+func TestVerdictStrip(t *testing.T) {
+	test.NewTempApp(t).Settings().SetTheme(newTheme(ModeLight))
+	b := newBenchmarkView(func() {})
+	w := test.NewTempWindow(t, b.root)
+	w.Resize(fyne.NewSize(1280, 800))
+	if h := b.strip.MinSize().Height; h != stripH+1 {
+		t.Errorf("strip height %v, want %v and a hairline", h, stripH)
+	}
+
+	b.setCount(3)
+	if b.kpis.Visible() || b.dot.fill != colorTextMuted || b.eyebrow.Text() != "No run yet" ||
+		b.headline.Text() != "Ready to benchmark · 3 resolvers selected" {
+		t.Errorf("ready: figures %v, %q / %q", b.kpis.Visible(), b.eyebrow.Text(), b.headline.Text())
+	}
+
+	doc := sampleDoc()
+	v := newView(doc, false)
+	b.set(v)
+	base, best := v.baseline().res.Cached.Mean, v.rows[0].res.Cached.Mean
+	saving := doc.Analysis.Faster[0].Saving
+	for _, f := range []struct {
+		k           *kpi
+		value, unit string
+		ink         fyne.ThemeColorName
+	}{
+		{b.yours, fmt.Sprintf("%.1f", base), "ms", theme.ColorNameForeground},
+		{b.fastest, fmt.Sprintf("%.1f", best), "ms", theme.ColorNameForeground},
+		{b.saving, fmt.Sprintf("%.1f", saving), "ms", colorGoodInk},
+		{b.measured, "4/5", "", colorWarnInk}, // one never answered
+	} {
+		if f.k.value != f.value || f.k.unit != f.unit || f.k.ink != f.ink {
+			t.Errorf("%s = %q %q in %s, want %q %q in %s", f.k.label, f.k.value, f.k.unit, f.k.ink, f.value, f.unit, f.ink)
+		}
+	}
+	if want := "Completed · 50 rounds · 1m 52s · " + runTitle(doc.Result.Started); b.eyebrow.Text() != want {
+		t.Errorf("status line %q, want %q", b.eyebrow.Text(), want)
+	}
+	if !b.kpis.Visible() || b.dot.fill != theme.ColorNameWarning || !strings.HasPrefix(b.headline.Text(), "Cloudflare is ") {
+		t.Errorf("verdict %q, dot %s", b.headline.Text(), b.dot.fill)
+	}
+	kr := test.WidgetRenderer(b.yours).(*kpiRenderer)
+	// Large figures are in Geist SemiBold, not the tabular face.
+	if kr.value.TextSize != 20 || kr.value.TextStyle != (fyne.TextStyle{Bold: true}) || kr.label.TextSize != 11 ||
+		kr.unit.Position().X <= kr.value.Position().X+kr.value.Size().Width-1 || kr.unit.Position().Y <= kr.value.Position().Y {
+		t.Errorf("figure: value %v at %v, unit at %v", kr.value.TextSize, kr.value.Position(), kr.unit.Position())
+	}
+
+	// With the user's own resolver the fastest, there is nothing to save.
+	fast := sampleDoc()
+	fast.Result.Results[0].Resolver.System, fast.Result.Results[1].Resolver.System = false, true
+	b.set(newView(report.NewDocument("test", fast.Result), false))
+	if b.saving.value != "—" || b.saving.ink != colorTextMuted || b.dot.fill != theme.ColorNameSuccess {
+		t.Errorf("no faster resolver: saving %q in %s, dot %s", b.saving.value, b.saving.ink, b.dot.fill)
+	}
+
+	// During a run: the phase, the provisional leader, the progress line.
+	b.setRunning(true)
+	b.setProgress(progress{step: 3, label: "Measuring", detail: "64% · ~14s left", frac: 0.64})
+	b.set(newView(sampleDoc(), true))
+	if b.eyebrow.Text() != "Phase 3/3 · Measuring · 64% · ~14s left" || !strings.HasPrefix(b.headline.Text(), "Cloudflare leads at ") ||
+		b.dot.fill != theme.ColorNamePrimary || b.progress.frac != 0.64 {
+		t.Errorf("live: %q / %q, dot %s, progress %v", b.eyebrow.Text(), b.headline.Text(), b.dot.fill, b.progress.frac)
+	}
+	b.setRunning(false)
+	if b.progress.frac >= 0 {
+		t.Error("the progress line outlived the run")
+	}
+
+	partial := sampleDoc()
+	partial.Result.Interrupted = true
+	b.set(newView(partial, false))
+	if !strings.HasPrefix(b.eyebrow.Text(), "Stopped early · ") {
+		t.Errorf("partial run: %q", b.eyebrow.Text())
+	}
+}
+
+// TestHeader checks the header's tabs and buttons, and that the window
+// shows none of Fyne's stock buttons, check boxes or entries.
+func TestHeader(t *testing.T) {
+	isolate(t)
+	a := test.NewTempApp(t)
+	a.Settings().SetTheme(newTheme(ModeLight))
+	u := newUI(a, "test", nil, nil)
+	h := u.header
+	if got := h.root.MinSize().Height; got != headerH {
+		t.Errorf("header height %v, want %v", got, headerH)
+	}
+	for i, tab := range h.tabs {
+		r := test.WidgetRenderer(tab).(*navTabRenderer)
+		if tab.label != pageNames[i] || r.indicator.Visible() != (i == pageChart) || r.text.TextStyle.Bold != (i == pageChart) {
+			t.Errorf("tab %q: indicator %v, bold %v", tab.label, r.indicator.Visible(), r.text.TextStyle.Bold)
+		}
+	}
+	// Activating a tab, in bold, does not move its neighbors.
+	before := h.tabs[pageTable].MinSize()
+	u.showPage(pageTable)
+	if h.tabs[pageTable].MinSize() != before {
+		t.Error("the active tab changed width")
+	}
+	tab := h.tabs[pageHistory]
+	tab.MouseIn(&desktop.MouseEvent{})
+	if r := test.WidgetRenderer(tab).(*navTabRenderer); r.text.Color != palettes[theme.VariantLight][theme.ColorNameForeground] {
+		t.Errorf("hovered tab ink %v", r.text.Color)
+	}
+	tab.MouseOut()
+
+	width := h.run.MinSize().Width
+	h.setRunning(true)
+	if h.run.Text() != "Stop" || h.run.variant != btnDanger || h.run.icon != iconStop || !h.export.Disabled() || h.run.MinSize().Width != width {
+		t.Errorf("running: %q (variant %d), export disabled %v, width %v", h.run.Text(), h.run.variant, h.export.Disabled(), h.run.MinSize().Width)
+	}
+	h.setRunning(false)
+	if h.run.Text() != "Run benchmark" || h.run.variant != btnPrimary || h.run.icon != iconPlay || h.export.Disabled() {
+		t.Errorf("idle: %q", h.run.Text())
+	}
+
+	// The status shows wherever it says something the page does not: how
+	// to start a run before the first, and how far a run has got, on every
+	// page; once a run has finished, only on Resolvers and History, as the
+	// Benchmark pages' verdict and figures already sum it up.
+	pages := []int{pageChart, pageTable, pageFindings, pageResolvers, pageHistory}
+	status := func(when, text string, shown func(page int) bool) {
+		t.Helper()
+		for _, page := range pages {
+			u.showPage(page)
+			if h.status.Text() != text || h.status.Visible() != shown(page) {
+				t.Errorf("%s, on %s: status %q shown %v, want %q shown %v", when, pageNames[page],
+					h.status.Text(), h.status.Visible(), text, shown(page))
+			}
+		}
+	}
+	everywhere := func(int) bool { return true }
+	status("before a run", "Ready · "+shortcutText("R"), everywhere)
+	doc := sampleDoc()
+	u.showDoc(doc, false)
+	finished := fmt.Sprintf("%d/%d measured · %s", len(doc.Analysis.Ranking), len(doc.Result.Results),
+		durationText(doc.Result.Finished.Sub(doc.Result.Started)))
+	status("with a finished run", finished, func(page int) bool { return workspaceOf(page) != wsBenchmark })
+	h.setRunning(true)
+	u.setProgress(progress{step: 3, label: "Measuring", frac: 0.64})
+	u.showDoc(doc, true)
+	status("during a run", "Phase 3/3 · 64%", everywhere)
+	h.setRunning(false)
+	u.showDoc(doc, false)
+
+	// A narrow window drops the status rather than crowding the tabs or the
+	// actions: the header asks no room for it, so it never holds the window
+	// wide.
+	d := fyne.CurrentApp().Driver()
+	leftOf := func(o fyne.CanvasObject) float32 { return d.AbsolutePositionForObject(o).X }
+	rightOf := func(o fyne.CanvasObject) float32 { return leftOf(o) + o.Size().Width }
+	const ε = 0.5
+	u.showPage(pageResolvers)
+	minW := h.root.MinSize().Width
+	h.setStatus("Phase 3/3 · Measuring 64% · ~14s left, a long status")
+	if h.root.MinSize().Width != minW {
+		t.Errorf("the header's least width follows the status: %v, then %v", minW, h.root.MinSize().Width)
+	}
+	h.setStatus(finished)
+	for _, page := range pages {
+		u.showPage(page)
+		if w := u.win.Content().MinSize().Width; w > 900 {
+			t.Errorf("%s holds the window at least %v wide", pageNames[page], w)
+		}
+	}
+	u.showPage(pageResolvers)
+	for _, c := range []struct {
+		width  float32
+		status bool
+	}{{1280, true}, {900, false}, {minW, false}, {1280, true}} {
+		u.win.Resize(fyne.NewSize(c.width, 700))
+		tabsEnd := rightOf(h.tabs[len(h.tabs)-1])
+		if tabsEnd+headerGap > leftOf(h.export)+ε || rightOf(h.run) > c.width-12+ε {
+			t.Errorf("at %v wide: the tabs end at %v, the actions run from %v to %v", c.width, tabsEnd, leftOf(h.export), rightOf(h.run))
+		}
+		if h.status.Visible() != c.status {
+			t.Errorf("at %v wide: status shown %v, want %v", c.width, h.status.Visible(), c.status)
+		}
+		if h.status.Visible() && (leftOf(h.status) < tabsEnd+headerGap-ε || rightOf(h.status)+statusGap > leftOf(h.export)+ε) {
+			t.Errorf("at %v wide: the status, from %v to %v, overlaps the tabs or the actions", c.width, leftOf(h.status), rightOf(h.status))
+		}
+	}
+
+	for _, page := range pages {
+		u.showPage(page)
+		root := u.win.Content()
+		for _, b := range objectsOf[*widget.Button](root) {
+			if b.Visible() {
+				t.Errorf("%s shows a stock button %q", pageNames[page], b.Text)
+			}
+		}
+		if n := len(objectsOf[*widget.Check](root)) + len(objectsOf[*widget.Entry](root)); n > 0 {
+			t.Errorf("%s shows %d stock check boxes or entries", pageNames[page], n)
+		}
+	}
+}
+
+// TestBenchmarkPages checks that Chart, Table and Findings share one
+// workspace: the selection, the filter and the inspector carry across.
+func TestBenchmarkPages(t *testing.T) {
+	isolate(t)
+	a := test.NewTempApp(t)
+	u := newUI(a, "test", nil, nil)
+	u.win.Resize(fyne.NewSize(1280, 820))
+	u.showDoc(sampleDoc(), false)
+	b := u.bench
+
+	u.showPage(pageTable)
+	b.table.selectRow(b.table.indexOf("1.1.1.1"))
+	b.search.SetText("cloud")
+	test.Tap(b.inspectBtn)
+	if b.side.Visible() || len(b.table.rows) != 1 {
+		t.Fatalf("table: inspector shown %v, %d rows", b.side.Visible(), len(b.table.rows))
+	}
+
+	u.showPage(pageChart)
+	if b.chart.selKey != "1.1.1.1" || len(b.chart.data.rows) != 1 || b.side.Visible() || b.inspectBtn.toggled || b.search.Text() != "cloud" {
+		t.Errorf("chart: selected %q, %d rows, inspector shown %v", b.chart.selKey, len(b.chart.data.rows), b.side.Visible())
+	}
+	if !b.chartTools.Visible() || b.tableHint.Visible() || !b.toolbar.Visible() {
+		t.Error("chart: the toolbar should show the lookup filter")
+	}
+
+	u.showPage(pageFindings)
+	if b.toolbar.Visible() || b.side.Visible() || !b.findingsPane.Visible() || !b.strip.Visible() {
+		t.Error("findings: only the strip and the report should show")
+	}
+
+	u.showPage(pageTable)
+	test.Tap(b.inspectBtn)
+	if !b.side.Visible() || b.inspector.row == nil || b.inspector.row.key != "1.1.1.1" || len(b.table.rows) != 1 {
+		t.Errorf("table again: inspector shown %v on %v, %d rows", b.side.Visible(), b.inspector.row, len(b.table.rows))
+	}
+	b.search.SetText("")
+	if len(b.table.rows) != 5 {
+		t.Errorf("unfiltered: %d rows", len(b.table.rows))
 	}
 }

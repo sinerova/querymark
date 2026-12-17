@@ -1,12 +1,14 @@
 package gui
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"image/color"
 	"os"
 	"slices"
 	"strconv"
+	"sync"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/canvas"
@@ -46,25 +48,34 @@ type historyView struct {
 	dir      string
 	entries  []history.Entry
 	labels   []string          // unique dropdown labels aligned with entries
-	best     map[string]string // runs' fastest resolver and time, by path, as drawn
+	best     map[string]string // runs' fastest resolver and time, by path, as read
 	list     *widget.List
 	selected int
 	loaded   string // the path of the run on show in Benchmark, if saved
 	running  bool
-	open     *widget.Button
-	remove   *widget.Button
+	open     *uiButton
+	remove   *uiButton
 	empty    *secondaryText
 
 	strip                   *fyne.Container
-	saved, matched, changed *themedText
+	saved, matched, changed *kpi
 
-	selA, selB *widget.Select
+	selA, selB *uiSelect
 	lastA      string
 	lastB      string
 	summary    *secondaryText
 	deltas     []analysis.Delta
 	table      *widget.List
 	docCache   map[string]*report.Document
+
+	// The fastest resolvers are read off the UI goroutine, by a reader for
+	// each generation of the list: reload starts a generation, stopping the
+	// reader of the last, and closing the window stops it for good.
+	loadGen int             // the generation of the list
+	reader  *fastestReader  // this generation's, once a row asks
+	asked   map[string]bool // runs asked of this generation's reader, not yet read
+	reads   sync.WaitGroup  // the readers' goroutines, of every generation
+	closed  bool
 }
 
 func newHistoryView(u *ui) *historyView {
@@ -74,16 +85,16 @@ func newHistoryView(u *ui) *historyView {
 		best:     make(map[string]string),
 		summary:  newSecondaryText("", theme.SizeNameCaptionText),
 		docCache: make(map[string]*report.Document),
+		saved:    newKPI("Saved", 56),
+		matched:  newKPI("Matched", 56),
+		changed:  newKPI("Changed", 56),
 	}
 	h.dir, _ = history.Dir()
 	h.summary.Truncation = fyne.TextTruncateEllipsis
 
 	// The strip.
-	saved, savedValue := readout("SAVED")
-	matched, matchedValue := readout("MATCHED")
-	changed, changedValue := readout("CHANGED")
-	h.saved, h.matched, h.changed = savedValue, matchedValue, changedValue
-	h.strip = newStrip("History", container.New(layout.NewCustomPaddedHBoxLayout(20), saved, matched, changed))
+	h.strip = newSummaryStrip("History", "Every finished run is saved here. Compare two to see what changed.",
+		kpiRow(h.saved, h.matched, h.changed))
 
 	// The saved runs, with their actions docked below.
 	h.list = widget.NewList(
@@ -99,39 +110,34 @@ func newHistoryView(u *ui) *historyView {
 	}
 	h.empty = caption("No saved runs yet. Every finished run is saved here automatically.")
 	h.empty.seg.Style.Alignment = fyne.TextAlignCenter
-	h.open = widget.NewButtonWithIcon("Load run", theme.FolderOpenIcon(), h.openSelected)
-	h.open.Importance = widget.HighImportance
-	h.remove = widget.NewButtonWithIcon("Delete", theme.DeleteIcon(), h.deleteSelected)
-	h.remove.Importance = widget.LowImportance
+	h.open = newButton("Load run", iconFolder, btnPrimary, h.openSelected)
+	h.remove = newButton("Delete", iconDelete, btnGhost, h.deleteSelected)
 	h.open.Disable()
 	h.remove.Disable()
-	actions := flushVBox(newHairline(false), container.New(layout.NewCustomPaddedLayout(8, 8, 10, 10),
-		container.NewHBox(h.open, h.remove)))
+	actions := flushVBox(newHairline(false), padded(10, 10, 12, 12, hbox(6, h.open, h.remove)))
 	runs := onFill(colorRail, newFlushBorder(nil, actions, nil, nil,
 		container.NewThemeOverride(h.list, tightTheme{}),
 		container.New(layout.NewCustomPaddedLayout(24, 0, 20, 20), container.NewVBox(h.empty))))
 
 	// The comparison: two pickers and the verdict over the table.
-	h.selA = widget.NewSelect(nil, h.onSelectA)
-	h.selB = widget.NewSelect(nil, h.onSelectB)
+	h.selA = newSelect(nil, h.onSelectA)
+	h.selB = newSelect(nil, h.onSelectB)
 	h.selA.PlaceHolder, h.selB.PlaceHolder = "Earlier run", "Later run"
-	label := func(s string, c fyne.ThemeColorName) fyne.CanvasObject {
-		return container.NewCenter(monoText(s, c, theme.SizeNameText))
+	label := func(s string) fyne.CanvasObject {
+		return container.NewCenter(newThemedText(s, colorTextSecondary, theme.SizeNameText, fyne.TextStyle{Bold: true}))
 	}
-	pickers := container.NewGridWithColumns(2,
-		container.NewBorder(nil, nil, label("A", theme.ColorNameForeground), nil, h.selA),
-		container.NewBorder(nil, nil, container.NewHBox(label("vs", colorTextMuted), label("B", theme.ColorNameForeground)), nil, h.selB))
-	verdict := container.New(layout.NewCustomPaddedLayout(2, 2, deltaPadX-6, deltaPadX), h.summary)
-	head := func(s string, align fyne.TextAlign) *themedText {
-		t := newThemedText(s, colorTextMuted, theme.SizeNameCaptionText, fyne.TextStyle{Bold: true})
-		t.SetAlignment(align)
-		return t
-	}
+	pickers := container.New(layout.NewGridLayoutWithColumns(2),
+		container.NewBorder(nil, nil, label("Run A"), nil, h.selA.frame),
+		container.NewBorder(nil, nil, padded(0, 0, 8, 0, label("Run B")), nil, h.selB.frame))
+	pickerBg := newThemedRect(colorSurface, "", 0)
+	pickerBg.min = fyne.NewSize(0, toolbarH)
+	pickerBar := flushVBox(container.NewStack(pickerBg, padded(0, 0, deltaPadX, deltaPadX, container.New(vcenter{}, pickers))), newHairline(false))
+	verdict := padded(4, 4, deltaPadX-6, deltaPadX, h.summary)
 	trailing := fyne.TextAlignTrailing
-	headings := container.New(layout.NewCustomPaddedLayout(8, 8, deltaPadX, deltaPadX), container.New(columnsLayout(deltaWidths),
-		head("RESOLVER", fyne.TextAlignLeading), head("PROTO", fyne.TextAlignLeading),
-		head("RUN A MS", trailing), head("RUN B MS", trailing), head("CHANGE MS", trailing),
-		container.New(layout.NewCustomPaddedLayout(0, 0, verdictInset, 0), head("VERDICT", fyne.TextAlignLeading))))
+	headings := padded(8, 8, deltaPadX, deltaPadX, container.New(columnsLayout(deltaWidths),
+		columnHead("Resolver", fyne.TextAlignLeading), columnHead("Protocol", fyne.TextAlignLeading),
+		columnHead("Run A ms", trailing), columnHead("Run B ms", trailing), columnHead("Change ms", trailing),
+		padded(0, 0, verdictInset, 0, columnHead("Verdict", fyne.TextAlignLeading))))
 	h.table = widget.NewList(
 		func() int { return len(h.deltas) },
 		func() fyne.CanvasObject { return newDeltaItem(h) },
@@ -139,7 +145,7 @@ func newHistoryView(u *ui) *historyView {
 	)
 	h.table.HideSeparators = true
 	compare := onFill(colorSurface, newFlushBorder(
-		flushVBox(newBar(pickers), verdict, newHairline(false), headings, newHairline(false)),
+		flushVBox(pickerBar, verdict, newHairline(false), headings, newHairline(false)),
 		nil, nil, nil, container.NewThemeOverride(h.table, tightTheme{})))
 
 	h.root = newFlushBorder(h.strip, nil, nil, nil,
@@ -161,7 +167,7 @@ func (h *historyView) reload() {
 	entries, _ := history.List(h.dir)
 	h.entries = entries
 	// Keep the fastest resolvers already read for runs still saved; the
-	// rest are read as their rows are drawn.
+	// rest are read as their rows are drawn, in a new generation.
 	best := make(map[string]string, len(entries))
 	for _, e := range entries {
 		if b, ok := h.best[e.Path]; ok {
@@ -169,12 +175,14 @@ func (h *historyView) reload() {
 		}
 	}
 	h.best = best
+	h.stopReading()
+	h.loadGen++
 	h.selected = -1
 	h.list.Refresh()
 	h.open.Disable()
 	h.remove.Disable()
 	h.u.setNavCount(pageHistory, len(entries))
-	h.saved.SetText(strconv.Itoa(len(entries)))
+	h.saved.set(strconv.Itoa(len(entries)), "", theme.ColorNameForeground)
 	setVisible(h.empty, len(entries) == 0)
 
 	labels := buildHistoryLabels(entries)
@@ -236,15 +244,117 @@ func fastestIn(path string) string {
 }
 
 // fastestLabel is the fastest resolver and time of the saved run at path,
-// read the first time its row is drawn. A run that cannot be read is
+// or "" until it has been read. The first time a row asks, the run is
+// queued for this generation's reader, off the UI goroutine, and the row
+// is drawn again when the answer comes. A run that cannot be read is
 // remembered as "", so it is tried only once.
 func (h *historyView) fastestLabel(path string) string {
-	b, ok := h.best[path]
-	if !ok {
-		b = fastestIn(path)
-		h.best[path] = b
+	if b, ok := h.best[path]; ok || h.closed || h.asked[path] {
+		return b
 	}
-	return b
+	if h.reader == nil {
+		gen := h.loadGen
+		h.reader = newFastestReader(&h.reads, func(path, label string) {
+			toUI(func() { h.gotFastest(gen, path, label) })
+		})
+		h.asked = make(map[string]bool)
+	}
+	h.asked[path] = true
+	h.reader.read(path)
+	return ""
+}
+
+// gotFastest keeps the fastest resolver of the run at path, read for
+// generation gen, and draws it, unless the list has moved on to another
+// generation or the window has closed.
+func (h *historyView) gotFastest(gen int, path, label string) {
+	if h.closed || gen != h.loadGen {
+		return
+	}
+	delete(h.asked, path)
+	h.best[path] = label
+	h.list.Refresh()
+}
+
+// stopReading stops this generation's reader, dropping the runs it has
+// yet to read.
+func (h *historyView) stopReading() {
+	if h.reader != nil {
+		h.reader.stop()
+		h.reader, h.asked = nil, nil
+	}
+}
+
+// close stops reading for good, as the window closes.
+func (h *historyView) close() {
+	h.closed = true
+	h.stopReading()
+}
+
+// toUI hands f to the UI goroutine, as fyne.Do does. Fyne's test driver
+// runs fyne.Do at once, on the calling goroutine, so the tests point this
+// at a queue they run on their own goroutine.
+var toUI = fyne.Do
+
+// fastestReader reads the fastest resolvers of saved runs on a goroutine
+// of its own, one run at a time, in the order asked, and hands each to got.
+// The goroutine runs only while there are runs to read, and stops early
+// once the reader is stopped.
+type fastestReader struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+	got    func(path, label string)
+	wg     *sync.WaitGroup // counts the goroutine while it runs
+
+	mu      sync.Mutex
+	queue   []string
+	running bool
+}
+
+func newFastestReader(wg *sync.WaitGroup, got func(path, label string)) *fastestReader {
+	ctx, cancel := context.WithCancel(context.Background())
+	return &fastestReader{ctx: ctx, cancel: cancel, got: got, wg: wg}
+}
+
+// read queues the run at path, starting the goroutine if it is idle. It
+// never blocks.
+func (r *fastestReader) read(path string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.ctx.Err() != nil {
+		return
+	}
+	r.queue = append(r.queue, path)
+	if !r.running {
+		r.running = true
+		r.wg.Add(1)
+		go r.run()
+	}
+}
+
+// stop drops the runs still queued. A run being read is still handed to
+// got, which must check whether it is still wanted.
+func (r *fastestReader) stop() {
+	r.cancel()
+	r.mu.Lock()
+	r.queue = nil
+	r.mu.Unlock()
+}
+
+func (r *fastestReader) run() {
+	defer r.wg.Done()
+	for {
+		r.mu.Lock()
+		if len(r.queue) == 0 || r.ctx.Err() != nil {
+			r.queue, r.running = nil, false
+			r.mu.Unlock()
+			return
+		}
+		path := r.queue[0]
+		r.queue = r.queue[1:]
+		r.mu.Unlock()
+		r.got(path, fastestIn(path))
+	}
 }
 
 func (h *historyView) onSelectA(selected string) {
@@ -338,12 +448,33 @@ func (h *historyView) loadDoc(path string) (*report.Document, error) {
 	return doc, nil
 }
 
+// changedInk is the color of the Changed figure: good news if every
+// resolver that changed got faster, a warning if every one got slower,
+// muted if none changed, and plain when some did each.
+func changedInk(faster, slower int) fyne.ThemeColorName {
+	switch {
+	case faster > 0 && slower == 0:
+		return toneGood.ink()
+	case slower > 0 && faster == 0:
+		return toneWarn.ink()
+	case faster == 0 && slower == 0:
+		return colorTextMuted
+	}
+	return theme.ColorNameForeground
+}
+
+// setChanged shows how many resolvers changed, faster and slower, in the
+// Changed figure.
+func (h *historyView) setChanged(faster, slower int) {
+	h.changed.set(strconv.Itoa(faster+slower), fmt.Sprintf("%d faster · %d slower", faster, slower), changedInk(faster, slower))
+}
+
 // compare compares the two chosen runs.
 func (h *historyView) compare() {
 	ia, ib := h.indexOf(h.selA.Selected), h.indexOf(h.selB.Selected)
 	h.deltas = nil
-	h.matched.SetText("—")
-	h.changed.SetText("—")
+	h.matched.set("—", "", colorTextMuted)
+	h.changed.set("—", "", colorTextMuted)
 	switch {
 	case len(h.entries) < 2:
 		h.summary.SetText("Compare runs taken at different times, or on different networks, once there are two saved runs.")
@@ -372,8 +503,8 @@ func (h *historyView) compare() {
 				}
 			}
 		}
-		h.matched.SetText(strconv.Itoa(both))
-		h.changed.SetText(fmt.Sprintf("%d faster · %d slower", faster, slower))
+		h.matched.set(strconv.Itoa(both), "", theme.ColorNameForeground)
+		h.setChanged(faster, slower)
 		h.summary.SetText(fmt.Sprintf("Mean cached lookups, matched by resolver: of %d in both runs, %d clearly faster in run B and %d slower (95%% confidence)",
 			both, faster, slower))
 	}
@@ -465,7 +596,7 @@ func (h *historyView) openSelected() {
 		dialog.ShowError(err, h.u.win)
 		return
 	}
-	h.u.showPage(pageBenchmark)
+	h.u.showPage(pageChart)
 }
 
 func (h *historyView) deleteSelected() {
@@ -519,8 +650,8 @@ func (l splitLayout) Layout(objs []fyne.CanvasObject, size fyne.Size) {
 }
 
 // runItem is one saved run in the list: when it started, its fastest
-// resolver and how many were measured. The run on show in Benchmark is
-// marked with an accent bar and a pill.
+// resolver and how many were measured. The run on show is marked with a
+// pill.
 type runItem struct {
 	widget.BaseWidget
 	h       *historyView
@@ -568,7 +699,6 @@ func (it *runItem) CreateRenderer() fyne.WidgetRenderer {
 	r := &runItemRenderer{
 		it:       it,
 		bg:       canvas.NewRectangle(color.Transparent),
-		accent:   canvas.NewRectangle(color.Transparent),
 		rule:     canvas.NewRectangle(color.Transparent),
 		title:    canvas.NewText("", color.Transparent),
 		best:     canvas.NewText("", color.Transparent),
@@ -576,21 +706,18 @@ func (it *runItem) CreateRenderer() fyne.WidgetRenderer {
 		pillBg:   canvas.NewRectangle(color.Transparent),
 		pillText: canvas.NewText("On show", color.Transparent),
 	}
-	r.best.TextStyle.Monospace = true
-	r.measured.TextStyle.Monospace = true
 	r.measured.Alignment = fyne.TextAlignTrailing
-	r.pillText.TextStyle.Bold = true
-	r.objects = []fyne.CanvasObject{r.bg, r.accent, r.rule, r.title, r.pillBg, r.pillText, r.best, r.measured}
+	r.objects = []fyne.CanvasObject{r.bg, r.rule, r.title, r.pillBg, r.pillText, r.best, r.measured}
 	return r
 }
 
 type runItemRenderer struct {
-	it                       *runItem
-	bg, accent, rule, pillBg *canvas.Rectangle
-	title, best, measured    *canvas.Text
-	pillText                 *canvas.Text
-	objects                  []fyne.CanvasObject
-	fitTitle, fitBest        fitKey
+	it                    *runItem
+	bg, rule, pillBg      *canvas.Rectangle
+	title, best, measured *canvas.Text
+	pillText              *canvas.Text
+	objects               []fyne.CanvasObject
+	fitTitle, fitBest     fitKey
 }
 
 func (r *runItemRenderer) MinSize() fyne.Size           { return fyne.NewSize(0, runRowH) }
@@ -618,14 +745,11 @@ func (r *runItemRenderer) Layout(size fyne.Size) {
 		r.bg.FillColor = color.Transparent
 	}
 	r.bg.Resize(size)
-	r.accent.Hidden = !loaded
-	r.accent.FillColor = themeColor(th, theme.ColorNamePrimary)
-	r.accent.Resize(fyne.NewSize(accentW, size.Height))
 	r.rule.FillColor = themeColor(th, colorBorder)
 	r.rule.Move(fyne.NewPos(0, size.Height-1))
 	r.rule.Resize(fyne.NewSize(size.Width, 1))
 
-	const padX = 14
+	const padX = 16
 	textSize, small := th.Size(theme.SizeNameText), th.Size(theme.SizeNameCaptionText)
 	r.measured.Text = fmt.Sprintf("%d/%d measured", e.Measured, e.Tested)
 	r.measured.TextSize, r.measured.Color = small, themeColor(th, colorTextMuted)
@@ -637,7 +761,7 @@ func (r *runItemRenderer) Layout(size fyne.Size) {
 	pillW := float32(0)
 	if loaded {
 		stylePill(th, r.pillBg, r.pillText, toneAccent)
-		pillW = r.pillText.MinSize().Width + 2*pillPadX + 6
+		pillW = pillSize(r.pillText).Width + 8
 	}
 	titleH := r.title.MinSize().Height
 	bestH := fyne.MeasureText("0", small, r.best.TextStyle).Height
@@ -647,7 +771,7 @@ func (r *runItemRenderer) Layout(size fyne.Size) {
 	r.title.Move(fyne.NewPos(padX, top))
 	r.title.Resize(ts)
 	if loaded {
-		placePill(r.pillBg, r.pillText, padX+ts.Width+6, top+titleH/2)
+		placePill(r.pillBg, r.pillText, padX+ts.Width+8, top+titleH/2)
 	}
 
 	r.best.TextSize, r.best.Color = small, themeColor(th, colorTextSecondary)
@@ -726,7 +850,7 @@ func (r *deltaItemRenderer) Layout(size fyne.Size) {
 	muted := themeColor(th, colorTextMuted)
 	toned := muted
 	if t != toneNeutral {
-		toned = themeColor(th, t.color())
+		toned = themeColor(th, t.ink())
 	}
 	colors := [6]color.Color{ink, themeColor(th, colorTextSecondary), ink, ink, toned, toned}
 	texts := [6]string{d.Name, d.Protocol.Label(), a, b, change, verdict}
@@ -768,7 +892,7 @@ func (r *deltaItemRenderer) Layout(size fyne.Size) {
 	r.spec.TextSize, r.spec.Color = th.Size(theme.SizeNameCaptionText), muted
 	nameW := name.MinSize().Width
 	specX := edges[0] + nameW + 8
-	fit(r.spec, &r.fits[1], d.Spec, max(edges[1]-8-specX, 0))
+	fit(r.spec, &r.fits[1], displayAddress(d.Spec), max(edges[1]-8-specX, 0))
 	sh := r.spec.MinSize().Height
 	r.spec.Move(fyne.NewPos(specX, (size.Height-sh)/2))
 	r.spec.Resize(r.spec.MinSize())

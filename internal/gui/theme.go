@@ -1,6 +1,7 @@
 package gui
 
 import (
+	_ "embed"
 	"fmt"
 	"image/color"
 
@@ -23,24 +24,40 @@ const (
 // Querymark's own color names, for the custom widgets. Fyne's standard
 // names cover everything else.
 const (
-	colorSurface        fyne.ThemeColorName = "qm-surface"        // chart and workspace surface
-	colorRail           fyne.ThemeColorName = "qm-rail"           // navigation rail, strips and inspector
-	colorPanel          fyne.ThemeColorName = "qm-panel"          // insets and control tracks
-	colorThumb          fyne.ThemeColorName = "qm-thumb"          // the selected segment of a control
-	colorHover          fyne.ThemeColorName = "qm-hover"          // a row under the pointer
-	colorBorder         fyne.ThemeColorName = "qm-border"         // 1px hairlines
-	colorTextSecondary  fyne.ThemeColorName = "qm-text-secondary" // labels and subtitles
-	colorTextMuted      fyne.ThemeColorName = "qm-text-muted"     // axis ticks and units
-	colorGrid           fyne.ThemeColorName = "qm-grid"           // gridlines
-	colorAxis           fyne.ThemeColorName = "qm-axis"           // the chart baseline
-	colorHighlight      fyne.ThemeColorName = "qm-highlight"      // the user's own resolver's row
-	colorSeriesCached   fyne.ThemeColorName = "qm-series-cached"
-	colorSeriesUncached fyne.ThemeColorName = "qm-series-uncached"
-	colorSeriesDotCom   fyne.ThemeColorName = "qm-series-dotcom"
+	colorSurface        fyne.ThemeColorName = "qm-surface"         // the data surface: chart, table, lists
+	colorRail           fyne.ThemeColorName = "qm-rail"            // chrome: header, strips, inspector, footers
+	colorPanel          fyne.ThemeColorName = "qm-panel"           // raised fills: secondary buttons, neutral badges
+	colorInput          fyne.ThemeColorName = "qm-input"           // the recessed well of an input
+	colorTrack          fyne.ThemeColorName = "qm-track"           // the recessed track of a segmented control
+	colorThumb          fyne.ThemeColorName = "qm-thumb"           // the chosen segment of a control
+	colorHover          fyne.ThemeColorName = "qm-hover"           // a row or control under the pointer
+	colorBorder         fyne.ThemeColorName = "qm-border"          // hairlines, and the quiet edges of controls
+	colorBorderStrong   fyne.ThemeColorName = "qm-border-strong"   // the edge of an unchecked check box
+	colorTextSecondary  fyne.ThemeColorName = "qm-text-secondary"  // labels and subtitles
+	colorTextMuted      fyne.ThemeColorName = "qm-text-muted"      // axis ticks, units, metadata
+	colorGrid           fyne.ThemeColorName = "qm-grid"            // gridlines and the rules between chart rows
+	colorAxis           fyne.ThemeColorName = "qm-axis"            // a chart's baseline
+	colorHighlight      fyne.ThemeColorName = "qm-highlight"       // the user's own resolver's row
+	colorCTABg          fyne.ThemeColorName = "qm-cta-bg"          // the fill of the one main action, in ink
+	colorCTAFg          fyne.ThemeColorName = "qm-cta-fg"          // its label, in the surface color
+	colorCTAHover       fyne.ThemeColorName = "qm-cta-hover"       // the main action under the pointer
+	colorPrimaryHover   fyne.ThemeColorName = "qm-primary-hover"   // an accent fill under the pointer
+	colorDangerHover    fyne.ThemeColorName = "qm-danger-hover"    // a danger button under the pointer
+	colorGoodInk        fyne.ThemeColorName = "qm-good-ink"        // good news as text
+	colorWarnInk        fyne.ThemeColorName = "qm-warn-ink"        // a warning as text
+	colorBadInk         fyne.ThemeColorName = "qm-bad-ink"         // a problem as text
+	colorSeriesCached   fyne.ThemeColorName = "qm-series-cached"   // mint-teal: cached lookups (primary accent)
+	colorSeriesUncached fyne.ThemeColorName = "qm-series-uncached" // violet: uncached lookups
+	colorSeriesDotCom   fyne.ThemeColorName = "qm-series-dotcom"   // amber-gold: .com lookups
 )
 
+// sizeNameHeadline is the size of one-line headlines between the body
+// text and subheadings: the wordmark and the verdict.
+const sizeNameHeadline fyne.ThemeSizeName = "qm-headline"
+
 // seriesColor is the chart color of a lookup kind. It never changes with
-// the view or the ranking: cached lookups are always teal.
+// the view or the ranking: cached lookups are always mint-teal, uncached
+// lookups violet, and .com lookups amber-gold.
 func seriesColor(k bench.Kind) fyne.ThemeColorName {
 	switch k {
 	case bench.Uncached:
@@ -51,33 +68,36 @@ func seriesColor(k bench.Kind) fyne.ThemeColorName {
 	return colorSeriesCached
 }
 
-// The palettes. Teal, amber and indigo stay distinguishable under every
-// common color-vision deficiency, and every value they encode is also
-// printed as text.
+// The palettes: deep cool-carbon obsidian in dark and crisp cool neutral in
+// light, structured by whisper-thin hairlines, with Ondra-inspired telemetry
+// mint-teal for focus, active states and cached lookups, and three distinct
+// series hues (mint-teal, violet, amber-gold) for cached, uncached and .com.
+// The main action is drawn in high-contrast ink rather than the accent, and
+// each chart series also carries its own shape and printed text value.
 var palettes = map[fyne.ThemeVariant]map[fyne.ThemeColorName]color.Color{
 	theme.VariantLight: {
-		theme.ColorNameBackground:          hex("#F4F5F7"),
-		theme.ColorNameForeground:          hex("#111827"),
-		theme.ColorNamePrimary:             hex("#0F766E"),
+		theme.ColorNameBackground:          hex("#FFFFFF"),
+		theme.ColorNameForeground:          hex("#111318"),
+		theme.ColorNamePrimary:             hex("#0D9488"),
 		theme.ColorNameForegroundOnPrimary: hex("#FFFFFF"),
 		theme.ColorNameHyperlink:           hex("#0F766E"),
-		theme.ColorNameButton:              hex("#E9EDF3"),
-		theme.ColorNameDisabledButton:      hex("#EEF1F6"),
-		theme.ColorNameDisabled:            hex("#A3AFBF"),
-		theme.ColorNameInputBackground:     hex("#FFFFFF"),
-		theme.ColorNameInputBorder:         hex("#DDE3EC"),
-		theme.ColorNameSeparator:           hex("#DDE3EC"),
-		theme.ColorNameHeaderBackground:    hex("#FAFBFD"),
+		theme.ColorNameButton:              hex("#ECEEF2"),
+		theme.ColorNameDisabledButton:      hex("#F2F4F7"),
+		theme.ColorNameDisabled:            hex("#ABB0BC"),
+		theme.ColorNameInputBackground:     hex("#F1F3F6"),
+		theme.ColorNameInputBorder:         hex("#D5DAE2"),
+		theme.ColorNameSeparator:           hex("#E5E8EE"),
+		theme.ColorNameHeaderBackground:    hex("#F6F7F9"),
 		theme.ColorNameOverlayBackground:   hex("#FFFFFF"),
 		theme.ColorNameMenuBackground:      hex("#FFFFFF"),
-		theme.ColorNamePlaceHolder:         hex("#7C8B9F"),
-		theme.ColorNameHover:               hex("#11182710"),
-		theme.ColorNamePressed:             hex("#1118271F"),
-		theme.ColorNameScrollBar:           hex("#11182740"),
-		theme.ColorNameScrollBarBackground: hex("#1118270A"),
-		theme.ColorNameShadow:              hex("#11182724"),
-		theme.ColorNameSelection:           hex("#0F766E24"),
-		theme.ColorNameFocus:               hex("#0F766E66"),
+		theme.ColorNamePlaceHolder:         hex("#8D93A1"),
+		theme.ColorNameHover:               hex("#1113180A"),
+		theme.ColorNamePressed:             hex("#11131814"),
+		theme.ColorNameScrollBar:           hex("#11131838"),
+		theme.ColorNameScrollBarBackground: hex("#11131808"),
+		theme.ColorNameShadow:              hex("#11131824"),
+		theme.ColorNameSelection:           hex("#0D948810"),
+		theme.ColorNameFocus:               hex("#0D948866"),
 		theme.ColorNameSuccess:             hex("#15803D"),
 		theme.ColorNameWarning:             hex("#B45309"),
 		theme.ColorNameError:               hex("#DC2626"),
@@ -86,68 +106,123 @@ var palettes = map[fyne.ThemeVariant]map[fyne.ThemeColorName]color.Color{
 		theme.ColorNameForegroundOnError:   hex("#FFFFFF"),
 
 		colorSurface:        hex("#FFFFFF"),
-		colorRail:           hex("#FAFBFD"),
-		colorPanel:          hex("#EEF1F6"),
+		colorRail:           hex("#F6F7F9"),
+		colorPanel:          hex("#ECEEF2"),
+		colorInput:          hex("#F1F3F6"),
+		colorTrack:          hex("#ECEFF3"),
 		colorThumb:          hex("#FFFFFF"),
-		colorHover:          hex("#EEF3F8"),
-		colorBorder:         hex("#DDE3EC"),
-		colorTextSecondary:  hex("#526075"),
-		colorTextMuted:      hex("#7C8B9F"),
-		colorGrid:           hex("#E6EBF2"),
-		colorAxis:           hex("#BFC9D8"),
-		colorHighlight:      hex("#0F766E0C"),
+		colorHover:          hex("#F1F3F6"),
+		colorBorder:         hex("#E5E8EE"),
+		colorBorderStrong:   hex("#D5DAE2"),
+		colorTextSecondary:  hex("#585E6B"),
+		colorTextMuted:      hex("#8A909E"),
+		colorGrid:           hex("#EFF1F5"),
+		colorAxis:           hex("#CFD4DE"),
+		colorHighlight:      hex("#11131807"),
+		colorCTABg:          hex("#111318"),
+		colorCTAFg:          hex("#FFFFFF"),
+		colorCTAHover:       hex("#252933"),
+		colorPrimaryHover:   hex("#0F766E"),
+		colorDangerHover:    hex("#B91C1C"),
+		colorGoodInk:        hex("#15803D"),
+		colorWarnInk:        hex("#B45309"),
+		colorBadInk:         hex("#DC2626"),
 		colorSeriesCached:   hex("#0D9488"),
-		colorSeriesUncached: hex("#D97706"),
-		colorSeriesDotCom:   hex("#4F46E5"),
+		colorSeriesUncached: hex("#7C3AED"),
+		colorSeriesDotCom:   hex("#D97706"),
 	},
 	theme.VariantDark: {
-		theme.ColorNameBackground:          hex("#0C0F14"),
-		theme.ColorNameForeground:          hex("#EEF2F7"),
-		theme.ColorNamePrimary:             hex("#14B8A6"),
-		theme.ColorNameForegroundOnPrimary: hex("#081412"),
-		theme.ColorNameHyperlink:           hex("#2DD4BF"),
-		theme.ColorNameButton:              hex("#1D2634"),
-		theme.ColorNameDisabledButton:      hex("#171E28"),
-		theme.ColorNameDisabled:            hex("#4A5568"),
-		theme.ColorNameInputBackground:     hex("#131820"),
-		theme.ColorNameInputBorder:         hex("#253041"),
-		theme.ColorNameSeparator:           hex("#253041"),
-		theme.ColorNameHeaderBackground:    hex("#171E28"),
-		theme.ColorNameOverlayBackground:   hex("#171E28"),
-		theme.ColorNameMenuBackground:      hex("#1D2634"),
-		theme.ColorNamePlaceHolder:         hex("#5D6B82"),
-		theme.ColorNameHover:               hex("#EEF2F712"),
-		theme.ColorNamePressed:             hex("#EEF2F722"),
-		theme.ColorNameScrollBar:           hex("#EEF2F740"),
-		theme.ColorNameScrollBarBackground: hex("#EEF2F70A"),
-		theme.ColorNameShadow:              hex("#00000066"),
-		theme.ColorNameSelection:           hex("#14B8A630"),
-		theme.ColorNameFocus:               hex("#14B8A666"),
-		theme.ColorNameSuccess:             hex("#22C55E"),
-		theme.ColorNameWarning:             hex("#F59E0B"),
-		theme.ColorNameError:               hex("#F43F5E"),
-		theme.ColorNameForegroundOnSuccess: hex("#05140A"),
-		theme.ColorNameForegroundOnWarning: hex("#1A1004"),
-		theme.ColorNameForegroundOnError:   hex("#1A0508"),
+		theme.ColorNameBackground:          hex("#0B0C0E"),
+		theme.ColorNameForeground:          hex("#EFF1F5"),
+		theme.ColorNamePrimary:             hex("#2DD4BF"),
+		theme.ColorNameForegroundOnPrimary: hex("#071A17"),
+		theme.ColorNameHyperlink:           hex("#5EEAD4"),
+		theme.ColorNameButton:              hex("#16181D"),
+		theme.ColorNameDisabledButton:      hex("#13151A"),
+		theme.ColorNameDisabled:            hex("#464B57"),
+		theme.ColorNameInputBackground:     hex("#121418"),
+		theme.ColorNameInputBorder:         hex("#272B35"),
+		theme.ColorNameSeparator:           hex("#1C1F26"),
+		theme.ColorNameHeaderBackground:    hex("#101114"),
+		theme.ColorNameOverlayBackground:   hex("#101114"),
+		theme.ColorNameMenuBackground:      hex("#13151A"),
+		theme.ColorNamePlaceHolder:         hex("#545966"),
+		theme.ColorNameHover:               hex("#FFFFFF0C"),
+		theme.ColorNamePressed:             hex("#FFFFFF17"),
+		theme.ColorNameScrollBar:           hex("#FFFFFF30"),
+		theme.ColorNameScrollBarBackground: hex("#FFFFFF08"),
+		theme.ColorNameShadow:              hex("#000000A6"),
+		theme.ColorNameSelection:           hex("#2DD4BF12"),
+		theme.ColorNameFocus:               hex("#2DD4BF80"),
+		theme.ColorNameSuccess:             hex("#34D399"),
+		theme.ColorNameWarning:             hex("#EAB348"),
+		theme.ColorNameError:               hex("#F06458"),
+		theme.ColorNameForegroundOnSuccess: hex("#052E16"),
+		theme.ColorNameForegroundOnWarning: hex("#1C1400"),
+		theme.ColorNameForegroundOnError:   hex("#FFFFFF"),
 
-		colorSurface:        hex("#131820"),
-		colorRail:           hex("#171E28"),
-		colorPanel:          hex("#1D2634"),
-		colorThumb:          hex("#2A3647"),
-		colorHover:          hex("#1F2938"),
-		colorBorder:         hex("#253041"),
-		colorTextSecondary:  hex("#8B97AB"),
-		colorTextMuted:      hex("#5D6B82"),
-		colorGrid:           hex("#1E2735"),
-		colorAxis:           hex("#3B485E"),
-		colorHighlight:      hex("#14B8A610"),
+		colorSurface:        hex("#0B0C0E"),
+		colorRail:           hex("#101114"),
+		colorPanel:          hex("#16181D"),
+		colorInput:          hex("#121418"),
+		colorTrack:          hex("#14161B"),
+		colorThumb:          hex("#21242C"),
+		colorHover:          hex("#181B21"),
+		colorBorder:         hex("#1C1F26"),
+		colorBorderStrong:   hex("#272B35"),
+		colorTextSecondary:  hex("#8D92A0"),
+		colorTextMuted:      hex("#5A606E"),
+		colorGrid:           hex("#15181E"),
+		colorAxis:           hex("#252933"),
+		colorHighlight:      hex("#FFFFFF08"),
+		colorCTABg:          hex("#EDF0F5"),
+		colorCTAFg:          hex("#0B0C0E"),
+		colorCTAHover:       hex("#DCE1E8"),
+		colorPrimaryHover:   hex("#4AE2CE"),
+		colorDangerHover:    hex("#DC4C40"),
+		colorGoodInk:        hex("#4ADE80"),
+		colorWarnInk:        hex("#FACC15"),
+		colorBadInk:         hex("#F87171"),
 		colorSeriesCached:   hex("#2DD4BF"),
-		colorSeriesUncached: hex("#F59E0B"),
-		colorSeriesDotCom:   hex("#818CF8"),
+		colorSeriesUncached: hex("#A78BFA"),
+		colorSeriesDotCom:   hex("#F5A623"),
 	},
 }
 
-// appTheme is Fyne's default theme with Querymark's palette and tighter
+// The embedded fonts: Geist for text and the large summary figures, Geist
+// Mono for tabular figures and addresses. Bold is drawn in the SemiBold of
+// each, which reads as bold without crowding at small sizes, and keeps bold
+// figures and bold text at one weight. See fonts/README.md.
+var (
+	//go:embed fonts/Geist-Regular.ttf
+	geistRegular []byte
+	//go:embed fonts/Geist-SemiBold.ttf
+	geistSemiBold []byte
+	//go:embed fonts/Geist-Italic.ttf
+	geistItalic []byte
+	//go:embed fonts/Geist-SemiBoldItalic.ttf
+	geistSemiBoldItalic []byte
+	//go:embed fonts/GeistMono-Regular.ttf
+	monoRegular []byte
+	//go:embed fonts/GeistMono-SemiBold.ttf
+	monoSemiBold []byte
+
+	fontText           = fyne.NewStaticResource("Geist-Regular.ttf", geistRegular)
+	fontTextBold       = fyne.NewStaticResource("Geist-SemiBold.ttf", geistSemiBold)
+	fontTextItalic     = fyne.NewStaticResource("Geist-Italic.ttf", geistItalic)
+	fontTextBoldItalic = fyne.NewStaticResource("Geist-SemiBoldItalic.ttf", geistSemiBoldItalic)
+	fontMono           = fyne.NewStaticResource("GeistMono-Regular.ttf", monoRegular)
+	fontMonoBold       = fyne.NewStaticResource("GeistMono-SemiBold.ttf", monoSemiBold)
+)
+
+// Control metrics shared by every interactive control, so buttons,
+// inputs, check boxes and segmented controls line up in any toolbar.
+const (
+	controlH      = 28
+	controlRadius = 6
+)
+
+// appTheme is Fyne's default theme with Querymark's palette, fonts and
 // metrics, optionally pinned to light or dark regardless of the OS.
 type appTheme struct{ mode ThemeMode }
 
@@ -170,23 +245,48 @@ func (t *appTheme) Color(n fyne.ThemeColorName, v fyne.ThemeVariant) color.Color
 	return theme.DefaultTheme().Color(n, v)
 }
 
-func (t *appTheme) Font(s fyne.TextStyle) fyne.Resource     { return theme.DefaultTheme().Font(s) }
+// Font picks the embedded face for a style. Symbols, and any glyph the
+// embedded faces lack, come from Fyne's own fonts.
+func (t *appTheme) Font(s fyne.TextStyle) fyne.Resource {
+	switch {
+	case s.Symbol:
+		return theme.DefaultTheme().Font(s)
+	case s.Monospace && s.Bold:
+		return fontMonoBold
+	case s.Monospace:
+		return fontMono
+	case s.Bold && s.Italic:
+		return fontTextBoldItalic
+	case s.Bold:
+		return fontTextBold
+	case s.Italic:
+		return fontTextItalic
+	}
+	return fontText
+}
+
 func (t *appTheme) Icon(n fyne.ThemeIconName) fyne.Resource { return theme.DefaultTheme().Icon(n) }
 
+// Size sets a four-step type scale, 20/15/13/11, with 14 for one-line
+// headlines, and the shared control metrics.
 func (t *appTheme) Size(n fyne.ThemeSizeName) float32 {
 	switch n {
-	case theme.SizeNameText:
-		return 13
-	case theme.SizeNameCaptionText:
-		return 11
-	case theme.SizeNameSubHeadingText:
-		return 15
 	case theme.SizeNameHeadingText:
-		return 20
+		return 20 // KPI figures
+	case theme.SizeNameSubHeadingText:
+		return 15 // titles
+	case sizeNameHeadline:
+		return 14 // the wordmark and the verdict
+	case theme.SizeNameText:
+		return 13 // body, rows, tabs, buttons, inputs
+	case theme.SizeNameCaptionText:
+		return 11 // ticks, units, metadata
 	case theme.SizeNameInnerPadding:
 		return 6
+	case theme.SizeNameInlineIcon:
+		return 16
 	case theme.SizeNameInputRadius, theme.SizeNameButtonRadius:
-		return 5
+		return controlRadius
 	case theme.SizeNameSelectionRadius:
 		return 4
 	case theme.SizeNameSeparatorThickness, theme.SizeNameInputBorder:
@@ -216,6 +316,15 @@ func withAlpha(c color.Color, a uint8) color.NRGBA {
 	return n
 }
 
+// mix blends c toward d by f, from 0 (all c) to 1 (all d), keeping c's
+// opacity.
+func mix(c, d color.Color, f float64) color.NRGBA {
+	a := color.NRGBAModel.Convert(c).(color.NRGBA)
+	b := color.NRGBAModel.Convert(d).(color.NRGBA)
+	ch := func(x, y uint8) uint8 { return uint8(float64(x) + (float64(y)-float64(x))*f + 0.5) }
+	return color.NRGBA{R: ch(a.R, b.R), G: ch(a.G, b.G), B: ch(a.B, b.B), A: a.A}
+}
+
 // hex parses #rrggbb or #rrggbbaa.
 func hex(s string) color.NRGBA {
 	var c color.NRGBA
@@ -233,4 +342,10 @@ func hex(s string) color.NRGBA {
 		panic(fmt.Sprintf("gui: bad color %q: %v", s, err))
 	}
 	return c
+}
+
+// isDark reports whether th draws light on dark.
+func isDark(th fyne.Theme) bool {
+	r, g, b, _ := themeColor(th, colorSurface).RGBA()
+	return r+g+b < 3*0x8000
 }
