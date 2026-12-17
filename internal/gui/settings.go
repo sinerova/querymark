@@ -182,7 +182,7 @@ func (u *ui) showSettings() dialog.Dialog {
 		&widget.FormItem{Widget: system},
 	)
 	dir, _ := history.Dir()
-	about := newSecondaryText(fmt.Sprintf("Querymark %s · MIT License\nSaved runs: %s", u.version, dir), theme.SizeNameCaptionText)
+	about := newSecondaryText(fmt.Sprintf("Querymark %s · GNU AGPL-3.0\nSaved runs: %s", u.version, dir), theme.SizeNameCaptionText)
 	about.Wrapping = fyne.TextWrapBreak
 	content := container.NewVBox(form, newHairline(false), about)
 

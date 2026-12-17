@@ -10,7 +10,7 @@ An open-source DNS resolver benchmark for Windows, Linux and macOS, with a deskt
 [![CI](https://github.com/sinerova/querymark/actions/workflows/ci.yml/badge.svg)](https://github.com/sinerova/querymark/actions/workflows/ci.yml)
 ![Platforms: Windows, Linux, macOS](https://img.shields.io/badge/platforms-Windows%20%7C%20Linux%20%7C%20macOS-555)
 ![Go 1.27+](https://img.shields.io/badge/Go-1.27%2B-00ADD8?logo=go&logoColor=white)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+[![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue)](LICENSE)
 
 [Quick start](#quick-start) · [The desktop app](#the-desktop-app) · [What it measures](#what-it-measures) · [Command line](#command-line-usage) · [How it works](#how-the-benchmark-works) · [Development](#development) · [License](#license)
 
@@ -23,7 +23,7 @@ An open-source DNS resolver benchmark for Windows, Linux and macOS, with a deskt
 
 ---
 
-Querymark answers one question: **is there a DNS resolver that is meaningfully faster, more reliable or better behaved than the one you use now?** It times your system's resolvers against public ones over plain DNS, DNS over TLS, HTTPS and QUIC, and only calls a resolver faster when the difference holds with 95% confidence. It covers the features of GRC's DNS Benchmark and adds a few, all under the MIT license.
+Querymark answers one question: **is there a DNS resolver that is meaningfully faster, more reliable or better behaved than the one you use now?** It times your system's resolvers against public ones over plain DNS, DNS over TLS, HTTPS and QUIC, and only calls a resolver faster when the difference holds with 95% confidence. It covers the features of GRC's DNS Benchmark and adds a few, all under the GNU AGPL-3.0 license.
 
 It comes as a desktop app (`querymark`, built with [Fyne](https://fyne.io)) and a command-line tool (`querymark-cli`). Both share one measurement engine.
 
@@ -262,6 +262,6 @@ The engine has no UI dependencies. The app and the CLI are both thin layers over
 
 ## License
 
-Querymark is free software under the [MIT License](LICENSE).
+Querymark is free software under the [GNU Affero General Public License v3.0](LICENSE) (bundled Geist fonts under [SIL OFL 1.1](internal/gui/fonts/Geist-OFL.txt)).
 
 It is an independent project, inspired by Steve Gibson's [DNS Benchmark](https://www.grc.com/dns/benchmark.htm) from GRC, and is not affiliated with GRC.
