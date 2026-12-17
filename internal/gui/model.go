@@ -3,13 +3,20 @@ package gui
 import (
 	"cmp"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/sinerova/querymark/internal/analysis"
 	"github.com/sinerova/querymark/internal/bench"
 	"github.com/sinerova/querymark/internal/report"
+	"github.com/sinerova/querymark/internal/stats"
 )
+
+// noticeable is the saving per lookup, in ms, below which a faster
+// resolver makes no difference anyone would feel.
+const noticeable = 5
 
 // view is one run prepared for display: either a finished or saved run, or
 // a snapshot of one in progress.
@@ -64,17 +71,49 @@ func newRow(res *bench.Result, i, rank int) *resolverRow {
 	return row
 }
 
+// address is the line shown under the title: the resolver's spec, or
+// nothing when the title already is the spec.
+func (r *resolverRow) address() string {
+	if r.title == r.key {
+		return ""
+	}
+	return r.key
+}
+
+// matches reports whether the row's name or address contains query, which
+// must be lower case.
+func (r *resolverRow) matches(query string) bool {
+	return query == "" ||
+		strings.Contains(strings.ToLower(r.title), query) ||
+		strings.Contains(strings.ToLower(r.key), query)
+}
+
+// row returns the row of the resolver with key, or nil.
+func (v *view) row(key string) *resolverRow {
+	for _, r := range v.rows {
+		if r.key == key {
+			return r
+		}
+	}
+	return nil
+}
+
+// rowAt returns the row of doc.Result.Results[index].
+func (v *view) rowAt(index int) *resolverRow {
+	for _, r := range v.rows {
+		if r.index == index {
+			return r
+		}
+	}
+	return nil
+}
+
 // baseline returns the row of the user's own (fastest system) resolver.
 func (v *view) baseline() *resolverRow {
 	if v.doc.Analysis.Baseline < 0 {
 		return nil
 	}
-	for _, r := range v.rows {
-		if r.index == v.doc.Analysis.Baseline {
-			return r
-		}
-	}
-	return nil
+	return v.rowAt(v.doc.Analysis.Baseline)
 }
 
 // ranked returns the measured rows that have timings for kind, fastest
@@ -101,6 +140,84 @@ func (v *view) unusable() int {
 	return n
 }
 
+// baselineDelta compares a resolver's cached lookups with the user's own
+// resolver's.
+type baselineDelta struct {
+	ms     float64 // mean difference; negative when the resolver is faster
+	faster bool    // faster with 95% confidence (Welch's t-test)
+	slower bool    // slower with 95% confidence
+	p      float64 // one-sided p-value for the direction of ms
+}
+
+// deltaVsBaseline compares r with the user's own resolver. ok is false
+// when there is no baseline, r is the baseline, or r has no cached
+// timings. Faster resolvers are those of the analysis, so the two always
+// agree.
+func (v *view) deltaVsBaseline(r *resolverRow) (d baselineDelta, ok bool) {
+	base := v.baseline()
+	if base == nil || r == nil || r.index == base.index || r.res.Cached.N == 0 {
+		return d, false
+	}
+	d.ms = r.res.Cached.Mean - base.res.Cached.Mean
+	for _, f := range v.doc.Analysis.Faster {
+		if f.Index == r.index {
+			d.faster, d.p = true, f.P
+			return d, true
+		}
+	}
+	if d.ms > 0 {
+		d.slower, d.p = stats.WelchFaster(base.res.Cached.Summary, r.res.Cached.Summary, analysis.Alpha)
+	} else {
+		_, d.p = stats.WelchFaster(r.res.Cached.Summary, base.res.Cached.Summary, analysis.Alpha)
+	}
+	return d, true
+}
+
+// verdictSummary is the run's outcome in one line, and how good the news
+// is.
+func (v *view) verdictSummary() (string, analysis.Severity) {
+	an := v.doc.Analysis
+	var text string
+	sev := analysis.Info
+	switch base := v.baseline(); {
+	case v.measured == 0:
+		return "No resolver could be measured · check the connection, then run again", analysis.Bad
+	case base == nil:
+		best := v.rows[0]
+		text = fmt.Sprintf("Fastest: %s at %s · your DNS was not measured", best.title, msText(best.res.Cached.Mean))
+	case len(an.Faster) == 0:
+		text, sev = "Your DNS is as fast as any resolver tested · no speed reason to switch", analysis.Good
+	default:
+		best := an.Faster[0]
+		text = fmt.Sprintf("%s is %s faster than your DNS per cached lookup", v.rowAt(best.Index).title, msText(best.Saving))
+		sev = analysis.Warn
+		if best.Saving < noticeable {
+			text += " · too small to notice"
+			sev = analysis.Info
+		}
+	}
+	if v.doc.Result.Interrupted {
+		text = "Partial run · " + text
+		if sev == analysis.Good {
+			sev = analysis.Warn
+		}
+	}
+	return text, sev
+}
+
+// severityTone gives a finding's severity its tone.
+func severityTone(s analysis.Severity) tone {
+	switch s {
+	case analysis.Good:
+		return toneGood
+	case analysis.Warn:
+		return toneWarn
+	case analysis.Bad:
+		return toneBad
+	}
+	return toneAccent
+}
+
 // kindLabel names a lookup kind for display.
 func kindLabel(k bench.Kind) string {
 	switch k {
@@ -112,19 +229,19 @@ func kindLabel(k bench.Kind) string {
 	return "Cached"
 }
 
-// kindHelp explains a lookup kind in one sentence.
-func kindHelp(k bench.Kind) string {
-	switch k {
-	case bench.Uncached:
-		return "A random name under a popular domain: the resolver must ask that domain's own servers."
-	case bench.DotCom:
-		return "A random .com name: the resolver must ask the .com servers."
-	}
-	return "A popular name the resolver already has in its cache: what most browsing feels like."
-}
-
 // msText formats a duration in milliseconds.
 func msText(v float64) string { return fmt.Sprintf("%.1f ms", v) }
+
+// deltaText formats a difference in milliseconds with its sign.
+func deltaText(v float64) string {
+	switch {
+	case v < -0.05:
+		return fmt.Sprintf("−%.1f ms", -v)
+	case v > 0.05:
+		return fmt.Sprintf("+%.1f ms", v)
+	}
+	return "±0.0 ms"
+}
 
 // meanText formats a timing as "12.3 ±0.4", "12.3" for a single sample,
 // or a dash when unmeasured.
@@ -138,6 +255,7 @@ func meanText(t *bench.Timing) string {
 	return fmt.Sprintf("%.1f ±%.1f", t.Mean, t.CI95)
 }
 
+// numText formats a statistic of n samples, or a dash when there are none.
 func numText(v float64, n int) string {
 	if n == 0 {
 		return "—"
@@ -150,6 +268,14 @@ func percentText(f float64) string {
 		return "100%"
 	}
 	return fmt.Sprintf("%.1f%%", f*100)
+}
+
+// pText formats a p-value.
+func pText(p float64) string {
+	if p < 0.0001 {
+		return "< 0.0001"
+	}
+	return fmt.Sprintf("%.4f", math.Min(p, 1))
 }
 
 // stateText describes a resolver's state briefly.
@@ -174,6 +300,18 @@ func stateText(r *resolverRow) string {
 	return text
 }
 
+// stateTone is how much a resolver's state calls for attention: one
+// sidelined mid-run is worth a look, one that failed is a problem.
+func stateTone(r *resolverRow) tone {
+	switch st := r.res.Status; {
+	case st.Sidelined:
+		return toneWarn
+	case st.State == bench.StatePending, st.State == bench.StateOK:
+		return toneNeutral
+	}
+	return toneBad
+}
+
 // badges lists a resolver's notable traits, briefly.
 func badges(r *resolverRow) []string {
 	st := r.res.Status
@@ -196,7 +334,7 @@ func badges(r *resolverRow) []string {
 	return out
 }
 
-// checksText is the Table tab's summary of a resolver's checks.
+// checksText is the table's summary of a resolver's checks.
 func checksText(r *resolverRow) string {
 	if r.rank == 0 {
 		return stateText(r)

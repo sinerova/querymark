@@ -79,7 +79,7 @@ jobs:
           if [ "$RUNNER_OS" = "macOS" ]; then
             app="Querymark.app"
             mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-            go build -trimpath -ldflags "$flags" \
+            go build -tags no_emoji -trimpath -ldflags "$flags" \
               -o "$app/Contents/MacOS/querymark" \
               ./cmd/querymark
             chmod 0755 "$app/Contents/MacOS/querymark"
@@ -126,15 +126,22 @@ jobs:
           elif [ "$RUNNER_OS" = "Windows" ]; then
             stage="stage-app"
             mkdir -p "$stage"
-            go build -trimpath -ldflags "$flags -H=windowsgui" \
+            syso="cmd/querymark/rsrc_windows_${goarch}.syso"
+            go run ./internal/winres \
+              -icon cmd/querymark/Icon.png \
+              -out "$syso" \
+              -arch "$goarch" \
+              -version "$version"
+            go build -tags no_emoji -trimpath -ldflags "$flags -H=windowsgui" \
               -o "$stage/querymark.exe" \
               ./cmd/querymark
+            rm -f "$syso"
             cp LICENSE "$stage/"
             pwsh -NoProfile -Command "Compress-Archive -Path '$stage/*' -DestinationPath 'dist/querymark-${goos}-${goarch}.zip'"
           else
             stage="stage-app"
             mkdir -p "$stage"
-            go build -trimpath -ldflags "$flags" \
+            go build -tags no_emoji -trimpath -ldflags "$flags" \
               -o "$stage/querymark" \
               ./cmd/querymark
             chmod 0755 "$stage/querymark"

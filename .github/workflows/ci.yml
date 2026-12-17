@@ -87,6 +87,14 @@ jobs:
         shell: bash
         run: |
           flags="-s -w"
-          # A GUI-subsystem binary, so Windows opens no console window.
-          if [ "$RUNNER_OS" = "Windows" ]; then flags="$flags -H=windowsgui"; fi
-          go build -trimpath -ldflags "$flags" -o dist/ ./cmd/querymark
+          # Embed the Windows icon/version resource and build a GUI-subsystem
+          # binary so Explorer shows the app icon and Windows opens no console.
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            goarch="$(go env GOARCH)"
+            go run ./internal/winres \
+              -icon cmd/querymark/Icon.png \
+              -out "cmd/querymark/rsrc_windows_${goarch}.syso" \
+              -arch "$goarch"
+            flags="$flags -H=windowsgui"
+          fi
+          go build -tags no_emoji -trimpath -ldflags "$flags" -o dist/ ./cmd/querymark

@@ -2,13 +2,17 @@ package gui
 
 import (
 	"fmt"
+	"image/color"
 	"io"
 	"slices"
+	"strconv"
 	"strings"
 
 	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/dialog"
+	"fyne.io/fyne/v2/driver/desktop"
 	"fyne.io/fyne/v2/layout"
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
@@ -177,75 +181,113 @@ func (c *catalog) save() {
 	c.s.p.SetString(prefDisabled, strings.Join(dis, "\n"))
 }
 
-// resolversView is the Resolvers tab: what to test.
+// Resolvers workspace metrics.
+const (
+	resolverRowH = 42
+	rowStatusW   = 176 // the run status column
+	rowPadX      = 16
+	sysErrMaxW   = 220 // the most the strip gives why Your DNS was not found
+)
+
+// resolversView is the Resolvers workspace: what to test. A strip sums up
+// the selection, a bar filters the list by protocol and text, and a bar
+// docked at the foot adds resolvers.
 type resolversView struct {
 	root     fyne.CanvasObject
 	u        *ui
 	c        *catalog
-	list     *widget.List
+	strip    *fyne.Container
+	controls *fyne.Container
+	list     *rowList
 	entries  []resolver.Resolver
 	query    string
-	summary  *secondaryText
 	status   map[string]*resolverRow
-	addSpec  *widget.Entry
-	addName  *widget.Entry
-	addError *widget.Label
+	protos   map[resolver.Protocol]*togglePill
+	selected *kpi
+	estimate *kpi
+	search   *uiInput
+	none     *secondaryText // says why the list is empty
+	addSpec  *uiInput
+	addName  *uiInput
+	notice   *secondaryText // the outcome of adding, when worth saying
 }
 
 func newResolversView(u *ui, c *catalog) *resolversView {
-	r := &resolversView{u: u, c: c, summary: newSecondaryText("", theme.SizeNameText)}
-	r.summary.Wrapping = fyne.TextWrapWord
-
-	protos := container.NewHBox()
-	for _, p := range resolver.AllProtocols {
-		check := widget.NewCheck(protocolName(p), nil)
-		check.SetChecked(c.protocols[p])
-		check.OnChanged = func(on bool) {
-			c.setProtocol(p, on)
-			r.refresh()
-		}
-		protos.Add(check)
+	r := &resolversView{
+		u:        u,
+		c:        c,
+		protos:   make(map[resolver.Protocol]*togglePill),
+		selected: newKPI("Selected", 64),
+		estimate: newKPI("Est. run", 64),
 	}
 
-	search := widget.NewEntry()
-	search.SetPlaceHolder("Filter by name or address")
-	search.OnChanged = func(s string) {
+	// The strip: what is selected and how long a run takes.
+	figures := hbox(0)
+	if len(c.system) == 0 {
+		warn := hbox(8, container.NewCenter(newPill("Your DNS not detected", toneWarn)))
+		if c.sysErr != nil {
+			// The error is the OS's and may run long: it shortens itself
+			// rather than push the figures off the strip.
+			why := newThemedText(c.sysErr.Error(), colorTextMuted, theme.SizeNameCaptionText, fyne.TextStyle{}).truncating()
+			warn.Add(container.NewCenter(container.New(fixedWidth(min(why.naturalWidth(), sysErrMaxW)), why)))
+		}
+		figures.Add(padded(0, 0, 0, 10, warn))
+	}
+	figures.Add(kpiRow(r.selected, r.estimate))
+
+	// The control bar: protocols on the left, the filter and bulk actions
+	// on the right.
+	protos := hbox(6)
+	for _, p := range resolver.AllProtocols {
+		pill := newTogglePill(p.Label(), c.protocols[p], func(on bool) {
+			c.setProtocol(p, on)
+			r.refresh()
+		})
+		r.protos[p] = pill
+		protos.Add(pill)
+	}
+	r.search = newInput("Filter resolvers", iconSearch)
+	r.search.OnChanged = func(s string) {
 		r.query = strings.ToLower(strings.TrimSpace(s))
 		r.refresh()
 	}
-	all := widget.NewButton("Select all", func() { r.setAll(true) })
-	none := widget.NewButton("Select none", func() { r.setAll(false) })
-	filterRow := container.NewBorder(nil, nil, nil, container.NewHBox(all, none), search)
+	all := newButton("All", nil, btnGhost, func() { r.setAll(true) })
+	none := newButton("None", nil, btnGhost, func() { r.setAll(false) })
+	importBtn := newButton("Import…", iconFolder, btnSecondary, r.importList)
+	actions := hbox(4, container.New(fixedWidth(200), r.search), padded(0, 0, 4, 0, all), none, padded(0, 0, 4, 0, importBtn))
+	r.controls = newBar(protos, actions)
 
-	r.list = widget.NewList(
+	// The list, on the surface.
+	r.list = newRowList(
+		resolverRowH,
 		func() int { return len(r.entries) },
-		func() fyne.CanvasObject { return newResolverItem() },
-		func(id widget.ListItemID, o fyne.CanvasObject) { r.updateItem(id, o.(*resolverItem)) },
+		func() fyne.CanvasObject { return newResolverItem(r) },
+		func(id int, o fyne.CanvasObject) { o.(*resolverItem).show(id) },
 	)
-	r.list.HideSeparators = true
+	r.none = caption("")
+	r.none.seg.Style.Alignment = fyne.TextAlignCenter
+	body := onFill(colorSurface, container.NewStack(
+		r.list,
+		container.NewCenter(container.New(fixedWidth(360), r.none))))
 
-	r.addSpec = widget.NewEntry()
-	r.addSpec.SetPlaceHolder("9.9.9.9, tls://dns.quad9.net, https://dns.google/dns-query or quic://dns.adguard-dns.com")
-	r.addName = widget.NewEntry()
-	r.addName.SetPlaceHolder("Name (optional)")
-	r.addError = widget.NewLabel("")
-	r.addError.Importance = widget.DangerImportance
-	r.addError.Wrapping = fyne.TextWrapWord
-	r.addError.Hide()
-	add := widget.NewButtonWithIcon("Add", theme.ContentAddIcon(), r.add)
+	// The add bar, docked at the foot.
+	r.addSpec = newInput("Address or URL: 9.9.9.9, tls://dns.quad9.net, https://dns.google/dns-query, quic://…", nil)
+	r.addName = newInput("Name (optional)", nil)
 	r.addSpec.OnSubmitted = func(string) { r.add() }
 	r.addName.OnSubmitted = func(string) { r.add() }
-	importBtn := widget.NewButtonWithIcon("Import list…", theme.FolderOpenIcon(), r.importList)
-	nameBox := container.NewGridWrap(fyne.NewSize(200, r.addName.MinSize().Height), r.addName)
-	addRow := container.NewBorder(nil, nil, nil, container.NewHBox(nameBox, add, importBtn), r.addSpec)
+	add := newButton("Add", iconAdd, btnSecondary, r.add)
+	r.notice = newSecondaryText("", theme.SizeNameCaptionText)
+	r.notice.Wrapping = fyne.TextWrapWord
+	r.notice.Hide()
+	addRow := container.NewBorder(nil, nil, nil,
+		hbox(8, container.New(fixedWidth(200), r.addName), add), padded(0, 0, 0, 4, r.addSpec))
+	footer := container.New(layout.NewCustomPaddedVBoxLayout(6), addRow, r.notice,
+		newThemedText("Import lists in GRC DNS Benchmark's .INI format, or with one address or URL per line.",
+			colorTextMuted, theme.SizeNameCaptionText, fyne.TextStyle{}).truncating())
+	foot := flushVBox(newHairline(false), onFill(colorRail, padded(10, 10, 16, 16, footer)))
 
-	top := container.New(layout.NewCustomPaddedVBoxLayout(8),
-		heading("Resolvers to test"), r.summary, protos, filterRow)
-	bottom := container.New(layout.NewCustomPaddedVBoxLayout(6),
-		widget.NewLabelWithStyle("Add a resolver", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
-		addRow, r.addError,
-		caption("Lists in GRC DNS Benchmark's .INI format, or one address or URL per line, can be imported."))
-	r.root = container.NewBorder(top, bottom, nil, nil, card(r.list))
+	r.strip = newSummaryStrip("Resolvers", "Switch protocols on or off, then choose the resolvers the next run tests.", figures)
+	r.root = newFlushBorder(flushVBox(r.strip, r.controls), foot, nil, nil, body)
 	r.refresh()
 	return r
 }
@@ -261,11 +303,15 @@ func (r *resolversView) setStatuses(v *view) {
 	r.list.Refresh()
 }
 
+// refresh lists the resolvers that match the protocols and the filter,
+// and sums up the selection.
 func (r *resolversView) refresh() {
 	all := r.c.all()
+	counts := make(map[resolver.Protocol]int)
 	r.entries = r.entries[:0]
 	sel := 0
 	for _, res := range all {
+		counts[res.Protocol]++
 		if !r.c.protocols[res.Protocol] {
 			continue
 		}
@@ -277,18 +323,32 @@ func (r *resolversView) refresh() {
 			r.entries = append(r.entries, res)
 		}
 	}
-	r.list.Refresh()
-	total := len(all)
-	text := fmt.Sprintf("%d of %d resolvers selected. A full run takes up to about %s.",
-		sel, total, durationText(bench.Estimate(sel, r.u.settings.rounds(), r.u.settings.interval())))
-	if len(r.c.system) == 0 {
-		text += " This computer's own resolvers could not be found"
-		if r.c.sysErr != nil {
-			text += fmt.Sprintf(" (%v)", r.c.sysErr)
-		}
-		text += "."
+	for p, pill := range r.protos {
+		pill.set(r.c.protocols[p], strconv.Itoa(counts[p]))
 	}
-	r.summary.SetText(text)
+	r.list.Refresh()
+
+	switch {
+	case len(r.entries) > 0:
+		r.none.Hide()
+	case !slices.ContainsFunc(resolver.AllProtocols, func(p resolver.Protocol) bool { return r.c.protocols[p] }):
+		r.none.SetText("Every protocol is switched off. Switch one on above to list its resolvers.")
+		r.none.Show()
+	default:
+		r.none.SetText("No resolver matches the filter.")
+		r.none.Show()
+	}
+	r.selected.set(fmt.Sprintf("%d/%d", sel, len(all)), "", theme.ColorNameForeground)
+	r.estimate.set("~"+durationText(bench.Estimate(sel, r.u.settings.rounds(), r.u.settings.interval())), "", theme.ColorNameForeground)
+	// The figures and counts may have changed width.
+	r.strip.Refresh()
+	r.controls.Refresh()
+	r.u.setNavCount(pageResolvers, sel)
+}
+
+func (r *resolversView) setEnabled(spec string, on bool) {
+	r.c.setEnabled(spec, on)
+	r.refresh()
 }
 
 func (r *resolversView) setAll(on bool) {
@@ -300,26 +360,33 @@ func (r *resolversView) setAll(on bool) {
 	r.refresh()
 }
 
+// setNotice says how adding went, in tone t, or clears it when text is
+// empty.
+func (r *resolversView) setNotice(text string, t tone) {
+	r.notice.seg.Style.ColorName = t.ink()
+	r.notice.SetText(text)
+	setVisible(r.notice, text != "")
+	r.root.Refresh()
+}
+
 func (r *resolversView) add() {
-	spec := strings.TrimSpace(r.addSpec.Text)
+	spec := strings.TrimSpace(r.addSpec.Text())
 	if spec == "" {
 		return
 	}
 	res, err := resolver.ParseSpec(spec)
 	if err != nil {
-		r.addError.SetText(err.Error())
-		r.addError.Show()
+		r.setNotice(err.Error(), toneBad)
 		return
 	}
-	res.Name = strings.Join(strings.Fields(r.addName.Text), " ")
+	res.Name = strings.Join(strings.Fields(r.addName.Text()), " ")
 	r.c.addCustom(res)
 	r.addSpec.SetText("")
 	r.addName.SetText("")
 	if !r.c.protocols[res.Protocol] {
-		r.addError.SetText(fmt.Sprintf("Added %s, but %s is switched off above, so it is hidden and will not be tested.", res.Spec(), protocolName(res.Protocol)))
-		r.addError.Show()
+		r.setNotice(fmt.Sprintf("Added %s, but %s is switched off above, so it is hidden and will not be tested.", res.Spec(), protocolName(res.Protocol)), toneWarn)
 	} else {
-		r.addError.Hide()
+		r.setNotice("", toneNeutral)
 	}
 	r.refresh()
 }
@@ -356,49 +423,17 @@ func (r *resolversView) importList() {
 	}, r.u.win)
 }
 
-func (r *resolversView) updateItem(id widget.ListItemID, it *resolverItem) {
-	if id >= len(r.entries) {
-		return
-	}
-	res := r.entries[id]
-	spec := res.Spec()
-	it.check.OnChanged = nil
-	it.check.SetChecked(!r.c.disabled[spec])
-	it.check.OnChanged = func(on bool) {
-		r.c.setEnabled(spec, on)
-		r.refresh()
-	}
-	title := res.Name
-	sub := spec + " · " + protocolName(res.Protocol)
-	if title == "" {
-		title, sub = spec, protocolName(res.Protocol)
-	}
-	if res.System {
-		title += "  (your DNS)"
-	}
-	it.title.Text, it.sub.Text = title, sub
-	it.text.Refresh()
-	it.status.SetText(r.statusText(spec))
-	if r.c.isCustom(spec) {
-		it.remove.OnTapped = func() {
-			r.c.removeCustom(spec)
-			r.refresh()
-		}
-		it.remove.Show()
-	} else {
-		it.remove.Hide()
-	}
-}
-
-func (r *resolversView) statusText(spec string) string {
+// statusOf is a resolver's outcome in the current run, briefly, and its
+// tone: its rank and time, which are figures, or why it was not measured.
+func (r *resolversView) statusOf(spec string) (text string, t tone, figures bool) {
 	row := r.status[spec]
-	if row == nil {
-		return ""
+	switch {
+	case row == nil:
+		return "", toneNeutral, false
+	case row.rank > 0:
+		return fmt.Sprintf("#%d · %s", row.rank, msText(row.res.Cached.Mean)), toneNeutral, true
 	}
-	if row.rank > 0 {
-		return fmt.Sprintf("#%d · %s", row.rank, msText(row.res.Cached.Mean))
-	}
-	return shortState(row)
+	return shortState(row), stateTone(row), false
 }
 
 var detailPrefixes = []struct {
@@ -416,7 +451,7 @@ var detailPrefixes = []struct {
 }
 
 // shortState says in a word or two why a resolver was not measured. The
-// Table tab's details give the full story.
+// inspector gives the full story.
 func shortState(row *resolverRow) string {
 	st := row.res.Status
 	if st.Sidelined {
@@ -444,38 +479,185 @@ func shortState(row *resolverRow) string {
 	return "Could not connect"
 }
 
-// resolverItem is one row of the resolver list: a name over its address,
-// in one text block so the row stays compact.
+// resolverItem is one row of the resolver list: a check box, the name
+// over its protocol and address, and the resolver's outcome in the
+// current run. Clicking anywhere on the row switches it; a resolver the
+// user added has a button that removes it.
 type resolverItem struct {
 	widget.BaseWidget
-	check      *widget.Check
-	text       *widget.RichText
-	title, sub *widget.TextSegment
-	status     *secondaryText
-	remove     *widget.Button
+	r       *resolversView
+	res     resolver.Resolver
+	check   *uiCheck
+	remove  *uiButton
+	hovered bool
 }
 
-func newResolverItem() *resolverItem {
-	it := &resolverItem{
-		check: widget.NewCheck("", nil),
-		title: &widget.TextSegment{Style: widget.RichTextStyle{
-			ColorName: theme.ColorNameForeground, SizeName: theme.SizeNameText}},
-		sub: &widget.TextSegment{Style: widget.RichTextStyle{
-			ColorName: colorTextSecondary, SizeName: theme.SizeNameCaptionText, Inline: true}},
-		status: newSecondaryText("", theme.SizeNameCaptionText),
-		remove: widget.NewButtonWithIcon("", theme.DeleteIcon(), nil),
-	}
-	it.text = widget.NewRichText(it.title, it.sub)
-	it.text.Truncation = fyne.TextTruncateEllipsis
-	it.status.Truncation = fyne.TextTruncateEllipsis
-	it.status.seg.Style.Alignment = fyne.TextAlignTrailing
-	it.remove.Importance = widget.LowImportance
+var (
+	_ fyne.Tappable      = (*resolverItem)(nil)
+	_ desktop.Hoverable  = (*resolverItem)(nil)
+	_ desktop.Cursorable = (*resolverItem)(nil)
+)
+
+func newResolverItem(r *resolversView) *resolverItem {
+	it := &resolverItem{r: r, check: newCheck("", nil), remove: newIconButton(iconDelete, nil)}
 	it.ExtendBaseWidget(it)
 	return it
 }
 
+// show makes the row show entry id.
+func (it *resolverItem) show(id int) {
+	if id >= len(it.r.entries) {
+		return
+	}
+	it.res = it.r.entries[id]
+	spec := it.res.Spec()
+	it.check.OnChanged = nil
+	it.check.SetChecked(!it.r.c.disabled[spec])
+	it.check.OnChanged = func(on bool) { it.r.setEnabled(spec, on) }
+	it.remove.OnTapped = nil
+	if it.r.c.isCustom(spec) {
+		it.remove.OnTapped = func() {
+			it.r.c.removeCustom(spec)
+			it.r.refresh()
+		}
+	}
+	it.Refresh()
+}
+
+func (it *resolverItem) Tapped(*fyne.PointEvent) { it.check.SetChecked(!it.check.Checked) }
+
+func (it *resolverItem) MouseIn(*desktop.MouseEvent)    { it.setHovered(true) }
+func (it *resolverItem) MouseMoved(*desktop.MouseEvent) {}
+func (it *resolverItem) MouseOut()                      { it.setHovered(false) }
+func (it *resolverItem) Cursor() desktop.Cursor         { return desktop.PointerCursor }
+
+func (it *resolverItem) setHovered(on bool) {
+	if it.hovered != on {
+		it.hovered = on
+		it.Refresh()
+	}
+}
+
 func (it *resolverItem) CreateRenderer() fyne.WidgetRenderer {
-	status := container.NewGridWrap(fyne.NewSize(200, 36), container.NewVBox(layout.NewSpacer(), it.status, layout.NewSpacer()))
-	right := container.NewHBox(status, it.remove)
-	return widget.NewSimpleRenderer(container.NewBorder(nil, nil, it.check, right, it.text))
+	text := func(style fyne.TextStyle) *canvas.Text {
+		t := canvas.NewText("", color.Transparent)
+		t.TextStyle = style
+		return t
+	}
+	r := &resolverItemRenderer{
+		it:      it,
+		bg:      canvas.NewRectangle(color.Transparent),
+		rule:    canvas.NewRectangle(color.Transparent),
+		title:   text(fyne.TextStyle{}),
+		proto:   text(fyne.TextStyle{}),
+		spec:    text(fyne.TextStyle{Monospace: true}),
+		status:  text(fyne.TextStyle{}),
+		sysBg:   canvas.NewRectangle(color.Transparent),
+		sysText: text(fyne.TextStyle{Bold: true}),
+	}
+	r.sysText.Text = "Your DNS"
+	r.status.Alignment = fyne.TextAlignTrailing
+	r.objects = []fyne.CanvasObject{r.bg, r.rule, it.check, r.title, r.sysBg, r.sysText,
+		r.proto, r.spec, r.status, it.remove}
+	return r
+}
+
+type resolverItemRenderer struct {
+	it                         *resolverItem
+	bg, rule, sysBg            *canvas.Rectangle
+	title, proto, spec, status *canvas.Text
+	sysText                    *canvas.Text
+	objects                    []fyne.CanvasObject
+	fitTitle, fitSpec          fitKey
+	fitStatus                  fitKey
+}
+
+func (r *resolverItemRenderer) MinSize() fyne.Size           { return fyne.NewSize(0, resolverRowH) }
+func (r *resolverItemRenderer) Objects() []fyne.CanvasObject { return r.objects }
+func (r *resolverItemRenderer) Destroy()                     {}
+func (r *resolverItemRenderer) Refresh() {
+	r.Layout(r.it.Size())
+	canvas.Refresh(r.it)
+}
+
+func (r *resolverItemRenderer) Layout(size fyne.Size) {
+	it := r.it
+	th := it.Theme()
+	res := it.res
+	r.bg.FillColor = color.Transparent
+	if it.hovered {
+		r.bg.FillColor = themeColor(th, colorHover)
+	}
+	r.bg.Resize(size)
+	r.rule.FillColor = themeColor(th, colorBorder)
+	r.rule.Move(fyne.NewPos(0, size.Height-1))
+	r.rule.Resize(fyne.NewSize(size.Width, 1))
+
+	cy := size.Height / 2
+	cs := it.check.MinSize()
+	it.check.Move(fyne.NewPos(rowPadX-checkInset, cy-cs.Height/2))
+	it.check.Resize(cs)
+
+	// The delete button and the status sit at the right; the name and the
+	// line under it take the rest.
+	// Hidden through Hide, it forgets the pointer: a recycled row does not
+	// show it hovered.
+	setVisible(it.remove, it.remove.OnTapped != nil)
+	it.remove.Move(fyne.NewPos(size.Width-8-controlH, cy-controlH/2))
+	it.remove.Resize(fyne.NewSquareSize(controlH))
+	statusX1 := size.Width - 8 - controlH - 8
+	text, t, figures := it.r.statusOf(res.Spec())
+	r.status.TextSize = th.Size(theme.SizeNameCaptionText)
+	r.status.TextStyle.Monospace = figures
+	r.status.Color = themeColor(th, colorTextSecondary)
+	if t != toneNeutral {
+		r.status.Color = themeColor(th, t.ink())
+	}
+	fit(r.status, &r.fitStatus, text, rowStatusW)
+	sh := r.status.MinSize().Height
+	r.status.Move(fyne.NewPos(statusX1-rowStatusW, cy-sh/2))
+	r.status.Resize(fyne.NewSize(rowStatusW, sh))
+
+	x := float32(rowPadX + checkBox + 12)
+	textW := max(statusX1-rowStatusW-16-x, 0)
+	spec := res.Spec()
+	title, addr := res.Name, displayAddress(spec)
+	if title == "" {
+		title, addr = spec, ""
+	}
+	r.title.TextSize = th.Size(theme.SizeNameText)
+	r.title.Color = themeColor(th, theme.ColorNameForeground)
+	small := th.Size(theme.SizeNameCaptionText)
+	r.proto.TextSize, r.spec.TextSize = small, small
+	r.proto.Color, r.spec.Color = themeColor(th, colorTextMuted), themeColor(th, colorTextMuted)
+	titleH := r.title.MinSize().Height
+	subH := fyne.MeasureText("Ag", small, r.spec.TextStyle).Height
+	top := cy - (titleH+subH)/2
+
+	pill := float32(0)
+	r.sysBg.Hidden, r.sysText.Hidden = !res.System, !res.System
+	if res.System {
+		stylePill(th, r.sysBg, r.sysText, toneAccent)
+		pill = pillSize(r.sysText).Width + 8
+	}
+	fit(r.title, &r.fitTitle, title, max(textW-pill, 0))
+	ts := r.title.MinSize()
+	r.title.Move(fyne.NewPos(x, top))
+	r.title.Resize(ts)
+	if res.System {
+		placePill(r.sysBg, r.sysText, x+ts.Width+8, top+titleH/2)
+	}
+
+	sub := top + titleH
+	r.proto.Text = res.Protocol.Label()
+	if addr != "" {
+		r.proto.Text += " · "
+	}
+	ps := r.proto.MinSize()
+	r.proto.Move(fyne.NewPos(x, sub+(subH-ps.Height)/2))
+	r.proto.Resize(ps)
+	r.spec.Hidden = addr == ""
+	fit(r.spec, &r.fitSpec, addr, max(textW-ps.Width, 0))
+	r.spec.Move(fyne.NewPos(x+ps.Width, sub))
+	r.spec.Resize(r.spec.MinSize())
 }
