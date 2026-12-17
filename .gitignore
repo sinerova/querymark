@@ -2,6 +2,7 @@
 /dist/
 /bin/
 *.exe
+*.syso
 /querymark-cli
 /querymark
 

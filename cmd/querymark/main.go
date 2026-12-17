@@ -21,6 +21,8 @@ const appID = "io.github.sinerova.querymark"
 // version is set at build time with -ldflags "-X main.version=v1.2.3".
 var version = "dev"
 
+//go:generate go run ../../internal/winres -windows-only
+
 //go:embed Icon.png
 var icon []byte
 

@@ -218,6 +218,7 @@ GOOS=linux GOARCH=arm64 go build ./cmd/querymark-cli    # cross-compiling
 
 ```sh
 go build -tags no_emoji ./cmd/querymark                                # then run ./querymark
+go generate ./cmd/querymark                                            # on Windows: embed the .exe icon and metadata
 go build -tags no_emoji -ldflags -H=windowsgui ./cmd/querymark         # on Windows, without a console window
 ```
 
