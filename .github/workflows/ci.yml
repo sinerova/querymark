@@ -89,4 +89,4 @@ jobs:
           flags="-s -w"
           # A GUI-subsystem binary, so Windows opens no console window.
           if [ "$RUNNER_OS" = "Windows" ]; then flags="$flags -H=windowsgui"; fi
-          go build -trimpath -ldflags "$flags" -o dist/ ./cmd/querymark
+          go build -tags no_emoji -trimpath -ldflags "$flags" -o dist/ ./cmd/querymark

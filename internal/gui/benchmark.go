@@ -85,7 +85,7 @@ type benchmarkView struct {
 	progress                         *thinProgress
 
 	// The toolbar.
-	body, toolbar         *fyne.Container
+	body, work, toolbar   *fyne.Container
 	chartTools, tableHint fyne.CanvasObject
 	kinds                 *segmented
 	full                  *uiCheck
@@ -188,8 +188,8 @@ func newBenchmarkView(onRun func()) *benchmarkView {
 	// The sub-views, the empty state, and the inspector beside them.
 	b.findingsPane = b.findings.root
 	b.side = newFlushBorder(nil, nil, newHairline(true), nil, b.inspector.root)
-	work := newFlushBorder(nil, nil, nil, b.side, b.chartPane, b.table.root, b.findingsPane, b.empty.root)
-	b.body = newFlushBorder(b.toolbar, nil, nil, nil, work)
+	b.work = newFlushBorder(nil, nil, nil, b.side, b.chartPane, b.table.root, b.findingsPane, b.empty.root)
+	b.body = newFlushBorder(b.toolbar, nil, nil, nil, b.work)
 	b.root = newFlushBorder(b.strip, nil, nil, nil, b.body)
 	b.legendOne.Hide()
 	b.set(nil)
@@ -366,7 +366,8 @@ func (b *benchmarkView) arrange() {
 		}
 	}
 	if changed {
-		b.body.Refresh()
+		relayout(b.body)
+		relayout(b.work)
 	}
 }
 

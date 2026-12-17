@@ -25,6 +25,12 @@ var version = "dev"
 var icon []byte
 
 func main() {
+	// Keep Go's heap headroom tight for a desktop GUI app unless the
+	// caller explicitly tuned GOGC.
+	if os.Getenv("GOGC") == "" {
+		debug.SetGCPercent(50)
+	}
+
 	// quic-go warns on stderr when it cannot enlarge socket buffers; the
 	// benchmark's traffic is far too light for that to matter.
 	if os.Getenv("QUIC_GO_DISABLE_RECEIVE_BUFFER_WARNING") == "" {

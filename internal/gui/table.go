@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"fmt"
 	"image/color"
+	"math"
 	"slices"
 	"strings"
 
@@ -121,35 +122,295 @@ type tableView struct {
 	onSelect func(key string)
 }
 
-// resultsTable is a widget.Table that selects whole rows. Its cells take
-// the pointer, so the table's own per-cell selection and hover never show,
-// and it takes the keys.
+// resultsTable is a virtualized zero-gap table with a sticky header row
+// and sticky leading columns. It selects whole rows, forwards scroll
+// events from its sticky panes, and avoids container.ThemeOverride (which
+// would duplicate and leak Fyne's font caches).
 type resultsTable struct {
-	widget.Table
+	widget.BaseWidget
 	tv *tableView
+
+	colX        []float32 // left edge of each column; len == len(columns)+1
+	stickyW     float32
+	scrollColsW float32
+
+	corner   *tableGrid
+	top      *tableGrid
+	topClip  *container.Scroll
+	left     *tableGrid
+	leftClip *container.Scroll
+	body     *tableGrid
+	scroll   *container.Scroll
+}
+
+var _ fyne.Focusable = (*resultsTable)(nil)
+
+func newResultsTable(tv *tableView) *resultsTable {
+	colX := make([]float32, len(columns)+1)
+	for i, c := range columns {
+		colX[i+1] = colX[i] + c.width
+	}
+	stickyW := colX[min(tableSticky, len(columns))]
+	t := &resultsTable{
+		tv:          tv,
+		colX:        colX,
+		stickyW:     stickyW,
+		scrollColsW: colX[len(columns)] - stickyW,
+		corner:      newTableGrid(),
+		top:         newTableGrid(),
+		left:        newTableGrid(),
+		body:        newTableGrid(),
+	}
+	t.topClip = container.NewScroll(t.top)
+	t.topClip.Direction = container.ScrollNone
+	t.leftClip = container.NewScroll(t.left)
+	t.leftClip.Direction = container.ScrollNone
+	t.scroll = container.NewScroll(t.body)
+	t.scroll.OnScrolled = func(fyne.Position) { t.sync() }
+	t.ExtendBaseWidget(t)
+	return t
 }
 
 func (t *resultsTable) FocusGained()              { t.tv.setFocused(true) }
 func (t *resultsTable) FocusLost()                { t.tv.setFocused(false) }
+func (t *resultsTable) TypedRune(rune)            {}
 func (t *resultsTable) TypedKey(e *fyne.KeyEvent) { t.tv.typedKey(e) }
+
+func (t *resultsTable) CreateRenderer() fyne.WidgetRenderer {
+	return &resultsTableRenderer{t: t}
+}
+
+func (t *resultsTable) scrollToRow(row int) {
+	view := t.scroll.Size().Height
+	if view <= 0 || row < 0 {
+		return
+	}
+	top := float32(row * tableRowH)
+	bottom := top + tableRowH
+	off := t.scroll.Offset.Y
+	switch {
+	case top < off:
+		t.scroll.ScrollToOffset(fyne.NewPos(t.scroll.Offset.X, top))
+	case bottom > off+view:
+		t.scroll.ScrollToOffset(fyne.NewPos(t.scroll.Offset.X, bottom-view))
+	default:
+		return
+	}
+	t.sync()
+}
+
+func (t *resultsTable) refreshRow(row int) {
+	for _, g := range []*tableGrid{t.left, t.body} {
+		for _, o := range g.objects {
+			if c := o.(*tableCell); c.row == row {
+				c.show(row, c.col)
+			}
+		}
+	}
+}
+
+// sync lays out and populates the cells currently in view across all four
+// regions (corner, scrollable header, sticky left columns and body).
+func (t *resultsTable) sync() {
+	nRows := len(t.tv.rows)
+	nCols := len(columns)
+	stick := min(tableSticky, nCols)
+	size := t.Size()
+	headerH := min(float32(tableRowH), max(size.Height, 0))
+	sw := min(t.stickyW, max(size.Width, 0))
+	bw := max(size.Width-sw, 0)
+	bh := max(size.Height-headerH, 0)
+
+	totalH := float32(nRows * tableRowH)
+	t.body.min = fyne.NewSize(t.scrollColsW, totalH)
+	t.top.min = fyne.NewSize(bw, headerH)
+	t.left.min = fyne.NewSize(sw, bh)
+	t.corner.min = fyne.NewSize(sw, headerH)
+
+	maxOffX := max(t.scrollColsW-bw, 0)
+	maxOffY := max(totalH-bh, 0)
+	offX := clamp(t.scroll.Offset.X, 0, maxOffX)
+	offY := clamp(t.scroll.Offset.Y, 0, maxOffY)
+	if offX != t.scroll.Offset.X || offY != t.scroll.Offset.Y {
+		t.scroll.Offset = fyne.NewPos(offX, offY)
+	}
+
+	mk := func() *tableCell { return newTableCell(t.tv) }
+
+	// Corner headers: sticky columns in the header row.
+	if headerH > 0 && sw > 0 {
+		t.corner.setCount(stick, stick, mk)
+		for col := range stick {
+			c := t.corner.cells[col]
+			c.Move(fyne.NewPos(t.colX[col], 0))
+			c.Resize(fyne.NewSize(columns[col].width, headerH))
+			c.show(-1, col)
+		}
+	} else {
+		t.corner.setCount(0, stick, mk)
+	}
+
+	// Visible scrollable columns (col >= stick).
+	firstCol, lastCol := nCols, nCols
+	if bw > 0 {
+		viewLeft, viewRight := t.stickyW+offX, t.stickyW+offX+bw
+		for col := stick; col < nCols; col++ {
+			if t.colX[col+1] > viewLeft {
+				firstCol = col
+				break
+			}
+		}
+		for col := firstCol; col < nCols; col++ {
+			if t.colX[col] >= viewRight {
+				lastCol = col
+				break
+			}
+		}
+	}
+	visCols := max(lastCol-firstCol, 0)
+
+	// Scrollable header row.
+	if headerH > 0 && visCols > 0 {
+		t.top.setCount(visCols, nCols, mk)
+		for i := range visCols {
+			col := firstCol + i
+			c := t.top.cells[i]
+			c.Move(fyne.NewPos(t.colX[col]-t.stickyW-offX, 0))
+			c.Resize(fyne.NewSize(columns[col].width, headerH))
+			c.show(-1, col)
+		}
+	} else {
+		t.top.setCount(0, nCols, mk)
+	}
+
+	// Visible data rows.
+	firstRow, lastRow := 0, 0
+	if nRows > 0 && bh > 0 {
+		firstRow = min(int(offY/tableRowH), nRows)
+		lastRow = min(int(math.Ceil(float64((offY+bh)/tableRowH))), nRows)
+	}
+	visRows := max(lastRow-firstRow, 0)
+
+	// Sticky leading columns.
+	if sw > 0 && visRows > 0 && stick > 0 {
+		t.left.setCount(visRows*stick, 64, mk)
+		idx := 0
+		for row := firstRow; row < lastRow; row++ {
+			y := float32(row*tableRowH) - offY
+			for col := range stick {
+				c := t.left.cells[idx]
+				c.Move(fyne.NewPos(t.colX[col], y))
+				c.Resize(fyne.NewSize(columns[col].width, tableRowH))
+				c.show(row, col)
+				idx++
+			}
+		}
+	} else {
+		t.left.setCount(0, 64, mk)
+	}
+
+	// Scrollable body cells.
+	if bw > 0 && visRows > 0 && visCols > 0 {
+		t.body.setCount(visRows*visCols, 256, mk)
+		idx := 0
+		for row := firstRow; row < lastRow; row++ {
+			y := float32(row * tableRowH)
+			for col := firstCol; col < lastCol; col++ {
+				c := t.body.cells[idx]
+				c.Move(fyne.NewPos(t.colX[col]-t.stickyW, y))
+				c.Resize(fyne.NewSize(columns[col].width, tableRowH))
+				c.show(row, col)
+				idx++
+			}
+		}
+	} else {
+		t.body.setCount(0, 256, mk)
+	}
+
+	for _, g := range []*tableGrid{t.corner, t.top, t.left, t.body} {
+		canvas.Refresh(g)
+	}
+}
+
+type resultsTableRenderer struct {
+	t *resultsTable
+}
+
+func (r *resultsTableRenderer) MinSize() fyne.Size {
+	return fyne.NewSize(r.t.stickyW, 2*tableRowH)
+}
+
+func (r *resultsTableRenderer) Layout(size fyne.Size) {
+	t := r.t
+	headerH := min(float32(tableRowH), max(size.Height, 0))
+	sw := min(t.stickyW, max(size.Width, 0))
+	bw := max(size.Width-sw, 0)
+	bh := max(size.Height-headerH, 0)
+
+	t.corner.Move(fyne.NewPos(0, 0))
+	t.corner.Resize(fyne.NewSize(sw, headerH))
+	t.topClip.Move(fyne.NewPos(sw, 0))
+	t.topClip.Resize(fyne.NewSize(bw, headerH))
+	t.leftClip.Move(fyne.NewPos(0, headerH))
+	t.leftClip.Resize(fyne.NewSize(sw, bh))
+	t.scroll.Move(fyne.NewPos(sw, headerH))
+	t.scroll.Resize(fyne.NewSize(bw, bh))
+	t.sync()
+	t.scroll.Refresh()
+}
+
+func (r *resultsTableRenderer) Objects() []fyne.CanvasObject {
+	return []fyne.CanvasObject{r.t.scroll, r.t.leftClip, r.t.topClip, r.t.corner}
+}
+
+func (r *resultsTableRenderer) Destroy() {}
+
+func (r *resultsTableRenderer) Refresh() {
+	r.t.sync()
+	r.t.scroll.Refresh()
+	r.t.topClip.Refresh()
+	r.t.leftClip.Refresh()
+	canvas.Refresh(r.t)
+}
+
+// tableGrid holds one region's pooled tableCells at explicit positions.
+type tableGrid struct {
+	widget.BaseWidget
+	min     fyne.Size
+	cells   []*tableCell
+	objects []fyne.CanvasObject
+}
+
+func newTableGrid() *tableGrid {
+	g := &tableGrid{}
+	g.ExtendBaseWidget(g)
+	return g
+}
+
+func (g *tableGrid) setCount(n, keep int, mk func() *tableCell) {
+	g.cells = reuse(g.cells, n, keep, mk)
+	clear(g.objects)
+	g.objects = g.objects[:0]
+	for _, c := range g.cells[:n] {
+		g.objects = append(g.objects, c)
+	}
+}
+
+func (g *tableGrid) CreateRenderer() fyne.WidgetRenderer { return &tableGridRenderer{g: g} }
+
+type tableGridRenderer struct{ g *tableGrid }
+
+func (r *tableGridRenderer) Layout(fyne.Size)             {}
+func (r *tableGridRenderer) MinSize() fyne.Size           { return r.g.min }
+func (r *tableGridRenderer) Objects() []fyne.CanvasObject { return r.g.objects }
+func (r *tableGridRenderer) Destroy()                     {}
+func (r *tableGridRenderer) Refresh()                     { canvas.Refresh(r.g) }
 
 func newTableView() *tableView {
 	tv := &tableView{hover: -1}
-	t := &resultsTable{tv: tv}
-	t.Length = func() (int, int) { return len(tv.rows), len(columns) }
-	t.CreateCell = func() fyne.CanvasObject { return newTableCell(tv) }
-	t.UpdateCell = func(id widget.TableCellID, o fyne.CanvasObject) { o.(*tableCell).show(id.Row, id.Col) }
-	t.ShowHeaderRow = true
-	t.CreateHeader = func() fyne.CanvasObject { return newTableCell(tv) }
-	t.UpdateHeader = func(id widget.TableCellID, o fyne.CanvasObject) { o.(*tableCell).show(-1, id.Col) }
-	t.StickyColumnCount = tableSticky
-	t.HideSeparators = true
-	t.ExtendBaseWidget(t)
-	for i, c := range columns {
-		t.SetColumnWidth(i, c.width)
-	}
+	t := newResultsTable(tv)
 	tv.table = t
-	tv.root = onFill(colorSurface, container.NewThemeOverride(t, tightTheme{}))
+	tv.root = onFill(colorSurface, t)
 	return tv
 }
 
@@ -181,8 +442,7 @@ func (tv *tableView) selectKey(key string) {
 	tv.refreshRow(old)
 	if i := tv.indexOf(key); i >= 0 {
 		tv.refreshRow(i)
-		// The sticky first column keeps this from scrolling sideways.
-		tv.table.ScrollTo(widget.TableCellID{Row: i})
+		tv.table.scrollToRow(i)
 	}
 }
 
@@ -251,14 +511,12 @@ func (tv *tableView) setHover(i int) {
 	}
 }
 
-// refreshRow restyles every cell of row i.
+// refreshRow restyles every visible cell of row i.
 func (tv *tableView) refreshRow(i int) {
 	if i < 0 || i >= len(tv.rows) {
 		return
 	}
-	for col := range columns {
-		tv.table.RefreshItem(widget.TableCellID{Row: i, Col: col})
-	}
+	tv.table.refreshRow(i)
 }
 
 func (tv *tableView) sortBy(col int) {
@@ -306,9 +564,14 @@ type tableCell struct {
 
 var (
 	_ fyne.Tappable      = (*tableCell)(nil)
+	_ fyne.Scrollable    = (*tableCell)(nil)
 	_ desktop.Hoverable  = (*tableCell)(nil)
 	_ desktop.Cursorable = (*tableCell)(nil)
 )
+
+func (c *tableCell) Scrolled(e *fyne.ScrollEvent) {
+	c.tv.table.scroll.Scrolled(e)
+}
 
 func newTableCell(tv *tableView) *tableCell {
 	c := &tableCell{tv: tv}
@@ -470,23 +733,4 @@ func (r *tableCellRenderer) styleRow(th fyne.Theme, col *column, row *resolverRo
 	}
 	r.text.Color = themeColor(th, ink)
 	return col.text(row)
-}
-
-// tightTheme is the app's theme without padding, so that table cells abut
-// and a row's highlight runs unbroken across them. It defers to the app's
-// theme on every call, so it follows changes of appearance.
-type tightTheme struct{}
-
-func (tightTheme) app() fyne.Theme { return fyne.CurrentApp().Settings().Theme() }
-
-func (t tightTheme) Color(n fyne.ThemeColorName, v fyne.ThemeVariant) color.Color {
-	return t.app().Color(n, v)
-}
-func (t tightTheme) Font(s fyne.TextStyle) fyne.Resource     { return t.app().Font(s) }
-func (t tightTheme) Icon(n fyne.ThemeIconName) fyne.Resource { return t.app().Icon(n) }
-func (t tightTheme) Size(n fyne.ThemeSizeName) float32 {
-	if n == theme.SizeNamePadding {
-		return 0
-	}
-	return t.app().Size(n)
 }

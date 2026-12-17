@@ -2,6 +2,7 @@ package gui
 
 import (
 	"image/color"
+	"math"
 	"slices"
 
 	"fyne.io/fyne/v2"
@@ -246,7 +247,7 @@ func padded(top, bottom, left, right float32, o fyne.CanvasObject) *fyne.Contain
 }
 
 // setVisible shows or hides o, reporting whether that changed anything.
-// Its container must then be refreshed to lay out again.
+// Its container must then be refreshed or laid out again.
 func setVisible(o fyne.CanvasObject, on bool) bool {
 	if on == o.Visible() {
 		return false
@@ -257,6 +258,147 @@ func setVisible(o fyne.CanvasObject, on bool) bool {
 		o.Hide()
 	}
 	return true
+}
+
+// relayout re-runs c's layout and repaints it without recursively
+// refreshing hidden children.
+func relayout(c *fyne.Container) {
+	if c.Layout != nil {
+		c.Layout.Layout(c.Objects, c.Size())
+	}
+	canvas.Refresh(c)
+}
+
+// rowList is a virtualized vertical list of uniform-height rows with no
+// gap between them. It reuses row widgets across scroll and refresh
+// without wrapping widget.List in a container.ThemeOverride (whose
+// per-scope font caches duplicate and leak parsed font tables in Fyne).
+type rowList struct {
+	widget.BaseWidget
+	rowH   float32
+	length func() int
+	create func() fyne.CanvasObject
+	update func(id int, o fyne.CanvasObject)
+
+	scroll *container.Scroll
+	body   *rowListBody
+}
+
+func newRowList(rowH float32, length func() int, create func() fyne.CanvasObject, update func(int, fyne.CanvasObject)) *rowList {
+	l := &rowList{rowH: rowH, length: length, create: create, update: update}
+	l.body = &rowListBody{list: l}
+	l.body.ExtendBaseWidget(l.body)
+	l.scroll = container.NewVScroll(l.body)
+	l.scroll.OnScrolled = func(fyne.Position) { l.body.Refresh() }
+	l.ExtendBaseWidget(l)
+	return l
+}
+
+func (l *rowList) CreateRenderer() fyne.WidgetRenderer {
+	return &rowListRenderer{l: l}
+}
+
+type rowListRenderer struct {
+	l       *rowList
+	wantGen uint64
+}
+
+func (r *rowListRenderer) MinSize() fyne.Size {
+	return fyne.NewSize(0, r.l.rowH)
+}
+
+func (r *rowListRenderer) Layout(size fyne.Size) {
+	r.l.scroll.Move(fyne.Position{})
+	r.l.scroll.Resize(size)
+	r.clampOffset()
+	r.l.body.Refresh()
+}
+
+func (r *rowListRenderer) Objects() []fyne.CanvasObject {
+	return []fyne.CanvasObject{r.l.scroll}
+}
+
+func (r *rowListRenderer) Destroy() {}
+
+func (r *rowListRenderer) Refresh() {
+	r.clampOffset()
+	r.wantGen++
+	r.l.body.wantGen = r.wantGen
+	r.l.scroll.Refresh()
+	if r.l.body.doneGen != r.wantGen {
+		r.l.body.Refresh()
+	}
+}
+
+func (r *rowListRenderer) clampOffset() {
+	totalH := float32(r.l.length()) * r.l.rowH
+	viewH := r.l.scroll.Size().Height
+	maxOff := max(totalH-viewH, 0)
+	if r.l.scroll.Offset.Y > maxOff {
+		r.l.scroll.Offset.Y = maxOff
+	}
+	if r.l.scroll.Offset.Y < 0 {
+		r.l.scroll.Offset.Y = 0
+	}
+}
+
+type rowListBody struct {
+	widget.BaseWidget
+	list             *rowList
+	wantGen, doneGen uint64
+}
+
+func (b *rowListBody) CreateRenderer() fyne.WidgetRenderer {
+	return &rowListBodyRenderer{b: b}
+}
+
+const rowListKeepItems = 32
+
+type rowListBodyRenderer struct {
+	b       *rowListBody
+	items   []fyne.CanvasObject
+	objects []fyne.CanvasObject
+}
+
+func (r *rowListBodyRenderer) MinSize() fyne.Size {
+	l := r.b.list
+	return fyne.NewSize(0, float32(l.length())*l.rowH)
+}
+
+func (r *rowListBodyRenderer) Objects() []fyne.CanvasObject { return r.objects }
+func (r *rowListBodyRenderer) Destroy()                     {}
+
+func (r *rowListBodyRenderer) Layout(size fyne.Size) {
+	r.b.doneGen = r.b.wantGen
+	l := r.b.list
+	n := l.length()
+	viewH := l.scroll.Size().Height
+	if n <= 0 || viewH <= 0 || size.Width <= 0 || l.rowH <= 0 {
+		clear(r.objects)
+		r.objects = r.objects[:0]
+		r.items = reuse(r.items, 0, rowListKeepItems, l.create)
+		return
+	}
+	off := max(l.scroll.Offset.Y, 0)
+	first := min(int(off/l.rowH), n)
+	last := min(int(math.Ceil(float64((off+viewH)/l.rowH))), n)
+	count := max(last-first, 0)
+	r.items = reuse(r.items, count, rowListKeepItems, l.create)
+	clear(r.objects)
+	r.objects = r.objects[:0]
+	for k := range count {
+		id := first + k
+		it := r.items[k]
+		it.Move(fyne.NewPos(0, float32(id)*l.rowH))
+		it.Resize(fyne.NewSize(size.Width, l.rowH))
+		l.update(id, it)
+		r.objects = append(r.objects, it)
+	}
+}
+
+func (r *rowListBodyRenderer) Refresh() {
+	r.Layout(r.b.Size())
+	canvas.Refresh(r.b)
 }
 
 // reuse returns s with at least n objects, made by mk as needed. Objects

@@ -12,6 +12,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -3352,10 +3353,12 @@ func TestInput(t *testing.T) {
 	if r.bg.FillColor != p[colorInput] || r.bg.StrokeColor != p[colorBorder] || r.bg.StrokeWidth != 1 || in.clear.Visible() {
 		t.Errorf("idle: fill %v, edge %v %v, clear shown %v", r.bg.FillColor, r.bg.StrokeWidth, r.bg.StrokeColor, in.clear.Visible())
 	}
-	if et := in.entry.Theme(); et.Size(theme.SizeNameInputBorder) != 0 || et.Color(theme.ColorNameInputBackground, theme.VariantLight) != color.Transparent {
+	er := test.WidgetRenderer(in.entry).Objects()
+	box, border := er[0].(*canvas.Rectangle), er[1].(*canvas.Rectangle)
+	if box.Visible() || box.FillColor != color.Transparent || border.Visible() || border.StrokeWidth != 0 {
 		t.Error("the Entry still draws its own border or background")
 	}
-	if x := in.inner.Position().X; x < inputPadX+iconSize {
+	if x := in.entry.Position().X; x < inputPadX+iconSize {
 		t.Errorf("the text starts at %v, over the search icon", x)
 	}
 	if in.entry.PlaceHolder != "Filter resolvers" {
@@ -3554,7 +3557,7 @@ func TestZeroSizeLayouts(t *testing.T) {
 
 	in := newInput("Filter resolvers", iconSearch)
 	test.WidgetRenderer(in).Layout(fyne.Size{})
-	if s := in.inner.Size(); negative(s) {
+	if s := in.entry.Size(); negative(s) {
 		t.Errorf("input text at no size: %v", s)
 	}
 	tab := newNavTab("Chart", nil)
@@ -3915,5 +3918,153 @@ func TestBenchmarkPages(t *testing.T) {
 	b.search.SetText("")
 	if len(b.table.rows) != 5 {
 		t.Errorf("unfiltered: %d rows", len(b.table.rows))
+	}
+}
+
+// TestNoThemeOverridesOrNavigationLeaks checks that no workspace or dialog
+// uses container.ThemeOverride (which duplicates Fyne font caches per scope
+// and leaks parsed faces into HarfBuzz's planCache on Refresh), and that
+// repeated tab switches and Settings open/close cycles keep live heap flat.
+func TestNoThemeOverridesOrNavigationLeaks(t *testing.T) {
+	isolate(t)
+	a := test.NewTempApp(t)
+	dir, err := history.Dir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, earlier := range []bool{true, false} {
+		if _, err := history.Save(dir, richDoc(earlier)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	u := newUI(a, "test", nil, nil)
+	u.win.Resize(fyne.NewSize(1280, 820))
+	for _, p := range []int{pageChart, pageTable, pageFindings, pageResolvers, pageHistory, pageChart} {
+		u.showPage(p)
+	}
+	if overrides := objectsOf[*container.ThemeOverride](u.win.Content()); len(overrides) > 0 {
+		t.Fatalf("main window contains %d ThemeOverride(s), want 0", len(overrides))
+	}
+	d := u.showSettings()
+	if top := u.win.Canvas().Overlays().Top(); top != nil {
+		if overrides := objectsOf[*container.ThemeOverride](top); len(overrides) > 0 {
+			t.Fatalf("Settings dialog contains %d ThemeOverride(s), want 0", len(overrides))
+		}
+	}
+	d.Hide()
+
+	// Warm up one cycle so caches reach steady state, then measure growth.
+	heapMB := func() float64 {
+		runtime.GC()
+		runtime.GC()
+		var m runtime.MemStats
+		runtime.ReadMemStats(&m)
+		return float64(m.HeapAlloc) / (1 << 20)
+	}
+	before := heapMB()
+	for i := range 25 {
+		u.showPage(i % len(pageNames))
+	}
+	for range 6 {
+		dlg := u.showSettings()
+		dlg.Hide()
+	}
+	// applyTheme with an unchanged mode must not replace the active theme.
+	curTheme := u.app.Settings().Theme()
+	u.applyTheme()
+	if u.app.Settings().Theme() != curTheme {
+		t.Error("applyTheme replaced the theme when the mode did not change")
+	}
+	after := heapMB()
+	if growth := after - before; growth > 8 {
+		t.Errorf("live heap grew by %.1f MB across 25 tab switches and 6 Settings opens (%.1f -> %.1f MB)", growth, before, after)
+	}
+}
+
+func TestChartVirtualization(t *testing.T) {
+	test.NewTempApp(t).Settings().SetTheme(newTheme(ModeLight))
+	light := palettes[theme.VariantLight]
+
+	d := chartData{kinds: bench.Kinds, valueKind: bench.Cached, baselineVal: 25}
+	for i := range 95 {
+		m := 8 + float64(i)*0.5
+		d.rows = append(d.rows, chartRow{
+			key:    fmt.Sprintf("r-%02d", i),
+			rank:   i + 1,
+			title:  fmt.Sprintf("Resolver %d", i+1),
+			proto:  "UDP",
+			system: i == 34,
+			t: [3]stats.Summary{
+				{N: 50, Mean: m, Min: m - 1, Median: m, P95: m + 2},
+				{N: 50, Mean: m + 15, Min: m + 10, Median: m + 15, P95: m + 20},
+				{N: 50, Mean: m + 30, Min: m + 25, Median: m + 30, P95: m + 35},
+			},
+			value: msText(m),
+		})
+	}
+
+	c := newBarChart(true)
+	c.SetData(d)
+	w := test.NewTempWindow(t, c)
+	w.Resize(fyne.NewSize(900, 400))
+
+	r := c.body.rend
+	if got, want := c.body.MinSize().Height, float32(2*chartPadY+95*chartRowH); got != want {
+		t.Fatalf("body MinSize.Height = %v, want %v", got, want)
+	}
+	if len(r.rows) >= 25 || r.first != 0 || r.last != len(r.rows) {
+		t.Fatalf("initial viewport laid out [%d,%d) (%d rows), want small virtualized window from 0", r.first, r.last, len(r.rows))
+	}
+	fullDashes := int(math.Ceil(float64(c.body.Size().Height / (dashLen + dashGap))))
+	if len(r.dashes) == 0 || len(r.dashes) >= fullDashes/2 {
+		t.Fatalf("initial viewport laid out %d dashes (full=%d), want virtualized slice", len(r.dashes), fullDashes)
+	}
+
+	// Growing the window vertically without changing width must reveal newly
+	// visible rows even though body.MinSize().Height stays unchanged.
+	prevLast := r.last
+	w.Resize(fyne.NewSize(900, 700))
+	if r.last <= prevLast {
+		t.Errorf("after vertical resize to 700px: last=%d did not grow past %d", r.last, prevLast)
+	}
+
+	// Jumping to the bottom via End key scrolls and lays out the tail rows,
+	// with selection styling and globally aligned baseline dashes.
+	c.body.TypedKey(&fyne.KeyEvent{Name: fyne.KeyEnd})
+	if c.body.sel != 94 || r.last != 95 || r.first < 70 {
+		t.Fatalf("after End: sel=%d range=[%d,%d)", c.body.sel, r.first, r.last)
+	}
+	lastObj := r.rowObj(94)
+	if lastObj == nil {
+		t.Fatal("row 94 not laid out after End")
+	}
+	if got, want := lastObj.bg.Position().Y, float32(chartPadY+94*chartRowH); got != want {
+		t.Errorf("row 94 Y = %v, want %v", got, want)
+	}
+	if lastObj.bg.FillColor != light[theme.ColorNameSelection] {
+		t.Errorf("row 94 FillColor = %v, want selection color", lastObj.bg.FillColor)
+	}
+	if len(r.dashes) == 0 || r.dashes[0].Position().Y != float32(r.dashFirst*(dashLen+dashGap)) {
+		t.Errorf("scrolled baseline dash misaligned: first=%d pos=%v", r.dashFirst, r.dashes[0].Position())
+	}
+
+	// Filtering to far fewer rows while scrolled near the bottom must clamp
+	// scroll offset and display all remaining rows.
+	few := d
+	few.rows = d.rows[:5]
+	few.scaled = false
+	c.SetData(few)
+	if c.scroll.Offset.Y != 0 || r.first != 0 || r.last != 5 {
+		t.Errorf("after filtering to 5 rows: offset=%v range=[%d,%d)", c.scroll.Offset.Y, r.first, r.last)
+	}
+
+	// Non-scrolling chart (used for PNG export) must still lay out every row.
+	whole := newBarChart(false)
+	whole.SetData(d)
+	wholeRend := whole.body.CreateRenderer()
+	wholeRend.Layout(fyne.NewSize(900, wholeRend.MinSize().Height))
+	if whole.body.rend.first != 0 || whole.body.rend.last != 95 || len(whole.body.rend.rows) != 95 {
+		t.Errorf("non-scrolling chart laid out [%d,%d) (%d rows), want all 95",
+			whole.body.rend.first, whole.body.rend.last, len(whole.body.rend.rows))
 	}
 }

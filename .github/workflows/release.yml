@@ -79,7 +79,7 @@ jobs:
           if [ "$RUNNER_OS" = "macOS" ]; then
             app="Querymark.app"
             mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-            go build -trimpath -ldflags "$flags" \
+            go build -tags no_emoji -trimpath -ldflags "$flags" \
               -o "$app/Contents/MacOS/querymark" \
               ./cmd/querymark
             chmod 0755 "$app/Contents/MacOS/querymark"
@@ -126,7 +126,7 @@ jobs:
           elif [ "$RUNNER_OS" = "Windows" ]; then
             stage="stage-app"
             mkdir -p "$stage"
-            go build -trimpath -ldflags "$flags -H=windowsgui" \
+            go build -tags no_emoji -trimpath -ldflags "$flags -H=windowsgui" \
               -o "$stage/querymark.exe" \
               ./cmd/querymark
             cp LICENSE "$stage/"
@@ -134,7 +134,7 @@ jobs:
           else
             stage="stage-app"
             mkdir -p "$stage"
-            go build -trimpath -ldflags "$flags" \
+            go build -tags no_emoji -trimpath -ldflags "$flags" \
               -o "$stage/querymark" \
               ./cmd/querymark
             chmod 0755 "$stage/querymark"

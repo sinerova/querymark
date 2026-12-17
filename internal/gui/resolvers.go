@@ -198,7 +198,7 @@ type resolversView struct {
 	c        *catalog
 	strip    *fyne.Container
 	controls *fyne.Container
-	list     *widget.List
+	list     *rowList
 	entries  []resolver.Resolver
 	query    string
 	status   map[string]*resolverRow
@@ -258,24 +258,16 @@ func newResolversView(u *ui, c *catalog) *resolversView {
 	r.controls = newBar(protos, actions)
 
 	// The list, on the surface.
-	r.list = widget.NewList(
+	r.list = newRowList(
+		resolverRowH,
 		func() int { return len(r.entries) },
 		func() fyne.CanvasObject { return newResolverItem(r) },
-		func(id widget.ListItemID, o fyne.CanvasObject) { o.(*resolverItem).show(id) },
+		func(id int, o fyne.CanvasObject) { o.(*resolverItem).show(id) },
 	)
-	r.list.HideSeparators = true
-	r.list.OnSelected = func(id widget.ListItemID) {
-		// Selecting a row with the keyboard switches it, like a click.
-		r.list.Unselect(id)
-		if id < len(r.entries) {
-			spec := r.entries[id].Spec()
-			r.setEnabled(spec, r.c.disabled[spec])
-		}
-	}
 	r.none = caption("")
 	r.none.seg.Style.Alignment = fyne.TextAlignCenter
 	body := onFill(colorSurface, container.NewStack(
-		container.NewThemeOverride(r.list, tightTheme{}),
+		r.list,
 		container.NewCenter(container.New(fixedWidth(360), r.none))))
 
 	// The add bar, docked at the foot.
@@ -513,7 +505,7 @@ func newResolverItem(r *resolversView) *resolverItem {
 }
 
 // show makes the row show entry id.
-func (it *resolverItem) show(id widget.ListItemID) {
+func (it *resolverItem) show(id int) {
 	if id >= len(it.r.entries) {
 		return
 	}

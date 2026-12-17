@@ -9,7 +9,9 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"runtime/debug"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"fyne.io/fyne/v2"
@@ -97,10 +99,32 @@ type Options struct {
 func Run(a fyne.App, version string, opts Options) {
 	sys, err := systemResolvers()
 	u := newUI(a, version, sys, err)
-	if opts.RunOnStart {
-		a.Lifecycle().SetOnStarted(func() { fyne.Do(u.startRun) })
-	}
+	a.Lifecycle().SetOnStarted(func() {
+		if opts.RunOnStart {
+			fyne.Do(u.startRun)
+			return
+		}
+		// Once startup font discovery and the first frame have settled,
+		// return their temporary buffers to the OS.
+		time.AfterFunc(2*time.Second, releaseMemory)
+	})
 	u.win.ShowAndRun()
+}
+
+var (
+	releasingMemory atomic.Bool
+	releaseMemory   = func() { go freeOSMemory() }
+)
+
+// freeOSMemory runs a collection and returns unused heap pages to the OS
+// so transient startup or benchmark spikes do not stay resident while idle.
+func freeOSMemory() {
+	if !releasingMemory.CompareAndSwap(false, true) {
+		return
+	}
+	defer releasingMemory.Store(false)
+	runtime.GC()
+	debug.FreeOSMemory()
 }
 
 func newUI(a fyne.App, version string, system []resolver.Resolver, sysErr error) *ui {
@@ -162,7 +186,11 @@ func (u *ui) handleShortcut(s fyne.Shortcut) {
 }
 
 func (u *ui) applyTheme() {
-	u.app.Settings().SetTheme(newTheme(u.settings.themeMode()))
+	mode := u.settings.themeMode()
+	if cur, ok := u.app.Settings().Theme().(*appTheme); ok && cur.mode == mode {
+		return
+	}
+	u.app.Settings().SetTheme(newTheme(mode))
 }
 
 // showPage switches to page i, bringing it up to date with the run on
@@ -413,6 +441,7 @@ func (u *ui) finishRun(doc *report.Document, path string, err, saveErr error) {
 	if saveErr != nil {
 		dialog.ShowError(fmt.Errorf("the run could not be saved to History: %w", saveErr), u.win)
 	}
+	releaseMemory()
 	if u.onFinish != nil {
 		u.onFinish()
 	}

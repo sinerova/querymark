@@ -29,6 +29,7 @@ const (
 	chartAxisH    = 26
 	chartPadY     = 2
 	chartKeepRows = 128 // rows' drawing objects kept for reuse, at least
+	chartOverscan = 2   // extra rows laid out above and below the scroll viewport
 )
 
 // The marks. Showing every lookup kind, a row draws each kind's mean as a
@@ -286,7 +287,10 @@ func newBarChart(scrolling bool) *barChart {
 	c.body.ExtendBaseWidget(c.body)
 	if scrolling {
 		c.scroll = container.NewVScroll(c.body)
-		c.scroll.OnScrolled = func(fyne.Position) { c.body.setHover(-1) }
+		c.scroll.OnScrolled = func(fyne.Position) {
+			c.body.setHover(-1)
+			c.body.syncViewport()
+		}
 	}
 	c.ExtendBaseWidget(c)
 	return c
@@ -300,11 +304,15 @@ func (c *barChart) SetData(d chartData) {
 		c.body.hover = -1
 	}
 	c.body.sel = c.indexOf(c.selKey)
+	c.clampScroll()
 	c.axis.Refresh()
+	c.body.wantGen++
 	if c.scroll != nil {
 		c.scroll.Refresh() // fits the body to the new rows first
 	}
-	c.body.Refresh()
+	if c.body.doneGen != c.body.wantGen {
+		c.body.Refresh()
+	}
 }
 
 // SetSelected selects the resolver with key, without notifying onSelect.
@@ -352,6 +360,10 @@ func (r *barChartRenderer) Layout(size fyne.Size) {
 	r.c.axis.Resize(fyne.NewSize(size.Width, chartAxisH))
 	r.content.Move(fyne.NewPos(0, chartAxisH))
 	r.content.Resize(fyne.NewSize(size.Width, max(size.Height-chartAxisH, 0)))
+	if r.c.scroll != nil {
+		r.c.clampScroll()
+		r.c.body.syncViewport()
+	}
 }
 
 func (r *barChartRenderer) MinSize() fyne.Size {
@@ -372,20 +384,41 @@ func (r *barChartRenderer) Refresh() {
 
 func (r *barChartRenderer) Destroy() {}
 
+func (c *barChart) clampScroll() {
+	if c.scroll == nil {
+		return
+	}
+	totalH := float32(2*chartPadY + len(c.data.rows)*chartRowH)
+	viewH := c.scroll.Size().Height
+	maxOff := max(totalH-viewH, 0)
+	if c.scroll.Offset.Y > maxOff {
+		c.scroll.Offset.Y = maxOff
+	}
+	if c.scroll.Offset.Y < 0 {
+		c.scroll.Offset.Y = 0
+	}
+}
+
 // ensureVisible scrolls row i into view.
 func (c *barChart) ensureVisible(i int) {
 	if c.scroll == nil || i < 0 {
 		return
 	}
+	view := c.scroll.Size().Height
+	if view <= 0 {
+		return
+	}
 	top := float32(chartPadY + i*chartRowH)
 	bottom := top + chartRowH
-	view := c.scroll.Size().Height
 	switch off := c.scroll.Offset.Y; {
 	case top < off:
 		c.scroll.ScrollToOffset(fyne.NewPos(0, max(top-chartPadY, 0)))
 	case bottom > off+view:
 		c.scroll.ScrollToOffset(fyne.NewPos(0, bottom-view+chartPadY))
+	default:
+		return
 	}
+	c.body.syncViewport()
 }
 
 // chartAxis draws the column headings and the scale's tick labels, with
@@ -494,11 +527,12 @@ func (r *chartAxisRenderer) Destroy() {}
 // chartBody draws the rows. It is the pointer and keyboard target.
 type chartBody struct {
 	widget.BaseWidget
-	chart   *barChart
-	hover   int // row under the pointer, or -1
-	sel     int // selected row, or -1
-	focused bool
-	rend    *chartBodyRenderer
+	chart            *barChart
+	hover            int // row under the pointer, or -1
+	sel              int // selected row, or -1
+	focused          bool
+	wantGen, doneGen uint64
+	rend             *chartBodyRenderer
 }
 
 var (
@@ -594,13 +628,49 @@ func (b *chartBody) setSelected(i int) {
 	b.chart.ensureVisible(i)
 }
 
-// refreshRow restyles row i for hover and selection.
-func (b *chartBody) refreshRow(i int) {
-	if b.rend == nil || i < 0 || i >= len(b.rend.rows) || i >= len(b.chart.data.rows) {
+// syncViewport re-lays out the body when scrolling or resizing moves the
+// visible viewport outside the currently laid-out rows or baseline dashes.
+func (b *chartBody) syncViewport() {
+	r := b.rend
+	if r == nil || b.chart.scroll == nil {
 		return
 	}
-	b.rend.styleRow(i)
-	o := b.rend.rows[i]
+	n := len(b.chart.data.rows)
+	if n == 0 {
+		if len(r.objects) > 0 {
+			b.Refresh()
+		}
+		return
+	}
+	visFirst, visLast := r.visibleRows(n, 0)
+	if visFirst < r.first || visLast > r.last {
+		b.Refresh()
+		return
+	}
+	wantFirst, wantLast := r.visibleRows(n, chartOverscan)
+	if (r.last-r.first)-(wantLast-wantFirst) > 2*chartOverscan {
+		b.Refresh()
+		return
+	}
+	if b.chart.data.hasBaseline() {
+		dFirst, dLast := r.visibleDashes(b.Size().Height, 0)
+		if dFirst < r.dashFirst || dLast > r.dashLast {
+			b.Refresh()
+			return
+		}
+	}
+}
+
+// refreshRow restyles row i for hover and selection.
+func (b *chartBody) refreshRow(i int) {
+	if b.rend == nil || i < 0 || i >= len(b.chart.data.rows) {
+		return
+	}
+	o := b.rend.rowObj(i)
+	if o == nil {
+		return
+	}
+	b.rend.styleRow(i, o)
 	o.bg.Refresh()
 	o.spans[0].Refresh()
 	o.spans[1].Refresh()
@@ -717,13 +787,70 @@ func (o *rowObjects) appendFront(dst []fyne.CanvasObject) []fyne.CanvasObject {
 }
 
 type chartBodyRenderer struct {
-	b       *chartBody
-	geom    chartGeom
-	grid    []*canvas.Line
-	base    *canvas.Line
-	rows    []*rowObjects
-	dashes  []*canvas.Rectangle // the line at the user's own resolver
-	objects []fyne.CanvasObject
+	b                   *chartBody
+	geom                chartGeom
+	grid                []*canvas.Line
+	base                *canvas.Line
+	rows                []*rowObjects
+	first, last         int                 // half-open data row range currently in rows
+	dashes              []*canvas.Rectangle // the line at the user's own resolver
+	dashFirst, dashLast int                 // half-open dash index range currently in dashes
+	objects             []fyne.CanvasObject
+}
+
+// rowObj returns the drawing objects for data row i if it is within the
+// currently laid-out range, or nil otherwise.
+func (r *chartBodyRenderer) rowObj(i int) *rowObjects {
+	if i < r.first || i >= r.last {
+		return nil
+	}
+	return r.rows[i-r.first]
+}
+
+// visibleRows returns the half-open range [first, last) of rows intersecting
+// the scroll viewport, padded by overscan rows on each side. When rendered
+// whole (for PNG export, with scroll == nil), it returns [0, n).
+func (r *chartBodyRenderer) visibleRows(n, overscan int) (first, last int) {
+	if n <= 0 {
+		return 0, 0
+	}
+	s := r.b.chart.scroll
+	if s == nil {
+		return 0, n
+	}
+	viewH := s.Size().Height
+	if viewH <= 0 {
+		return 0, 0
+	}
+	off := s.Offset.Y
+	first = int(math.Floor(float64((off-chartPadY)/chartRowH))) - overscan
+	last = int(math.Ceil(float64((off+viewH-chartPadY)/chartRowH))) + overscan
+	first = clampInt(first, 0, n)
+	last = clampInt(last, first, n)
+	return first, last
+}
+
+// visibleDashes returns the half-open index range [first, last) of baseline
+// dashes intersecting the scroll viewport, padded by overscanPx on each side.
+func (r *chartBodyRenderer) visibleDashes(height, overscanPx float32) (first, last int) {
+	if height <= 0 {
+		return 0, 0
+	}
+	step := float64(dashLen + dashGap)
+	total := int(math.Ceil(float64(height) / step))
+	s := r.b.chart.scroll
+	if s == nil {
+		return 0, total
+	}
+	viewH := s.Size().Height
+	if viewH <= 0 {
+		return 0, 0
+	}
+	lo := max(float64(s.Offset.Y-overscanPx), 0)
+	hi := min(float64(s.Offset.Y+viewH+overscanPx), float64(height))
+	first = clampInt(int(math.Floor(lo/step)), 0, total)
+	last = clampInt(int(math.Ceil(hi/step)), first, total)
+	return first, last
 }
 
 // chartKeepDashes is how many dashes are kept for reuse, at least: enough
@@ -785,16 +912,21 @@ func newRowInk(th fyne.Theme) rowInk {
 }
 
 func (r *chartBodyRenderer) Layout(size fyne.Size) {
+	r.b.doneGen = r.b.wantGen
 	d := &r.b.chart.data
-	// Far fewer rows than once drawn, as after a long imported list is
-	// removed or filtered away, lets the spare ones go.
-	r.rows = reuse(r.rows, len(d.rows), chartKeepRows, newRowObjects)
 	g := newGeom(size.Width, d.scale())
 	r.geom = g
 	th := r.b.Theme()
 	clear(r.objects) // so what is no longer drawn is not kept
 	r.objects = r.objects[:0]
-	if len(d.rows) == 0 {
+	first, last := r.visibleRows(len(d.rows), chartOverscan)
+	r.first, r.last = first, last
+	vis := last - first
+	// Far fewer rows than once drawn, as after a long imported list is
+	// removed or filtered away, lets the spare ones go.
+	r.rows = reuse(r.rows, vis, chartKeepRows, newRowObjects)
+	if vis == 0 {
+		r.dashFirst, r.dashLast = 0, 0
 		r.dashes = reuse(r.dashes, 0, chartKeepDashes, newRect)
 		return
 	}
@@ -818,13 +950,14 @@ func (r *chartBodyRenderer) Layout(size fyne.Size) {
 	// The rows' backgrounds and rules, then the line at the user's own
 	// resolver over them, then the rows' marks and text.
 	p := newRowInk(th)
-	for i := range d.rows {
-		r.layoutRow(i, size, &g, &p)
-		r.objects = append(r.objects, r.rows[i].bg, r.rows[i].rule)
+	for i := first; i < last; i++ {
+		o := r.rows[i-first]
+		r.layoutRow(i, o, size, &g, &p)
+		r.objects = append(r.objects, o.bg, o.rule)
 	}
 	r.layoutBaseline(size.Height, &g)
-	for i := range d.rows {
-		r.objects = r.rows[i].appendFront(r.objects)
+	for i := first; i < last; i++ {
+		r.objects = r.rows[i-first].appendFront(r.objects)
 	}
 }
 
@@ -832,14 +965,16 @@ func (r *chartBodyRenderer) Layout(size fyne.Size) {
 // resolver's mean, if it has one on the scale.
 func (r *chartBodyRenderer) layoutBaseline(height float32, g *chartGeom) {
 	x, ok := r.b.chart.data.baselineX(g)
-	n := 0
+	first, last := 0, 0
 	if ok && height > 0 {
-		n = int(math.Ceil(float64(height / (dashLen + dashGap))))
+		first, last = r.visibleDashes(height, chartOverscan*chartRowH)
 	}
+	r.dashFirst, r.dashLast = first, last
+	n := last - first
 	r.dashes = reuse(r.dashes, n, chartKeepDashes, newRect)
 	ink := withAlpha(themeColor(r.b.Theme(), theme.ColorNamePrimary), 0x68)
-	for i, dash := range r.dashes[:n] {
-		y := float32(i * (dashLen + dashGap))
+	for j, dash := range r.dashes[:n] {
+		y := float32((first + j) * (dashLen + dashGap))
 		dash.FillColor = ink
 		dash.Move(fyne.NewPos(x, y))
 		dash.Resize(fyne.NewSize(1, min(dashLen, height-y)))
@@ -847,11 +982,10 @@ func (r *chartBodyRenderer) layoutBaseline(height float32, g *chartGeom) {
 	}
 }
 
-func (r *chartBodyRenderer) layoutRow(i int, size fyne.Size, g *chartGeom, p *rowInk) {
+func (r *chartBodyRenderer) layoutRow(i int, o *rowObjects, size fyne.Size, g *chartGeom, p *rowInk) {
 	d := &r.b.chart.data
 	th := r.b.Theme()
 	row := &d.rows[i]
-	o := r.rows[i]
 	y0 := float32(chartPadY + i*chartRowH)
 	cy := y0 + chartRowH/2
 
@@ -929,7 +1063,7 @@ func (r *chartBodyRenderer) layoutRow(i int, size fyne.Size, g *chartGeom, p *ro
 	o.delta.Move(fyne.NewPos(g.valueX1-chartValueW, sub))
 	o.delta.Resize(fyne.NewSize(chartValueW, p.addrH))
 
-	r.styleRow(i)
+	r.styleRow(i, o)
 }
 
 // styleMark styles m as kind k's mark in the chart of every kind, in
@@ -1151,9 +1285,8 @@ func layoutDistribution(o *rowObjects, t *stats.Summary, series color.Color, cy 
 // user's own resolver's, or none; its color-blended spans, which strengthen
 // with the selection or the pointer; and the hollow of its ring, which
 // shows the background, so that the span does not run through the ring.
-func (r *chartBodyRenderer) styleRow(i int) {
+func (r *chartBodyRenderer) styleRow(i int, o *rowObjects) {
 	th := r.b.Theme()
-	o := r.rows[i]
 	var bg color.Color = color.Transparent
 	spanA := uint8(0x70)
 	o.bg.StrokeWidth = 0

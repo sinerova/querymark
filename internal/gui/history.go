@@ -49,7 +49,7 @@ type historyView struct {
 	entries  []history.Entry
 	labels   []string          // unique dropdown labels aligned with entries
 	best     map[string]string // runs' fastest resolver and time, by path, as read
-	list     *widget.List
+	list     *rowList
 	selected int
 	loaded   string // the path of the run on show in Benchmark, if saved
 	running  bool
@@ -65,7 +65,7 @@ type historyView struct {
 	lastB      string
 	summary    *secondaryText
 	deltas     []analysis.Delta
-	table      *widget.List
+	table      *rowList
 	docCache   map[string]*report.Document
 
 	// The fastest resolvers are read off the UI goroutine, by a reader for
@@ -97,17 +97,12 @@ func newHistoryView(u *ui) *historyView {
 		kpiRow(h.saved, h.matched, h.changed))
 
 	// The saved runs, with their actions docked below.
-	h.list = widget.NewList(
+	h.list = newRowList(
+		runRowH,
 		func() int { return len(h.entries) },
 		func() fyne.CanvasObject { return newRunItem(h) },
-		func(id widget.ListItemID, o fyne.CanvasObject) { o.(*runItem).show(id) },
+		func(id int, o fyne.CanvasObject) { o.(*runItem).show(id) },
 	)
-	h.list.HideSeparators = true
-	h.list.OnSelected = func(id widget.ListItemID) {
-		// The keyboard selects through the list; draw it as a click.
-		h.list.Unselect(id)
-		h.selectRun(id)
-	}
 	h.empty = caption("No saved runs yet. Every finished run is saved here automatically.")
 	h.empty.seg.Style.Alignment = fyne.TextAlignCenter
 	h.open = newButton("Load run", iconFolder, btnPrimary, h.openSelected)
@@ -116,7 +111,7 @@ func newHistoryView(u *ui) *historyView {
 	h.remove.Disable()
 	actions := flushVBox(newHairline(false), padded(10, 10, 12, 12, hbox(6, h.open, h.remove)))
 	runs := onFill(colorRail, newFlushBorder(nil, actions, nil, nil,
-		container.NewThemeOverride(h.list, tightTheme{}),
+		h.list,
 		container.New(layout.NewCustomPaddedLayout(24, 0, 20, 20), container.NewVBox(h.empty))))
 
 	// The comparison: two pickers and the verdict over the table.
@@ -138,15 +133,15 @@ func newHistoryView(u *ui) *historyView {
 		columnHead("Resolver", fyne.TextAlignLeading), columnHead("Protocol", fyne.TextAlignLeading),
 		columnHead("Run A ms", trailing), columnHead("Run B ms", trailing), columnHead("Change ms", trailing),
 		padded(0, 0, verdictInset, 0, columnHead("Verdict", fyne.TextAlignLeading))))
-	h.table = widget.NewList(
+	h.table = newRowList(
+		deltaRowH,
 		func() int { return len(h.deltas) },
 		func() fyne.CanvasObject { return newDeltaItem(h) },
-		func(id widget.ListItemID, o fyne.CanvasObject) { o.(*deltaItem).show(id) },
+		func(id int, o fyne.CanvasObject) { o.(*deltaItem).show(id) },
 	)
-	h.table.HideSeparators = true
 	compare := onFill(colorSurface, newFlushBorder(
 		flushVBox(pickerBar, verdict, newHairline(false), headings, newHairline(false)),
-		nil, nil, nil, container.NewThemeOverride(h.table, tightTheme{})))
+		nil, nil, nil, h.table))
 
 	h.root = newFlushBorder(h.strip, nil, nil, nil,
 		container.New(splitLayout{frac: historySplit, min: runListMinW}, runs, newHairline(true), compare))

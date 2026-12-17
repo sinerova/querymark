@@ -5,7 +5,6 @@ import (
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/canvas"
-	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/driver/desktop"
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
@@ -369,44 +368,52 @@ func (r *uiButtonRenderer) Refresh() {
 	canvas.Refresh(r.b)
 }
 
-// bareTheme is the app's theme without the chrome of Fyne's own inputs:
-// no border, no background and a slimmer inner padding, so that an Entry
-// or a Select sits inside a frame Querymark draws, matching its other
-// controls. The frame shows the focus and the disabled state, so a Select
-// does not fill itself for either. It defers to the app's theme on every
-// call, so it follows changes of appearance.
-type bareTheme struct{}
-
-func (bareTheme) app() fyne.Theme { return fyne.CurrentApp().Settings().Theme() }
-
-func (t bareTheme) Color(n fyne.ThemeColorName, v fyne.ThemeVariant) color.Color {
-	switch n {
-	case theme.ColorNameInputBackground, theme.ColorNameFocus, theme.ColorNameDisabledButton:
-		return color.Transparent
-	}
-	return t.app().Color(n, v)
-}
-
-func (t bareTheme) Font(s fyne.TextStyle) fyne.Resource     { return t.app().Font(s) }
-func (t bareTheme) Icon(n fyne.ThemeIconName) fyne.Resource { return t.app().Icon(n) }
-func (t bareTheme) Size(n fyne.ThemeSizeName) float32 {
-	switch n {
-	case theme.SizeNameInputBorder:
-		return 0
-	case theme.SizeNameInnerPadding:
-		return 4 // so that a line of Geist and its padding fit inside the frame
-	case theme.SizeNameInputRadius:
-		// Inset by the frame's 1px edge, a Select's hover follows its curve.
-		return controlRadius - 1
-	}
-	return t.app().Size(n)
-}
-
-// inputEntry is the Entry inside a uiInput, which reports its focus so
-// the frame can show it.
+// inputEntry is the Entry inside a uiInput: it strips Fyne's own box
+// and border chrome so uiInput can draw the frame shared by every
+// control, without needing a container.ThemeOverride (which would
+// duplicate Fyne's font caches).
 type inputEntry struct {
 	widget.Entry
 	onFocus func(bool)
+}
+
+func (e *inputEntry) CreateRenderer() fyne.WidgetRenderer {
+	r := &bareEntryRenderer{WidgetRenderer: e.Entry.CreateRenderer()}
+	r.strip()
+	return r
+}
+
+// bareEntryRenderer wraps widget.Entry's renderer and hides its box and
+// border rectangles so the surrounding uiInput frame is the only chrome.
+type bareEntryRenderer struct {
+	fyne.WidgetRenderer
+}
+
+func (r *bareEntryRenderer) strip() {
+	objs := r.Objects()
+	if len(objs) < 2 {
+		return
+	}
+	if box, ok := objs[0].(*canvas.Rectangle); ok {
+		box.FillColor = color.Transparent
+		box.Hide()
+	}
+	if border, ok := objs[1].(*canvas.Rectangle); ok {
+		border.FillColor = color.Transparent
+		border.StrokeColor = color.Transparent
+		border.StrokeWidth = 0
+		border.Hide()
+	}
+}
+
+func (r *bareEntryRenderer) Layout(size fyne.Size) {
+	r.WidgetRenderer.Layout(size)
+	r.strip()
+}
+
+func (r *bareEntryRenderer) Refresh() {
+	r.WidgetRenderer.Refresh()
+	r.strip()
 }
 
 func (e *inputEntry) FocusGained() {
@@ -449,7 +456,6 @@ const (
 type uiInput struct {
 	widget.BaseWidget
 	entry *inputEntry
-	inner *container.ThemeOverride
 	icon  *icon
 	clear *uiButton
 
@@ -484,7 +490,6 @@ func newInput(placeholder string, ic *icon) *uiInput {
 		}
 	}
 	in.entry = e
-	in.inner = container.NewThemeOverride(e, bareTheme{})
 	in.clear = newIconButton(iconClose, func() {
 		in.SetText("")
 		requestFocus(in.entry)
@@ -574,7 +579,7 @@ func (r *uiInputRenderer) style() {
 }
 
 func (r *uiInputRenderer) MinSize() fyne.Size {
-	w := r.in.inner.MinSize().Width + 2*inputPadX
+	w := r.in.entry.MinSize().Width + 2*inputPadX
 	if r.in.icon != nil {
 		w += iconSize + 4
 	}
@@ -601,15 +606,18 @@ func (r *uiInputRenderer) Layout(size fyne.Size) {
 		in.clear.Move(fyne.NewPos(right, cy-clearSize/2))
 		in.clear.Resize(fyne.NewSquareSize(clearSize))
 	}
-	// The Entry at its own height, centered, so that its text is centered
-	// as a Select's is.
-	ih := max(min(in.inner.MinSize().Height, h-2), 0)
-	in.inner.Move(fyne.NewPos(x, top+(h-ih)/2))
-	in.inner.Resize(fyne.NewSize(max(right-x, 0), ih))
+	// The Entry at its own single-line height, centered inside the frame,
+	// so Geist text is vertically centered without clipping.
+	ih := float32(0)
+	if h > 0 {
+		ih = in.entry.MinSize().Height
+	}
+	in.entry.Move(fyne.NewPos(x, top+(h-ih)/2))
+	in.entry.Resize(fyne.NewSize(max(right-x, 0), ih))
 }
 
 func (r *uiInputRenderer) Objects() []fyne.CanvasObject {
-	return []fyne.CanvasObject{r.bg, r.img, r.in.inner, r.in.clear}
+	return []fyne.CanvasObject{r.bg, r.img, r.in.entry, r.in.clear}
 }
 func (r *uiInputRenderer) Destroy() {}
 func (r *uiInputRenderer) Refresh() {
@@ -625,10 +633,14 @@ func (r *uiInputRenderer) Refresh() {
 // Lay out the frame, not the Select.
 type uiSelect struct {
 	widget.Select
-	frame *selectFrame
+	frame   *selectFrame
+	hovered bool
 }
 
-var _ fyne.Disableable = (*uiSelect)(nil)
+var (
+	_ fyne.Disableable  = (*uiSelect)(nil)
+	_ desktop.Hoverable = (*uiSelect)(nil)
+)
 
 // newSelect is a drop-down of options, calling onChanged with the option
 // chosen.
@@ -638,6 +650,22 @@ func newSelect(options []string, onChanged func(string)) *uiSelect {
 	s.ExtendBaseWidget(s)
 	s.frame = newSelectFrame(s)
 	return s
+}
+
+func (s *uiSelect) CreateRenderer() fyne.WidgetRenderer {
+	r := &bareSelectRenderer{WidgetRenderer: s.Select.CreateRenderer(), sel: s}
+	r.strip()
+	return r
+}
+
+func (s *uiSelect) MouseIn(e *desktop.MouseEvent) {
+	s.hovered = true
+	s.Select.MouseIn(e)
+}
+
+func (s *uiSelect) MouseOut() {
+	s.hovered = false
+	s.Select.MouseOut()
 }
 
 func (s *uiSelect) FocusGained() {
@@ -653,8 +681,47 @@ func (s *uiSelect) FocusLost() {
 // Disable disables the drop-down, which gives up the focus, so that keys
 // stop going to a control that shows none.
 func (s *uiSelect) Disable() {
+	s.hovered = false
 	s.Select.Disable()
 	unfocus(s)
+}
+
+// bareSelectRenderer wraps widget.Select's renderer so it draws no
+// background of its own except a subtle hover fill, letting selectFrame
+// draw the border, focus ring and disabled fill without a ThemeOverride.
+type bareSelectRenderer struct {
+	fyne.WidgetRenderer
+	sel *uiSelect
+}
+
+func (r *bareSelectRenderer) strip() {
+	objs := r.Objects()
+	if len(objs) == 0 {
+		return
+	}
+	if bg, ok := objs[0].(*canvas.Rectangle); ok {
+		bg.CornerRadius = controlRadius - 1
+		if r.sel.hovered && !r.sel.Disabled() && (r.sel.frame == nil || !r.sel.frame.focused) {
+			bg.FillColor = themeColor(r.sel.Theme(), theme.ColorNameHover)
+		} else {
+			bg.FillColor = color.Transparent
+		}
+	}
+}
+
+func (r *bareSelectRenderer) MinSize() fyne.Size {
+	m := r.WidgetRenderer.MinSize()
+	return fyne.NewSize(m.Width, controlH-2)
+}
+
+func (r *bareSelectRenderer) Layout(size fyne.Size) {
+	r.WidgetRenderer.Layout(size)
+	r.strip()
+}
+
+func (r *bareSelectRenderer) Refresh() {
+	r.WidgetRenderer.Refresh()
+	r.strip()
 }
 
 // Refresh redraws the Select and its frame. Enable and Disable refresh
@@ -683,12 +750,11 @@ func (s *uiSelect) TypedKey(e *fyne.KeyEvent) {
 type selectFrame struct {
 	widget.BaseWidget
 	sel     *uiSelect
-	inner   *container.ThemeOverride
 	focused bool
 }
 
 func newSelectFrame(sel *uiSelect) *selectFrame {
-	f := &selectFrame{sel: sel, inner: container.NewThemeOverride(sel, bareTheme{})}
+	f := &selectFrame{sel: sel}
 	f.ExtendBaseWidget(f)
 	return f
 }
@@ -725,7 +791,7 @@ func (r *selectFrameRenderer) style() {
 }
 
 func (r *selectFrameRenderer) MinSize() fyne.Size {
-	return fyne.NewSize(r.f.inner.MinSize().Width+2, controlH)
+	return fyne.NewSize(r.f.sel.MinSize().Width+2, controlH)
 }
 
 func (r *selectFrameRenderer) Layout(size fyne.Size) {
@@ -733,12 +799,12 @@ func (r *selectFrameRenderer) Layout(size fyne.Size) {
 	top := (size.Height - h) / 2
 	r.bg.Move(fyne.NewPos(0, top))
 	r.bg.Resize(fyne.NewSize(size.Width, h))
-	r.f.inner.Move(fyne.NewPos(1, top+1))
-	r.f.inner.Resize(fyne.NewSize(max(size.Width-2, 0), max(h-2, 0)))
+	r.f.sel.Move(fyne.NewPos(1, top+1))
+	r.f.sel.Resize(fyne.NewSize(max(size.Width-2, 0), max(h-2, 0)))
 }
 
 func (r *selectFrameRenderer) Objects() []fyne.CanvasObject {
-	return []fyne.CanvasObject{r.bg, r.f.inner}
+	return []fyne.CanvasObject{r.bg, r.f.sel}
 }
 func (r *selectFrameRenderer) Destroy() {}
 func (r *selectFrameRenderer) Refresh() {

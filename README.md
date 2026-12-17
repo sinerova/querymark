@@ -217,8 +217,8 @@ GOOS=linux GOARCH=arm64 go build ./cmd/querymark-cli    # cross-compiling
 | Fedora | `sudo dnf install gcc libXcursor-devel libXrandr-devel mesa-libGL-devel libXi-devel libXinerama-devel libXxf86vm-devel libxkbcommon-devel wayland-devel` |
 
 ```sh
-go build ./cmd/querymark                                # then run ./querymark
-go build -ldflags -H=windowsgui ./cmd/querymark         # on Windows, without a console window
+go build -tags no_emoji ./cmd/querymark                                # then run ./querymark
+go build -tags no_emoji -ldflags -H=windowsgui ./cmd/querymark         # on Windows, without a console window
 ```
 
 To make an installable package with its icon (a Windows .exe, a macOS .app, a Linux tarball), use [`fyne package`](https://docs.fyne.io/started/packaging/) in `cmd/querymark`.
