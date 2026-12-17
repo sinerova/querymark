@@ -263,9 +263,6 @@ func inspectorMeta(row *resolverRow, measured int) string {
 // setMode selects index i of kindModes (0 = All, 1..3 = single kind).
 func (in *resolverInspector) setMode(i int) { in.kinds.Select(i) }
 
-// setKind shows the samples of lookup kind k.
-func (in *resolverInspector) setKind(k bench.Kind) { in.kinds.Select(int(k) + 1) }
-
 func (in *resolverInspector) refreshSamples() {
 	if in.row == nil {
 		return
