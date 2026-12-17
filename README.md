@@ -16,7 +16,7 @@ An open-source DNS resolver benchmark for Windows, Linux and macOS, with a deskt
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshot-dark.png">
-  <img src="docs/screenshot-light.png" alt="The Querymark Results tab: headline tiles for your DNS, the fastest resolver, how many are faster and how many were measured, above a ranked bar chart of cached, uncached and .com lookup times for twelve resolvers" width="760">
+  <img src="docs/screenshot-light.png" alt="The Querymark Chart tab: verdict banner and headline metrics for your DNS, fastest resolver, saving and measured count, above a ranked dumbbell chart of cached, uncached and .com lookup times beside the live Resolver Inspector with RTT spline curves, full statistics and security checks" width="760">
 </picture>
 
 </div>

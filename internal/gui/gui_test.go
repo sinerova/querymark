@@ -1441,7 +1441,14 @@ func TestScreenshots(t *testing.T) {
 			a = iconApp{a, fyne.NewStaticResource("Icon.png", icon)}
 		}
 		a.Preferences().SetString(prefTheme, string(mode))
-		u := newUI(a, "1.0.0", sys, nil)
+		u := newUI(a, "1.1.0", sys, nil)
+		if raw := os.Getenv("QUERYMARK_SCREENSHOT_SCALE"); raw != "" {
+			if sc, err := strconv.ParseFloat(raw, 32); err == nil && sc > 0 {
+				if wc, ok := u.win.Canvas().(interface{ SetScale(float32) }); ok {
+					wc.SetScale(float32(sc))
+				}
+			}
+		}
 		u.win.Resize(fyne.NewSize(1280, 820))
 		return u
 	}
