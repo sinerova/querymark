@@ -5,6 +5,7 @@ import (
 	"image"
 	"image/color"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -478,8 +479,17 @@ func newSparkline() *sparkline {
 	return s
 }
 
+// equal reports whether s and o plot the same.
+func (s sparkSeries) equal(o sparkSeries) bool {
+	return s.median == o.median && s.p95 == o.p95 && s.color == o.color && slices.Equal(s.samples, o.samples)
+}
+
 // set plots series, whose sample slices the sparkline keeps read-only.
+// Live updates often bring the same samples again; those draw nothing.
 func (s *sparkline) set(series []sparkSeries) {
+	if slices.EqualFunc(s.series, series, sparkSeries.equal) {
+		return
+	}
 	s.series = series
 	s.rev++
 	s.Refresh()
@@ -714,8 +724,7 @@ func renderSparkImage(buf *image.NRGBA, series []sparkSeries, lo, hi float64, th
 				if t >= 1 {
 					break
 				}
-				a := topAlpha * math.Pow(1-t, 1.65)
-				blendPixel(buf, x, py, col, a)
+				blendPixel(buf, x, py, col, topAlpha*washFalloff(t))
 			}
 		}
 
@@ -908,31 +917,38 @@ func drawGlowDot(buf *image.NRGBA, cx, cy float64, col, bg color.NRGBA, dark boo
 	}
 }
 
+// washLUT is the gradient wash's opacity curve in 256 steps, so the raster
+// need not call math.Pow for every pixel under the waves.
+var washLUT = func() (lut [256]float64) {
+	for i := range lut {
+		lut[i] = math.Pow(1-float64(i)/255, 1.65)
+	}
+	return lut
+}()
+
+// washFalloff is the wash's opacity at depth t in [0, 1] below the wave,
+// relative to its top: (1-t)^1.65, to within 0.0033.
+func washFalloff(t float64) float64 { return washLUT[int(t*255+0.5)] }
+
 // blendPixel composites col at opacity alpha over buf[x,y] using Porter-Duff SrcOver.
 func blendPixel(buf *image.NRGBA, x, y int, c color.NRGBA, alpha float64) {
-	if alpha <= 0 || x < 0 || y < 0 || x >= buf.Rect.Dx() || y >= buf.Rect.Dy() {
+	if alpha <= 0 || c.A == 0 || x < 0 || y < 0 || x >= buf.Rect.Dx() || y >= buf.Rect.Dy() {
 		return
 	}
 	sa := min(alpha, 1) * float64(c.A) / 255
-	if sa <= 0 {
+	i := buf.PixOffset(x, y)
+	p := buf.Pix[i : i+4 : i+4]
+	if p[3] == 0 {
+		p[0], p[1], p[2], p[3] = c.R, c.G, c.B, uint8(sa*255+0.5)
 		return
 	}
-	off := buf.PixOffset(x, y)
-	da := float64(buf.Pix[off+3]) / 255
-	oa := sa + da*(1-sa)
-	if oa <= 0 {
-		return
-	}
-	if da == 0 {
-		buf.Pix[off] = c.R
-		buf.Pix[off+1] = c.G
-		buf.Pix[off+2] = c.B
-		buf.Pix[off+3] = uint8(min(oa*255+0.5, 255))
-		return
-	}
-	inv := 1 - sa
-	buf.Pix[off] = uint8(min((float64(c.R)*sa+float64(buf.Pix[off])*da*inv)/oa+0.5, 255))
-	buf.Pix[off+1] = uint8(min((float64(c.G)*sa+float64(buf.Pix[off+1])*da*inv)/oa+0.5, 255))
-	buf.Pix[off+2] = uint8(min((float64(c.B)*sa+float64(buf.Pix[off+2])*da*inv)/oa+0.5, 255))
-	buf.Pix[off+3] = uint8(min(oa*255+0.5, 255))
+	// The weights of source and destination sum to the result's opacity,
+	// so every channel stays within 0..255 without clamping.
+	db := float64(p[3]) / 255 * (1 - sa)
+	oa := sa + db
+	inv := 1 / oa
+	p[0] = uint8((float64(c.R)*sa+float64(p[0])*db)*inv + 0.5)
+	p[1] = uint8((float64(c.G)*sa+float64(p[1])*db)*inv + 0.5)
+	p[2] = uint8((float64(c.B)*sa+float64(p[2])*db)*inv + 0.5)
+	p[3] = uint8(oa*255 + 0.5)
 }

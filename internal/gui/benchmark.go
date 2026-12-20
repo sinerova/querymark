@@ -245,15 +245,35 @@ func (b *benchmarkView) setRunning(on bool) {
 	b.refreshStrip()
 }
 
+// setProgress shows how far the run has got, on the status and progress
+// lines. The key figures change only with the run on show.
 func (b *benchmarkView) setProgress(p progress) {
 	b.phase = p
 	b.progress.set(p.frac)
-	b.refreshStrip()
+	b.refreshStatus()
 }
 
 // refreshStrip brings the verdict strip up to date: the status line and
 // verdict, and the key figures of the run on show.
 func (b *benchmarkView) refreshStrip() {
+	b.refreshStatus()
+	v := b.v
+	// The status and verdict fit themselves to their space; only the
+	// figures can change the strip's layout. Lay it out again only then,
+	// as live runs update it many times a second.
+	figures := b.kpis.MinSize()
+	relayout := setVisible(b.kpis, v != nil)
+	if v != nil {
+		b.setKPIs(v)
+		relayout = relayout || b.kpis.MinSize() != figures
+	}
+	if relayout {
+		b.strip.Refresh()
+	}
+}
+
+// refreshStatus brings the strip's status line and verdict up to date.
+func (b *benchmarkView) refreshStatus() {
 	v := b.v
 	t := toneNeutral
 	var status, verdict string
@@ -270,18 +290,6 @@ func (b *benchmarkView) refreshStrip() {
 	b.dot.setFill(t.color())
 	b.eyebrow.SetText(status)
 	b.headline.SetText(verdict)
-	// The status and verdict fit themselves to their space; only the
-	// figures can change the strip's layout. Lay it out again only then,
-	// as live runs update it many times a second.
-	figures := b.kpis.MinSize()
-	relayout := setVisible(b.kpis, v != nil)
-	if v != nil {
-		b.setKPIs(v)
-		relayout = relayout || b.kpis.MinSize() != figures
-	}
-	if relayout {
-		b.strip.Refresh()
-	}
 }
 
 // liveHeadline is the verdict line while a run is in progress: what is

@@ -1906,6 +1906,154 @@ func TestSparkline(t *testing.T) {
 	}
 }
 
+// sparkFixture is the three lookup kinds' samples as the inspector plots
+// them in All mode, with a few tail spikes.
+func sparkFixture() []sparkSeries {
+	rng := rand.New(rand.NewPCG(1, 2))
+	series := func(base, spread, median, p95 float64, c fyne.ThemeColorName) sparkSeries {
+		samples := make([]float64, 50)
+		for i := range samples {
+			samples[i] = base + rng.Float64()*spread
+		}
+		samples[7], samples[30] = base+spread*2.6, base+spread*2.1
+		return sparkSeries{samples: samples, median: median, p95: p95, color: c}
+	}
+	return []sparkSeries{
+		series(82, 16, 90, 108, colorSeriesDotCom),
+		series(48, 12, 54, 72, colorSeriesUncached),
+		series(15, 5, 17.5, 22, colorSeriesCached),
+	}
+}
+
+// BenchmarkRenderSparkImage times one raster of the inspector's sparkline
+// at its usual size, which live runs redraw up to four times a second.
+func BenchmarkRenderSparkImage(b *testing.B) {
+	test.NewTempApp(b).Settings().SetTheme(newTheme(ModeDark))
+	th := fyne.CurrentApp().Settings().Theme()
+	all := sparkFixture()
+	for _, c := range []struct {
+		name   string
+		series []sparkSeries
+	}{{"all", all}, {"one", all[1:2]}} {
+		b.Run(c.name, func(b *testing.B) {
+			lo, hi := math.Inf(1), math.Inf(-1)
+			for _, s := range c.series {
+				lo, hi = min(lo, slices.Min(s.samples)), max(hi, slices.Max(s.samples))
+			}
+			buf := image.NewNRGBA(image.Rect(0, 0, 496, 144)) // 248×72 at 2x
+			for b.Loop() {
+				clear(buf.Pix)
+				renderSparkImage(buf, c.series, lo, hi, th, true)
+			}
+		})
+	}
+}
+
+// TestSparklineUnchanged checks that the samples on show, set again as
+// every live update does, are not drawn again, and that any change is.
+func TestSparklineUnchanged(t *testing.T) {
+	test.NewTempApp(t).Settings().SetTheme(newTheme(ModeDark))
+	s := newSparkline()
+	w := test.NewTempWindow(t, s)
+	w.Resize(fyne.NewSize(288, sparkH))
+	r := test.WidgetRenderer(s).(*sparklineRenderer)
+
+	s.set(nil)
+	if s.rev != 0 {
+		t.Errorf("no samples again: revision %d", s.rev)
+	}
+	shown := sparkFixture()
+	s.set(shown)
+	rev, key := s.rev, r.key
+	if key.rev != rev {
+		t.Fatalf("raster at revision %d, want %d", key.rev, rev)
+	}
+	// Each snapshot brings the same figures in slices of its own.
+	same := slices.Clone(shown)
+	for i := range same {
+		same[i].samples = slices.Clone(same[i].samples)
+	}
+	s.set(same)
+	if s.rev != rev || r.key != key {
+		t.Errorf("the same samples again drew revision %d", s.rev)
+	}
+
+	for name, change := range map[string]func(*sparkSeries){
+		"a new sample":   func(ser *sparkSeries) { ser.samples = append(slices.Clone(ser.samples), 19) },
+		"a sample":       func(ser *sparkSeries) { ser.samples = slices.Clone(ser.samples); ser.samples[3]++ },
+		"the median":     func(ser *sparkSeries) { ser.median++ },
+		"the p95":        func(ser *sparkSeries) { ser.p95++ },
+		"the kind shown": func(ser *sparkSeries) { ser.color = colorSeriesDotCom },
+	} {
+		next := slices.Clone(shown)
+		change(&next[2])
+		s.set(next)
+		if s.rev == rev || r.key.rev != s.rev {
+			t.Errorf("a change to %s was not drawn", name)
+		}
+		s.set(shown)
+		rev = s.rev
+	}
+	s.set(shown[:2])
+	if s.rev == rev {
+		t.Error("dropping a kind was not drawn")
+	}
+}
+
+// TestWashFalloff checks the wash's table against the curve it stands for.
+func TestWashFalloff(t *testing.T) {
+	for i := range 1000 {
+		x := float64(i) / 1000
+		if got, want := washFalloff(x), math.Pow(1-x, 1.65); math.Abs(got-want) > 0.0033 {
+			t.Errorf("washFalloff(%v) = %v, want %v", x, got, want)
+		}
+	}
+	if washFalloff(0) != 1 {
+		t.Errorf("washFalloff(0) = %v", washFalloff(0))
+	}
+}
+
+// TestBlendPixel checks that blendPixel is Porter-Duff SrcOver of
+// unpremultiplied colors, rounded to the nearest level.
+func TestBlendPixel(t *testing.T) {
+	buf := image.NewNRGBA(image.Rect(0, 0, 2, 1))
+	for _, dst := range []color.NRGBA{{}, {200, 40, 10, 1}, {12, 34, 56, 37}, {90, 200, 250, 128}, {255, 255, 255, 254}, {3, 2, 1, 255}} {
+		for _, src := range []color.NRGBA{{0, 0, 0, 0}, {255, 128, 0, 1}, {40, 180, 220, 128}, {250, 5, 99, 255}} {
+			for _, alpha := range []float64{-0.5, 0, 0.001, 0.08, 0.2, 0.5, 0.92, 1, 1.5} {
+				buf.SetNRGBA(0, 0, dst)
+				blendPixel(buf, 0, 0, src, alpha)
+				got := buf.NRGBAAt(0, 0)
+
+				want := [4]float64{float64(dst.R), float64(dst.G), float64(dst.B), float64(dst.A)}
+				sa := min(max(alpha, 0), 1) * float64(src.A) / 255
+				if sa > 0 {
+					da := float64(dst.A) / 255
+					oa := sa + da*(1-sa)
+					for i, c := range []uint8{src.R, src.G, src.B} {
+						want[i] = (float64(c)*sa + want[i]*da*(1-sa)) / oa
+					}
+					want[3] = oa * 255
+				}
+				for i, g := range []uint8{got.R, got.G, got.B, got.A} {
+					if math.Abs(float64(g)-want[i]) > 0.5+1e-9 {
+						t.Errorf("%v over %v at %v = %v, want %.2f", src, dst, alpha, got, want)
+						break
+					}
+				}
+			}
+		}
+	}
+
+	// Outside the buffer, nothing is drawn, and nothing panics.
+	before := slices.Clone(buf.Pix)
+	for _, p := range []image.Point{{-1, 0}, {2, 0}, {0, -1}, {0, 1}} {
+		blendPixel(buf, p.X, p.Y, color.NRGBA{255, 255, 255, 255}, 1)
+	}
+	if !bytes.Equal(buf.Pix, before) {
+		t.Errorf("drawing outside the buffer changed it: %v, was %v", buf.Pix, before)
+	}
+}
+
 func TestBaselineDeltaAndVerdict(t *testing.T) {
 	v := newView(sampleDoc(), false)
 	d, ok := v.deltaVsBaseline(v.row("1.1.1.1"))
@@ -3751,6 +3899,18 @@ func TestVerdictStrip(t *testing.T) {
 	if b.eyebrow.Text() != "Phase 3/3 · Measuring · 64% · ~14s left" || !strings.HasPrefix(b.headline.Text(), "Cloudflare leads at ") ||
 		b.dot.fill != theme.ColorNamePrimary || b.progress.frac != 0.64 {
 		t.Errorf("live: %q / %q, dot %s, progress %v", b.eyebrow.Text(), b.headline.Text(), b.dot.fill, b.progress.frac)
+	}
+	// Progress moves the status and progress lines; the figures wait for
+	// the next snapshot.
+	fastest := b.fastest.value
+	b.fastest.set("stale", "", colorTextMuted)
+	b.setProgress(progress{step: 3, label: "Measuring", detail: "65%", frac: 0.65})
+	if b.eyebrow.Text() != "Phase 3/3 · Measuring · 65%" || b.progress.frac != 0.65 || b.fastest.value != "stale" {
+		t.Errorf("progress: %q, progress %v, fastest %q", b.eyebrow.Text(), b.progress.frac, b.fastest.value)
+	}
+	b.set(newView(sampleDoc(), true))
+	if b.fastest.value != fastest {
+		t.Errorf("the next snapshot shows fastest %q, want %q", b.fastest.value, fastest)
 	}
 	b.setRunning(false)
 	if b.progress.frac >= 0 {
