@@ -2752,6 +2752,88 @@ func TestHistoryLoadedAndDeltas(t *testing.T) {
 	}
 }
 
+// TestHistoryCompareDeferred checks the comparison, which reads both runs
+// in full, waits until History is shown; that a finished run is compared
+// as it was saved, without reading it back; and that a reload on History
+// compares at once.
+func TestHistoryCompareDeferred(t *testing.T) {
+	isolate(t)
+	a := test.NewTempApp(t)
+	dir, err := history.Dir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	early, err := history.Save(dir, richDoc(true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	late, err := history.Save(dir, richDoc(false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	compared := func(pathA, pathB string) []analysis.Delta {
+		t.Helper()
+		docA, errA := history.Load(pathA)
+		docB, errB := history.Load(pathB)
+		if errA != nil || errB != nil {
+			t.Fatal(errA, errB)
+		}
+		return analysis.Compare(docA.Result, docB.Result)
+	}
+
+	// At start, only the run on show is read: the earlier run waits for
+	// History.
+	u := newUI(a, "test", nil, nil)
+	h := u.history
+	if _, read := h.docCache[early]; read || h.deltas != nil || !h.compareDirty {
+		t.Fatalf("at start: earlier run read %v, %d deltas, dirty %v", read, len(h.deltas), h.compareDirty)
+	}
+	u.showPage(pageHistory)
+	if want := compared(early, late); h.compareDirty || !slices.Equal(h.deltas, want) || len(want) == 0 {
+		t.Fatalf("on History: dirty %v, deltas %+v, want %+v", h.compareDirty, h.deltas, want)
+	}
+
+	// A run finishing with History hidden is not compared yet, and is kept
+	// as it was saved: it compares even once its file is gone.
+	u.showPage(pageChart)
+	doc := richDoc(false)
+	doc.Result.Started = doc.Result.Started.Add(time.Hour)
+	path, err := history.Save(dir, doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := compared(late, path)
+	u.finishRun(doc, path, nil, nil)
+	if !h.compareDirty || h.docCache[path] != doc || h.loaded != path || len(h.entries) != 3 {
+		t.Fatalf("after the run: dirty %v, cached %v, loaded %q, %d runs", h.compareDirty, h.docCache[path] == doc, h.loaded, len(h.entries))
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	u.showPage(pageHistory)
+	h.selB.SetSelected(h.labels[0])
+	h.selA.SetSelected(h.labels[1])
+	if h.selA.Selected != h.labels[1] || h.selB.Selected != h.labels[0] {
+		t.Fatalf("pickers: A %q, B %q", h.selA.Selected, h.selB.Selected)
+	}
+	if !slices.Equal(h.deltas, want) || !strings.HasPrefix(h.summary.String(), "Mean cached lookups") {
+		t.Errorf("the finished run against the last: %q, deltas %+v, want %+v", h.summary.String(), h.deltas, want)
+	}
+
+	// On History, a reload compares at once.
+	h.reload()
+	if want := compared(early, late); h.compareDirty || !slices.Equal(h.deltas, want) {
+		t.Errorf("reloaded on History: dirty %v, deltas %+v, want %+v", h.compareDirty, h.deltas, want)
+	}
+	if err := os.Remove(early); err != nil {
+		t.Fatal(err)
+	}
+	h.reload()
+	if h.compareDirty || h.deltas != nil || h.selA.Selected != "" || !strings.HasPrefix(h.summary.String(), "Compare runs") {
+		t.Errorf("a run deleted on History: dirty %v, %d deltas, A %q, %q", h.compareDirty, len(h.deltas), h.selA.Selected, h.summary.String())
+	}
+}
+
 func TestSettingsAppearance(t *testing.T) {
 	isolate(t)
 	a := test.NewTempApp(t)
