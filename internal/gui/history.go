@@ -61,6 +61,10 @@ type historyView struct {
 	deltas     []analysis.Delta
 	table      *rowList
 	docCache   map[string]*report.Document
+
+	// compareDirty marks the comparison out of date while History is
+	// hidden; it is brought up to date when History is shown.
+	compareDirty bool
 }
 
 func newHistoryView(u *ui) *historyView {
@@ -141,7 +145,8 @@ func (h *historyView) setRunning(running bool) {
 	}
 }
 
-// reload re-reads the saved runs.
+// reload re-reads the saved runs. The comparison, which reads both runs
+// in full, waits until History is shown.
 func (h *historyView) reload() {
 	entries, _ := history.List(h.dir)
 	h.entries = entries
@@ -172,7 +177,18 @@ func (h *historyView) reload() {
 	h.lastA, h.lastB = a, b
 	h.selA.Selected, h.selB.Selected = a, b
 	h.syncCompareOptions()
-	h.compare()
+	if h.u.page == pageHistory {
+		h.compare()
+	} else {
+		h.compareDirty = true
+	}
+}
+
+// ensureCompared brings the comparison up to date, as History is shown.
+func (h *historyView) ensureCompared() {
+	if h.compareDirty {
+		h.compare()
+	}
 }
 
 // fastestLabel is a saved run's fastest resolver and its cached time, as
@@ -267,12 +283,17 @@ func (h *historyView) loadDoc(path string) (*report.Document, error) {
 	if err != nil {
 		return nil, err
 	}
+	h.cacheDoc(path, doc)
+	return doc, nil
+}
+
+// cacheDoc keeps doc, the run saved at path, so it is not read again.
+func (h *historyView) cacheDoc(path string, doc *report.Document) {
 	// Keep the cache bounded so memory does not grow unboundedly.
 	if len(h.docCache) >= 8 {
 		clear(h.docCache)
 	}
 	h.docCache[path] = doc
-	return doc, nil
 }
 
 // changedInk is the color of the Changed figure: good news if every
@@ -298,6 +319,7 @@ func (h *historyView) setChanged(faster, slower int) {
 
 // compare compares the two chosen runs.
 func (h *historyView) compare() {
+	h.compareDirty = false
 	ia, ib := h.indexOf(h.selA.Selected), h.indexOf(h.selB.Selected)
 	h.deltas = nil
 	h.matched.set("—", "", colorTextMuted)

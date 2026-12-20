@@ -221,6 +221,8 @@ func (u *ui) showPage(i int) {
 			u.resolversDirty = false
 			u.resolvers.setStatuses(u.current)
 		}
+	case wsHistory:
+		u.history.ensureCompared()
 	}
 	u.syncStatus()
 }
@@ -432,6 +434,9 @@ func (u *ui) finishRun(doc *report.Document, path string, err, saveErr error) {
 	u.bench.setRunning(false)
 	u.history.setRunning(false)
 	u.showDoc(doc, false)
+	if path != "" {
+		u.history.cacheDoc(path, doc) // just saved: no need to read it back
+	}
 	u.history.reload()
 	u.history.setLoaded(path)
 	switch {
