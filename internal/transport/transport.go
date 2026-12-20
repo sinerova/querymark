@@ -157,10 +157,24 @@ func (r *recorder) Stats() ConnStats {
 // pending is an in-flight query on a multiplexed connection.
 type pending struct {
 	query []byte
-	done  chan struct{} // closed once msg and at hold the reply
+	done  chan struct{} // receives once msg and at hold the reply
 	msg   []byte
 	at    time.Time // when the reply arrived
 	buf   [128]byte // holds query if it fits, saving an allocation
+}
+
+// pendings recycles the pending queries that got their reply. One withdrawn
+// on a timeout or an error is left to the garbage collector, since a reply
+// may still be on its way to it.
+var pendings = sync.Pool{New: func() any { return &pending{done: make(chan struct{}, 1)} }}
+
+// reply returns p's reply and recycles p. Call it once, after receiving
+// from p.done: deliver has withdrawn p by then and is done with it.
+func (p *pending) reply() ([]byte, time.Time) {
+	msg, at := p.msg, p.at
+	p.query, p.msg = nil, nil
+	pendings.Put(p)
+	return msg, at
 }
 
 // pendingSet tracks in-flight queries by message ID.
@@ -170,9 +184,10 @@ type pendingSet struct {
 }
 
 // add registers a copy of query under a fresh random ID, which it writes
-// into the copy.
+// into the copy. Unless the reply arrives, the caller must withdraw p with
+// remove.
 func (s *pendingSet) add(query []byte) (uint16, *pending) {
-	p := &pending{done: make(chan struct{})}
+	p := pendings.Get().(*pending)
 	p.query = append(p.buf[:0], query...)
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -218,7 +233,7 @@ func (s *pendingSet) deliver(msg []byte, at time.Time, clone bool) bool {
 		msg = slices.Clone(msg)
 	}
 	p.msg, p.at = msg, at
-	close(p.done)
+	p.done <- struct{}{} // never blocks: p is claimed once, and done has room
 	return true
 }
 
