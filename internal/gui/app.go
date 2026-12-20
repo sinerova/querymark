@@ -62,6 +62,11 @@ func workspaceOf(page int) int {
 // liveRefresh is how often a running benchmark's views are refreshed.
 const liveRefresh = 250 * time.Millisecond
 
+// statusRefresh is the least time between updates to the count of
+// resolvers checked: checks finish in bursts, and each would otherwise post
+// an update to the UI goroutine. The final count is always shown.
+const statusRefresh = 100 * time.Millisecond
+
 // ui is the main window and its state.
 type ui struct {
 	app      fyne.App
@@ -337,7 +342,8 @@ func (u *ui) pump(run *bench.Run, n int) {
 	var (
 		phase   bench.Phase
 		checked int
-		last    time.Time
+		last    time.Time // when the views were last refreshed
+		counted time.Time // when the count of resolvers checked was last shown
 	)
 	refresh := func() {
 		last = time.Now()
@@ -371,8 +377,11 @@ func (u *ui) pump(run *bench.Run, n int) {
 				continue
 			}
 			checked++
-			status(progress{step: 1, label: "Checking resolvers",
-				detail: fmt.Sprintf("%d/%d", checked, n), frac: float64(checked) / float64(n)})
+			if checked == n || time.Since(counted) >= statusRefresh {
+				counted = time.Now()
+				status(progress{step: 1, label: "Checking resolvers",
+					detail: fmt.Sprintf("%d/%d", checked, n), frac: float64(checked) / float64(n)})
+			}
 			if time.Since(last) >= liveRefresh {
 				refresh()
 			}
