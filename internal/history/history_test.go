@@ -1,7 +1,11 @@
 package history
 
 import (
+	"fmt"
+	"math/rand/v2"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -71,4 +75,170 @@ func TestSaveListResolve(t *testing.T) {
 	if err != nil || loaded.Result.Results[0].Cached.Mean != 10.5 {
 		t.Fatalf("Load = %+v, %v", loaded, err)
 	}
+}
+
+// TestListIndex checks List keeps the runs' entries in its index, reads
+// only the runs that are new or changed, and rebuilds an index that is
+// missing, corrupt, unreadable or outdated without failing.
+func TestListIndex(t *testing.T) {
+	dir := t.TempDir()
+	if entries, err := List(filepath.Join(dir, "none")); entries != nil || err != nil {
+		t.Fatalf("List of a missing directory = %v, %v", entries, err)
+	}
+	base := time.Date(2026, 12, 1, 8, 0, 0, 0, time.UTC)
+	var paths []string
+	for i := range 3 {
+		p, err := Save(dir, doc(base.Add(time.Duration(i)*time.Hour)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		paths = append(paths, p)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "notes.json"), []byte(`{"tool":"other"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	indexPath := filepath.Join(dir, indexName)
+	// list lists the runs, by path, checking there are as many as want and
+	// that the index holds just those.
+	list := func(want int) map[string]Entry {
+		t.Helper()
+		entries, err := List(dir)
+		if err != nil || len(entries) != want {
+			t.Fatalf("List = %d runs, %v; want %d", len(entries), err, want)
+		}
+		idx := readIndex(dir)
+		byPath := make(map[string]Entry, len(entries))
+		for _, e := range entries {
+			byPath[e.Path] = e
+			if _, ok := idx.Runs[e.ID+".json"]; !ok {
+				t.Errorf("%s is not in the index", e.ID)
+			}
+		}
+		if len(idx.Runs) != want {
+			t.Errorf("the index holds %d runs, want %d", len(idx.Runs), want)
+		}
+		return byPath
+	}
+
+	// The first List reads every run, with its fastest resolver and time.
+	if e := list(3)[paths[0]]; e.Best != "Cloudflare (1.1.1.1)" || e.BestName != "Cloudflare" || e.BestMean != 10.5 {
+		t.Errorf("entry = %+v", e)
+	}
+
+	// Later, entries come from the index while their files are unchanged,
+	// and the index is left alone.
+	idx := readIndex(dir)
+	run := idx.Runs[filepath.Base(paths[0])]
+	run.BestName = "from the index"
+	idx.Runs[filepath.Base(paths[0])] = run
+	writeIndex(dir, idx)
+	written := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	if err := os.Chtimes(indexPath, written, written); err != nil {
+		t.Fatal(err)
+	}
+	if e := list(3)[paths[0]]; e.BestName != "from the index" || e.ID != strings.TrimSuffix(filepath.Base(paths[0]), ".json") {
+		t.Errorf("entry not from the index: %+v", e)
+	}
+	if info, err := os.Stat(indexPath); err != nil || !info.ModTime().Equal(written) {
+		t.Error("the index was written though no run changed")
+	}
+
+	// A changed run is read again, a deleted one dropped and a new one read.
+	touched := time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)
+	if err := os.Chtimes(paths[0], touched, touched); err != nil {
+		t.Fatal(err)
+	}
+	if e := list(3)[paths[0]]; e.BestName != "Cloudflare" {
+		t.Errorf("changed run not read again: %+v", e)
+	}
+	if err := os.Remove(paths[1]); err != nil {
+		t.Fatal(err)
+	}
+	list(2)
+	if _, err := Save(dir, doc(base.Add(5*time.Hour))); err != nil {
+		t.Fatal(err)
+	}
+	list(3)
+
+	// A broken index is rebuilt, and never fails List.
+	for name, breakIndex := range map[string]func() error{
+		"missing":  func() error { return os.Remove(indexPath) },
+		"corrupt":  func() error { return os.WriteFile(indexPath, []byte(`{"version":1,"runs":`), 0o644) },
+		"outdated": func() error { return os.WriteFile(indexPath, []byte(`{"version":0,"runs":{}}`), 0o644) },
+	} {
+		if err := breakIndex(); err != nil {
+			t.Fatal(err)
+		}
+		if e := list(3)[paths[0]]; e.BestName != "Cloudflare" {
+			t.Errorf("%s index: entry = %+v", name, e)
+		}
+	}
+	// One that can be neither read nor replaced is left as it is.
+	if err := os.Remove(indexPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(indexPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if entries, err := List(dir); err != nil || len(entries) != 3 {
+		t.Fatalf("with an unreadable index: List = %d runs, %v", len(entries), err)
+	}
+	if tmp, _ := filepath.Glob(filepath.Join(dir, "*.tmp")); len(tmp) != 0 {
+		t.Errorf("temporary files left behind: %v", tmp)
+	}
+}
+
+// largeDoc is a run as the default settings save it: 40 resolvers timed 50
+// times for each lookup kind, 6,000 samples in all.
+func largeDoc(started time.Time) *report.Document {
+	rng := rand.New(rand.NewPCG(1, uint64(started.Unix())))
+	res := &bench.Result{Started: started}
+	for i := range 40 {
+		r, _ := resolver.ParseSpec(fmt.Sprintf("10.0.%d.%d", i/250, i%250+1))
+		r.Name = fmt.Sprintf("Resolver %d", i)
+		rr := bench.ResolverResult{Resolver: r, Status: bench.Status{State: bench.StateOK}}
+		for _, k := range bench.Kinds {
+			t := rr.Timing(k)
+			for range 50 {
+				t.Samples = append(t.Samples, 5+rng.Float64()*100)
+			}
+			t.Sent, t.Answered = len(t.Samples), len(t.Samples)
+			t.Summary = stats.Summarize(t.Samples)
+		}
+		res.Results = append(res.Results, rr)
+	}
+	return report.NewDocument("test", res)
+}
+
+// BenchmarkList lists 200 saved runs: cold, with no index, as on the first
+// launch after upgrading, and warm, as on every launch and reload after.
+func BenchmarkList(b *testing.B) {
+	dir := b.TempDir()
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	for i := range 200 {
+		if _, err := Save(dir, largeDoc(base.Add(time.Duration(i)*time.Hour))); err != nil {
+			b.Fatal(err)
+		}
+	}
+	list := func(b *testing.B) {
+		entries, err := List(dir)
+		if err != nil || len(entries) != 200 {
+			b.Fatalf("listed %d runs, %v", len(entries), err)
+		}
+	}
+	b.Run("cold", func(b *testing.B) {
+		for range b.N {
+			b.StopTimer()
+			os.Remove(filepath.Join(dir, indexName))
+			b.StartTimer()
+			list(b)
+		}
+	})
+	b.Run("warm", func(b *testing.B) {
+		list(b) // build the index
+		b.ResetTimer()
+		for range b.N {
+			list(b)
+		}
+	})
 }

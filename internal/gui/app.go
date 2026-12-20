@@ -157,7 +157,6 @@ func newUI(a fyne.App, version string, system []resolver.Resolver, sysErr error)
 	u.win.SetOnClosed(func() {
 		u.closed = true
 		u.bench.close()
-		u.history.close()
 		if u.cancel != nil {
 			u.cancel()
 		}

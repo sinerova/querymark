@@ -16,7 +16,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -38,55 +37,6 @@ import (
 	"github.com/sinerova/querymark/internal/resolver"
 	"github.com/sinerova/querymark/internal/stats"
 )
-
-// TestMain points toUI at uiQueue. Fyne's test driver runs fyne.Do at
-// once, on the calling goroutine, which for a reader's goroutine would race
-// with the test's own; the tests run what is queued on their goroutine
-// instead, in drainUI.
-func TestMain(m *testing.M) {
-	toUI = uiQueue.post
-	os.Exit(m.Run())
-}
-
-// uiQueue holds the functions handed to the UI goroutine, in order.
-var uiQueue funcQueue
-
-type funcQueue struct {
-	mu  sync.Mutex
-	fns []func()
-}
-
-func (q *funcQueue) post(f func()) {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	q.fns = append(q.fns, f)
-}
-
-// drainUI runs the functions queued for the UI goroutine on the calling
-// goroutine, as the UI goroutine would, reporting whether there were any.
-func drainUI() bool {
-	uiQueue.mu.Lock()
-	fns := uiQueue.fns
-	uiQueue.fns = nil
-	uiQueue.mu.Unlock()
-	for _, f := range fns {
-		f()
-	}
-	return len(fns) > 0
-}
-
-// waitBest waits for the fastest resolvers asked for to be read and
-// drawn: it waits for the readers' goroutines to finish, of every
-// generation, and runs what they handed to the UI goroutine. Drawing what
-// they read asks for no more, so this settles.
-func (h *historyView) waitBest() {
-	for {
-		h.reads.Wait()
-		if !drainUI() {
-			return
-		}
-	}
-}
 
 // pressKey presses key k on canvas c as Fyne's desktop driver does: the
 // focused object gets it, or with nothing focused, the canvas's key
@@ -935,11 +885,6 @@ func isolate(t testing.TB) {
 	t.Setenv("APPDATA", dir)
 	t.Setenv("XDG_CONFIG_HOME", dir)
 	t.Setenv("HOME", dir)
-	t.Cleanup(func() {
-		uiQueue.mu.Lock()
-		uiQueue.fns = nil
-		uiQueue.mu.Unlock()
-	})
 }
 
 // TestRunEndToEnd runs a benchmark of fake resolvers through the window,
@@ -1261,126 +1206,54 @@ func TestHistoryLabelsAndDelete(t *testing.T) {
 	}
 }
 
-// TestHistoryFastestLazy checks the saved runs are read for their fastest
-// resolvers only as their rows are drawn, once each, never on the UI
-// goroutine, and forgotten once they are no longer saved; and that a
-// reload or closing the window drops what is yet to be read.
-func TestHistoryFastestLazy(t *testing.T) {
+// TestHistoryFastest checks each saved run is drawn with its fastest
+// resolver and cached time as listed, without the run being read again.
+func TestHistoryFastest(t *testing.T) {
 	isolate(t)
 	a := test.NewTempApp(t)
 	dir, err := history.Dir()
 	if err != nil {
 		t.Fatal(err)
 	}
-	const n = 30 // more runs than the list shows at once
+	d := sampleDoc()
+	best := d.Result.Results[d.Analysis.Ranking[0]]
+	want := msText(best.Cached.Mean) + " · " + best.Resolver.Name
 	base := time.Date(2026, 12, 7, 10, 15, 0, 0, time.UTC)
-	for i := range n {
-		d := sampleDoc()
+	var paths []string
+	for i := range 3 {
 		d.Result.Started = base.Add(time.Duration(i) * time.Hour)
-		if _, err := history.Save(dir, d); err != nil {
+		p, err := history.Save(dir, d)
+		if err != nil {
 			t.Fatal(err)
 		}
+		paths = append(paths, p)
 	}
 	u := newUI(a, "test", nil, nil)
 	h := u.history
-	u.showPage(pageHistory)
-	if len(h.entries) != n {
-		t.Fatalf("%d saved runs listed, want %d", len(h.entries), n)
-	}
-	h.waitBest()
 
-	// Only the runs drawn have been read, and they are drawn with what was
-	// read.
-	drawn := make(map[string]*runItemRenderer)
+	// Delete the runs once listed, so the rows can be drawn only from the
+	// listing.
+	for _, p := range paths {
+		if err := os.Remove(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	u.showPage(pageHistory)
+	h.list.Refresh()
+	drawn := 0
 	for _, it := range objectsOf[*runItem](h.root) {
 		if it.Visible() && it.id >= 0 && it.id < len(h.entries) {
-			drawn[h.entries[it.id].Path] = test.WidgetRenderer(it).(*runItemRenderer)
+			drawn++
+			if got := test.WidgetRenderer(it).(*runItemRenderer).best.Text; got != want {
+				t.Errorf("run %d drawn with %q, want %q", it.id, got, want)
+			}
 		}
 	}
-	if len(drawn) == 0 || len(drawn) == n {
-		t.Fatalf("%d of %d runs drawn; the test needs some, but not all", len(drawn), n)
+	if drawn != len(paths) {
+		t.Errorf("%d runs drawn, want %d", drawn, len(paths))
 	}
-	for _, e := range h.entries {
-		r := drawn[e.Path]
-		if _, read := h.best[e.Path]; read != (r != nil) {
-			t.Errorf("%s: read %v, drawn %v", filepath.Base(e.Path), read, r != nil)
-		}
-		if r != nil && (r.best.Text != h.best[e.Path] || !strings.HasSuffix(r.best.Text, " ms · Cloudflare")) {
-			t.Errorf("%s: drawn with %q", filepath.Base(e.Path), r.best.Text)
-		}
-	}
-	if len(h.asked) != 0 {
-		t.Errorf("%d runs asked for and never read", len(h.asked))
-	}
-
-	// Asking for a run's label does not read it there and then: the answer
-	// comes from the reader, once, and is kept even after the file is gone.
-	// A run that cannot be read is tried only once too.
-	oldest, older, stale := h.entries[n-1].Path, h.entries[n-2].Path, h.entries[n-3].Path
-	if drawn[oldest] != nil || drawn[older] != nil || drawn[stale] != nil {
-		t.Fatal("the oldest runs should be out of view")
-	}
-	for range 2 {
-		if got := h.fastestLabel(oldest); got != "" || !h.asked[oldest] {
-			t.Fatalf("asked for the oldest run: %q, queued %v", got, h.asked[oldest])
-		}
-	}
-	if _, ok := h.best[oldest]; ok {
-		t.Fatal("the oldest run was read on the UI goroutine")
-	}
-	h.waitBest()
-	got := h.fastestLabel(oldest)
-	if !strings.HasSuffix(got, " ms · Cloudflare") || h.best[oldest] != got || h.asked[oldest] {
-		t.Errorf("fastest in the oldest run = %q", got)
-	}
-	if err := os.Remove(oldest); err != nil {
-		t.Fatal(err)
-	}
-	if again := h.fastestLabel(oldest); again != got {
-		t.Errorf("the run was read again: %q, want %q", again, got)
-	}
-	missing := filepath.Join(dir, "missing.json")
-	h.fastestLabel(missing)
-	h.waitBest()
-	if b, ok := h.best[missing]; !ok || b != "" {
-		t.Errorf("an unreadable run: remembered %v as %q", ok, b)
-	}
-	h.fastestLabel(older)
-	h.waitBest()
-
-	// Reloading forgets the runs no longer saved, and keeps the rest
-	// without drawing them. What the last generation had yet to read is
-	// dropped: it is read again only when a row asks for it again.
-	h.fastestLabel(stale)
-	gen := h.loadGen
-	h.reload()
-	if h.loadGen == gen || h.reader != nil || len(h.asked) != 0 {
-		t.Errorf("reload kept generation %d's reader", gen)
-	}
-	h.waitBest()
-	if _, ok := h.best[stale]; ok {
-		t.Error("the last generation's read was kept")
-	}
-	if _, ok := h.best[oldest]; ok {
-		t.Error("a deleted run is still remembered")
-	}
-	if _, ok := h.best[missing]; ok {
-		t.Error("an unreadable run outside the history is still remembered")
-	}
-	if _, ok := h.best[older]; !ok {
-		t.Error("a run still saved was forgotten on reload")
-	}
-
-	// Closing the window stops reading for good.
-	h.fastestLabel(stale)
-	u.win.Close()
-	if got := h.fastestLabel(older); !h.closed || h.reader != nil || got != h.best[older] {
-		t.Errorf("after closing: closed %v, reader %v", h.closed, h.reader != nil)
-	}
-	h.fastestLabel(h.entries[n-4].Path)
-	h.waitBest()
-	if _, ok := h.best[stale]; ok || h.reader != nil {
-		t.Errorf("read after the window closed: %v, reader %v", ok, h.reader != nil)
+	if got := fastestLabel(history.Entry{}); got != "" {
+		t.Errorf("a run with no fastest resolver is labelled %q", got)
 	}
 }
 
@@ -1534,7 +1407,6 @@ func TestScreenshots(t *testing.T) {
 		u.showPage(pageResolvers)
 		shot(u, "resolvers", mode)
 		u.showPage(pageHistory)
-		u.history.waitBest()
 		shot(u, "history", mode)
 		u.showPage(pageChart)
 		u.showSettings()
@@ -2772,7 +2644,6 @@ func TestHistoryLoadedAndDeltas(t *testing.T) {
 		t.Errorf("history count = %q", got)
 	}
 	u.showPage(pageHistory)
-	h.waitBest()
 
 	// runs finds the drawn saved runs, by path.
 	runs := func() map[string]*runItemRenderer {

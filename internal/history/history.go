@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -77,14 +78,26 @@ func Load(path string) (*report.Document, error) {
 	return doc, nil
 }
 
-// Entry describes a saved run.
+// Entry describes a saved run. Entries are cached as JSON in the runs
+// directory's index: change indexVersion when changing their fields.
 type Entry struct {
-	ID       string // file name without extension
-	Path     string
-	Started  time.Time
-	Tested   int
-	Measured int
-	Best     string // the fastest resolver
+	ID       string    `json:"-"` // file name without extension
+	Path     string    `json:"-"`
+	Started  time.Time `json:"started"`
+	Tested   int       `json:"tested"`
+	Measured int       `json:"measured"`
+	Best     string    `json:"best,omitempty"`      // the fastest resolver, as "Name (spec)" or its spec
+	BestName string    `json:"best_name,omitempty"` // the fastest resolver's name, or its spec if it has none
+	BestMean float64   `json:"best_mean,omitempty"` // the fastest resolver's mean cached lookup, in ms
+}
+
+// setBest records r, with mean cached lookup mean, as e's fastest resolver.
+func (e *Entry) setBest(r resolver.Resolver, mean float64) {
+	e.Best, e.BestName, e.BestMean = r.Spec(), r.Spec(), mean
+	if r.Name != "" {
+		e.Best = r.Name + " (" + e.Best + ")"
+		e.BestName = r.Name
+	}
 }
 
 // summaryDoc decodes just the fields List needs, skipping raw samples and
@@ -95,6 +108,9 @@ type summaryDoc struct {
 		Started time.Time `json:"started"`
 		Results []struct {
 			Resolver resolver.Resolver `json:"resolver"`
+			Cached   struct {
+				Mean float64 `json:"mean"`
+			} `json:"cached"`
 		} `json:"results"`
 	} `json:"result"`
 	Analysis *struct {
@@ -102,6 +118,7 @@ type summaryDoc struct {
 	} `json:"analysis"`
 }
 
+// readEntry reads the entry of the run at path, all but its ID and Path.
 func readEntry(path string) (Entry, bool) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -118,59 +135,143 @@ func readEntry(path string) (Entry, bool) {
 		if err != nil {
 			return Entry{}, false
 		}
-		return entryFromDoc(path, doc), true
+		return entryFromDoc(doc), true
 	}
 	e := Entry{
-		ID:       strings.TrimSuffix(filepath.Base(path), ".json"),
-		Path:     path,
 		Started:  raw.Result.Started,
 		Tested:   len(raw.Result.Results),
 		Measured: len(raw.Analysis.Ranking),
 	}
 	if len(raw.Analysis.Ranking) > 0 {
 		if idx := raw.Analysis.Ranking[0]; idx >= 0 && idx < len(raw.Result.Results) {
-			r := raw.Result.Results[idx].Resolver
-			e.Best = r.Spec()
-			if r.Name != "" {
-				e.Best = r.Name + " (" + e.Best + ")"
-			}
+			r := raw.Result.Results[idx]
+			e.setBest(r.Resolver, r.Cached.Mean)
 		}
 	}
 	return e, true
 }
 
-func entryFromDoc(path string, doc *report.Document) Entry {
+func entryFromDoc(doc *report.Document) Entry {
 	e := Entry{
-		ID:       strings.TrimSuffix(filepath.Base(path), ".json"),
-		Path:     path,
 		Started:  doc.Result.Started,
 		Tested:   len(doc.Result.Results),
 		Measured: len(doc.Analysis.Ranking),
 	}
 	if len(doc.Analysis.Ranking) > 0 {
 		if idx := doc.Analysis.Ranking[0]; idx >= 0 && idx < len(doc.Result.Results) {
-			r := doc.Result.Results[idx].Resolver
-			e.Best = r.Spec()
-			if r.Name != "" {
-				e.Best = r.Name + " (" + e.Best + ")"
-			}
+			r := doc.Result.Results[idx]
+			e.setBest(r.Resolver, r.Cached.Mean)
 		}
 	}
 	return e
 }
 
+// indexName is the file in the runs directory that caches List's entries.
+const indexName = "index.json"
+
+// indexVersion is the version of the index's format. An index of another
+// version is ignored and rebuilt.
+const indexVersion = 1
+
+// index is what the index file holds: the entries of the saved runs, by
+// file name.
+type index struct {
+	Version int                   `json:"version"`
+	Runs    map[string]indexedRun `json:"runs"`
+}
+
+// indexedRun is a run's entry together with the size and modification time
+// of its file when it was read, which say whether the entry is still good.
+type indexedRun struct {
+	Size    int64 `json:"size"`
+	ModTime int64 `json:"mod_time"` // in Unix nanoseconds
+	Entry
+}
+
+// readIndex reads dir's index, or returns an empty one if it is missing,
+// unreadable, corrupt or of another version.
+func readIndex(dir string) index {
+	var idx index
+	data, err := os.ReadFile(filepath.Join(dir, indexName))
+	if err != nil || json.Unmarshal(data, &idx) != nil || idx.Version != indexVersion {
+		return index{}
+	}
+	return idx
+}
+
+// writeIndex replaces dir's index with idx, writing a temporary file and
+// renaming it over the index so that no one reads it half-written. The
+// index is only a cache, so failing to write it is not an error: the next
+// List just reads the runs again.
+func writeIndex(dir string, idx index) {
+	data, err := json.Marshal(idx)
+	if err != nil {
+		return
+	}
+	f, err := os.CreateTemp(dir, "index-*.tmp")
+	if err != nil {
+		return
+	}
+	_, err = f.Write(data)
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err == nil {
+		err = os.Rename(f.Name(), filepath.Join(dir, indexName))
+	}
+	if err != nil {
+		os.Remove(f.Name())
+	}
+}
+
 // List returns the saved runs in dir, newest first. Unreadable files are
 // skipped.
+//
+// Runs are read only when new or changed: their entries are cached in an
+// index file in dir, by file name, size and modification time. If the
+// index is missing or cannot be read, every run is read and it is rebuilt.
 func List(dir string) ([]Entry, error) {
-	files, err := filepath.Glob(filepath.Join(dir, "*.json"))
+	files, err := os.ReadDir(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
 	}
+	cached := readIndex(dir)
+	runs := make(map[string]indexedRun, len(files))
+	read := false // whether any run was read rather than found in the index
 	var out []Entry
-	for _, path := range files {
-		if e, ok := readEntry(path); ok {
-			out = append(out, e)
+	for _, f := range files {
+		name := f.Name()
+		if name == indexName || !strings.HasSuffix(name, ".json") {
+			continue
 		}
+		path := filepath.Join(dir, name)
+		info, err := f.Info()
+		if err == nil && f.Type()&fs.ModeSymlink != 0 {
+			info, err = os.Stat(path) // the file linked to, which is what is read
+		}
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		run, ok := cached.Runs[name]
+		if !ok || run.Size != info.Size() || run.ModTime != info.ModTime().UnixNano() {
+			e, ok := readEntry(path)
+			if !ok {
+				continue // not a run, or not yet whole: left out of the index, to be tried again
+			}
+			run = indexedRun{Size: info.Size(), ModTime: info.ModTime().UnixNano(), Entry: e}
+			read = true
+		}
+		run.ID, run.Path = strings.TrimSuffix(name, ".json"), path
+		runs[name] = run
+		out = append(out, run.Entry)
+	}
+	// With no run read, runs holds only entries from the index, so it
+	// differs from the index only if some of those runs are gone.
+	if read || len(runs) != len(cached.Runs) {
+		writeIndex(dir, index{Version: indexVersion, Runs: runs})
 	}
 	slices.SortFunc(out, func(a, b Entry) int {
 		return cmp.Or(cmp.Compare(b.Started.UnixNano(), a.Started.UnixNano()), cmp.Compare(b.ID, a.ID))
