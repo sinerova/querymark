@@ -5,8 +5,8 @@
 Icon = "Icon.png"
 Name = "Querymark"
 ID = "io.github.sinerova.querymark"
-Version = "1.1.0"
-Build = 2
+Version = "1.2.0"
+Build = 3
 
 [LinuxAndBSD]
 GenericName = "DNS Benchmark"
