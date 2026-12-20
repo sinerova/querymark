@@ -920,7 +920,7 @@ func TestRenderChartPNG(t *testing.T) {
 
 // isolate points the history at a temporary directory. Functions handed
 // to the UI goroutine and never run are dropped at the end of the test.
-func isolate(t *testing.T) {
+func isolate(t testing.TB) {
 	dir := t.TempDir()
 	t.Setenv("APPDATA", dir)
 	t.Setenv("XDG_CONFIG_HOME", dir)

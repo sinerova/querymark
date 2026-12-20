@@ -358,6 +358,15 @@ type rowListBodyRenderer struct {
 	b       *rowListBody
 	items   []fyne.CanvasObject
 	objects []fyne.CanvasObject
+	bound   rowListWindow // what items were last bound for
+}
+
+// rowListWindow is what a rowList's items are bound for: the rows in view,
+// [first, last), at a width, for a generation of the data.
+type rowListWindow struct {
+	first, last int
+	width       float32
+	gen         uint64
 }
 
 func (r *rowListBodyRenderer) MinSize() fyne.Size {
@@ -374,6 +383,7 @@ func (r *rowListBodyRenderer) Layout(size fyne.Size) {
 	n := l.length()
 	viewH := l.scroll.Size().Height
 	if n <= 0 || viewH <= 0 || size.Width <= 0 || l.rowH <= 0 {
+		r.bound = rowListWindow{}
 		clear(r.objects)
 		r.objects = r.objects[:0]
 		r.items = reuse(r.items, 0, rowListKeepItems, l.create)
@@ -382,6 +392,12 @@ func (r *rowListBodyRenderer) Layout(size fyne.Size) {
 	off := max(l.scroll.Offset.Y, 0)
 	first := min(int(off/l.rowH), n)
 	last := min(int(math.Ceil(float64((off+viewH)/l.rowH))), n)
+	// Scrolling within the rows in view moves the body, not the rows.
+	win := rowListWindow{first, last, size.Width, r.b.wantGen}
+	if win == r.bound {
+		return
+	}
+	r.bound = win
 	count := max(last-first, 0)
 	r.items = reuse(r.items, count, rowListKeepItems, l.create)
 	clear(r.objects)
@@ -679,12 +695,16 @@ type fitKey struct {
 }
 
 // fit sets t's text to s, shortened with an ellipsis to width. k holds
-// what t was last fitted for, so unchanged text is not measured again.
-func fit(t *canvas.Text, k *fitKey, s string, width float32) {
-	if n := (fitKey{s, width, t.TextSize, t.TextStyle}); n != *k {
-		t.Text = ellipsize(s, n.size, n.style, width)
-		*k = n
+// what t was last fitted for, so unchanged text is not measured again; fit
+// reports whether it fitted t anew.
+func fit(t *canvas.Text, k *fitKey, s string, width float32) bool {
+	n := fitKey{s, width, t.TextSize, t.TextStyle}
+	if n == *k {
+		return false
 	}
+	t.Text = ellipsize(s, n.size, n.style, width)
+	*k = n
+	return true
 }
 
 // spacer is an empty gap of height h in a vertical layout.
