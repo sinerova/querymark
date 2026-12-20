@@ -1,14 +1,11 @@
 package gui
 
 import (
-	"context"
-	"encoding/json"
 	"fmt"
 	"image/color"
 	"os"
 	"slices"
 	"strconv"
-	"sync"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/canvas"
@@ -22,8 +19,6 @@ import (
 	"github.com/sinerova/querymark/internal/analysis"
 	"github.com/sinerova/querymark/internal/history"
 	"github.com/sinerova/querymark/internal/report"
-	"github.com/sinerova/querymark/internal/resolver"
-	"github.com/sinerova/querymark/internal/stats"
 )
 
 // History workspace metrics.
@@ -47,8 +42,7 @@ type historyView struct {
 	u        *ui
 	dir      string
 	entries  []history.Entry
-	labels   []string          // unique dropdown labels aligned with entries
-	best     map[string]string // runs' fastest resolver and time, by path, as read
+	labels   []string // unique dropdown labels aligned with entries
 	list     *rowList
 	selected int
 	loaded   string // the path of the run on show in Benchmark, if saved
@@ -67,22 +61,12 @@ type historyView struct {
 	deltas     []analysis.Delta
 	table      *rowList
 	docCache   map[string]*report.Document
-
-	// The fastest resolvers are read off the UI goroutine, by a reader for
-	// each generation of the list: reload starts a generation, stopping the
-	// reader of the last, and closing the window stops it for good.
-	loadGen int             // the generation of the list
-	reader  *fastestReader  // this generation's, once a row asks
-	asked   map[string]bool // runs asked of this generation's reader, not yet read
-	reads   sync.WaitGroup  // the readers' goroutines, of every generation
-	closed  bool
 }
 
 func newHistoryView(u *ui) *historyView {
 	h := &historyView{
 		u:        u,
 		selected: -1,
-		best:     make(map[string]string),
 		summary:  newSecondaryText("", theme.SizeNameCaptionText),
 		docCache: make(map[string]*report.Document),
 		saved:    newKPI("Saved", 56),
@@ -161,17 +145,6 @@ func (h *historyView) setRunning(running bool) {
 func (h *historyView) reload() {
 	entries, _ := history.List(h.dir)
 	h.entries = entries
-	// Keep the fastest resolvers already read for runs still saved; the
-	// rest are read as their rows are drawn, in a new generation.
-	best := make(map[string]string, len(entries))
-	for _, e := range entries {
-		if b, ok := h.best[e.Path]; ok {
-			best[e.Path] = b
-		}
-	}
-	h.best = best
-	h.stopReading()
-	h.loadGen++
 	h.selected = -1
 	h.list.Refresh()
 	h.open.Disable()
@@ -202,154 +175,13 @@ func (h *historyView) reload() {
 	h.compare()
 }
 
-// fastestIn reads a saved run's fastest resolver and its cached time, as
-// "8.9 ms · Cloudflare", or "" when there is none. history.Entry names the
-// resolver but not its time, so the run is decoded once more, skipping
-// everything else.
-func fastestIn(path string) string {
-	f, err := os.Open(path)
-	if err != nil {
+// fastestLabel is a saved run's fastest resolver and its cached time, as
+// "8.9 ms · Cloudflare", or "" when there is none.
+func fastestLabel(e history.Entry) string {
+	if e.BestName == "" {
 		return ""
 	}
-	defer f.Close()
-	var doc struct {
-		Result struct {
-			Results []struct {
-				Resolver resolver.Resolver       `json:"resolver"`
-				Cached   struct{ stats.Summary } `json:"cached"`
-			} `json:"results"`
-		} `json:"result"`
-		Analysis struct {
-			Ranking []int `json:"ranking"`
-		} `json:"analysis"`
-	}
-	if json.NewDecoder(f).Decode(&doc) != nil || len(doc.Analysis.Ranking) == 0 {
-		return ""
-	}
-	i := doc.Analysis.Ranking[0]
-	if i < 0 || i >= len(doc.Result.Results) {
-		return ""
-	}
-	r := doc.Result.Results[i]
-	name := r.Resolver.Name
-	if name == "" {
-		name = r.Resolver.Spec()
-	}
-	return msText(r.Cached.Mean) + " · " + name
-}
-
-// fastestLabel is the fastest resolver and time of the saved run at path,
-// or "" until it has been read. The first time a row asks, the run is
-// queued for this generation's reader, off the UI goroutine, and the row
-// is drawn again when the answer comes. A run that cannot be read is
-// remembered as "", so it is tried only once.
-func (h *historyView) fastestLabel(path string) string {
-	if b, ok := h.best[path]; ok || h.closed || h.asked[path] {
-		return b
-	}
-	if h.reader == nil {
-		gen := h.loadGen
-		h.reader = newFastestReader(&h.reads, func(path, label string) {
-			toUI(func() { h.gotFastest(gen, path, label) })
-		})
-		h.asked = make(map[string]bool)
-	}
-	h.asked[path] = true
-	h.reader.read(path)
-	return ""
-}
-
-// gotFastest keeps the fastest resolver of the run at path, read for
-// generation gen, and draws it, unless the list has moved on to another
-// generation or the window has closed.
-func (h *historyView) gotFastest(gen int, path, label string) {
-	if h.closed || gen != h.loadGen {
-		return
-	}
-	delete(h.asked, path)
-	h.best[path] = label
-	h.list.Refresh()
-}
-
-// stopReading stops this generation's reader, dropping the runs it has
-// yet to read.
-func (h *historyView) stopReading() {
-	if h.reader != nil {
-		h.reader.stop()
-		h.reader, h.asked = nil, nil
-	}
-}
-
-// close stops reading for good, as the window closes.
-func (h *historyView) close() {
-	h.closed = true
-	h.stopReading()
-}
-
-// toUI hands f to the UI goroutine, as fyne.Do does. Fyne's test driver
-// runs fyne.Do at once, on the calling goroutine, so the tests point this
-// at a queue they run on their own goroutine.
-var toUI = fyne.Do
-
-// fastestReader reads the fastest resolvers of saved runs on a goroutine
-// of its own, one run at a time, in the order asked, and hands each to got.
-// The goroutine runs only while there are runs to read, and stops early
-// once the reader is stopped.
-type fastestReader struct {
-	ctx    context.Context
-	cancel context.CancelFunc
-	got    func(path, label string)
-	wg     *sync.WaitGroup // counts the goroutine while it runs
-
-	mu      sync.Mutex
-	queue   []string
-	running bool
-}
-
-func newFastestReader(wg *sync.WaitGroup, got func(path, label string)) *fastestReader {
-	ctx, cancel := context.WithCancel(context.Background())
-	return &fastestReader{ctx: ctx, cancel: cancel, got: got, wg: wg}
-}
-
-// read queues the run at path, starting the goroutine if it is idle. It
-// never blocks.
-func (r *fastestReader) read(path string) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.ctx.Err() != nil {
-		return
-	}
-	r.queue = append(r.queue, path)
-	if !r.running {
-		r.running = true
-		r.wg.Add(1)
-		go r.run()
-	}
-}
-
-// stop drops the runs still queued. A run being read is still handed to
-// got, which must check whether it is still wanted.
-func (r *fastestReader) stop() {
-	r.cancel()
-	r.mu.Lock()
-	r.queue = nil
-	r.mu.Unlock()
-}
-
-func (r *fastestReader) run() {
-	defer r.wg.Done()
-	for {
-		r.mu.Lock()
-		if len(r.queue) == 0 || r.ctx.Err() != nil {
-			r.queue, r.running = nil, false
-			r.mu.Unlock()
-			return
-		}
-		path := r.queue[0]
-		r.queue = r.queue[1:]
-		r.mu.Unlock()
-		r.got(path, fastestIn(path))
-	}
+	return msText(e.BestMean) + " · " + e.BestName
 }
 
 func (h *historyView) onSelectA(selected string) {
@@ -606,7 +438,6 @@ func (h *historyView) deleteSelected() {
 				return
 			}
 			delete(h.docCache, e.Path)
-			delete(h.best, e.Path)
 			if err := os.Remove(e.Path); err != nil {
 				dialog.ShowError(err, h.u.win)
 			}
@@ -770,7 +601,7 @@ func (r *runItemRenderer) Layout(size fyne.Size) {
 	}
 
 	r.best.TextSize, r.best.Color = small, themeColor(th, colorTextSecondary)
-	fit(r.best, &r.fitBest, h.fastestLabel(e.Path), max(size.Width-2*padX-ms.Width-12, 0))
+	fit(r.best, &r.fitBest, fastestLabel(e), max(size.Width-2*padX-ms.Width-12, 0))
 	r.best.Move(fyne.NewPos(padX, top+titleH+2))
 	r.best.Resize(r.best.MinSize())
 	r.measured.Move(fyne.NewPos(size.Width-padX-ms.Width, top+titleH+2))
