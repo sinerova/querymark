@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sinerova/querymark/internal/dnswire"
@@ -16,12 +17,12 @@ import (
 // responses to queries by ID and question. Truncated responses are retried
 // over TCP.
 type udpTransport struct {
-	addr netip.AddrPort
-
-	mu      sync.Mutex
-	conn    *net.UDPConn
-	closed  bool
+	addr    netip.AddrPort
+	conn    atomic.Pointer[net.UDPConn] // the socket once dialed, until closed
 	pending pendingSet
+
+	mu     sync.Mutex // serializes dialing and closing
+	closed bool
 }
 
 func newUDP(addr netip.AddrPort) *udpTransport { return &udpTransport{addr: addr} }
@@ -31,20 +32,25 @@ func (t *udpTransport) Connect(context.Context) (ConnInfo, error) {
 	return ConnInfo{}, err
 }
 
+// socket returns the socket, dialing it on first use. Queries find it
+// without taking the lock.
 func (t *udpTransport) socket() (*net.UDPConn, error) {
+	if conn := t.conn.Load(); conn != nil {
+		return conn, nil
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.closed {
 		return nil, ErrClosed
 	}
-	if t.conn != nil {
-		return t.conn, nil
+	if conn := t.conn.Load(); conn != nil {
+		return conn, nil
 	}
 	conn, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(t.addr))
 	if err != nil {
 		return nil, err
 	}
-	t.conn = conn
+	t.conn.Store(conn)
 	go t.readLoop(conn)
 	return conn, nil
 }
@@ -106,16 +112,17 @@ func (t *udpTransport) exchange(ctx context.Context, query []byte, expired <-cha
 		return nil, 0, err
 	}
 	id, p := t.pending.add(query)
-	defer t.pending.remove(id, p)
 	start := time.Now()
 	if _, err := conn.Write(p.query); err != nil {
+		t.pending.remove(id, p)
 		return nil, 0, err
 	}
 	select {
 	case <-p.done:
-		rtt := p.at.Sub(start)
-		if !truncated(p.msg) {
-			return p.msg, rtt, nil
+		msg, at := p.reply()
+		rtt := at.Sub(start)
+		if !truncated(msg) {
+			return msg, rtt, nil
 		}
 		// The answer does not fit in UDP: ask again over TCP, as a stub
 		// resolver would, and count the whole cost.
@@ -127,8 +134,10 @@ func (t *udpTransport) exchange(ctx context.Context, query []byte, expired <-cha
 		resp, tcpRTT, err := exchangeTCP(ctx, t.addr, query)
 		return resp, rtt + tcpRTT, err
 	case <-expired:
+		t.pending.remove(id, p)
 		return nil, 0, context.DeadlineExceeded
 	case <-ctx.Done():
+		t.pending.remove(id, p)
 		return nil, 0, ctx.Err()
 	}
 }
@@ -157,10 +166,10 @@ func (t *udpTransport) Close() error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.closed = true
-	if t.conn == nil {
-		return nil
+	if conn := t.conn.Swap(nil); conn != nil {
+		return conn.Close()
 	}
-	return t.conn.Close()
+	return nil
 }
 
 // exchangeTCP sends one query over a fresh TCP connection. Its round-trip

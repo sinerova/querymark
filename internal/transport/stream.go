@@ -1,6 +1,7 @@
 package transport
 
 import (
+	"bufio"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -37,15 +38,16 @@ func newStream(addr netip.AddrPort, conf *tls.Config) *streamTransport {
 }
 
 func (t *streamTransport) Connect(ctx context.Context) (ConnInfo, error) {
-	_, err := t.connection(ctx)
+	_, err := t.connection(ctx, time.Time{})
 	if err != nil {
 		return ConnInfo{}, err
 	}
 	return t.Stats().Last, nil
 }
 
-// connection returns the live connection, dialing a new one if needed.
-func (t *streamTransport) connection(ctx context.Context) (*streamConn, error) {
+// connection returns the live connection, dialing a new one if needed by
+// deadline, if it is not zero, as well as before ctx ends.
+func (t *streamTransport) connection(ctx context.Context, deadline time.Time) (*streamConn, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.closed {
@@ -53,6 +55,11 @@ func (t *streamTransport) connection(ctx context.Context) (*streamConn, error) {
 	}
 	if t.cur != nil && !t.cur.dead() {
 		return t.cur, nil
+	}
+	if !deadline.IsZero() {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, deadline)
+		defer cancel()
 	}
 	start := time.Now()
 	var d net.Dialer
@@ -72,16 +79,33 @@ func (t *streamTransport) connection(ctx context.Context) (*streamConn, error) {
 	return sc, nil
 }
 
+var _ TimeoutExchanger = (*streamTransport)(nil)
+
 func (t *streamTransport) Exchange(ctx context.Context, query []byte) ([]byte, time.Duration, error) {
+	return t.exchange(ctx, query, nil, time.Time{})
+}
+
+// ExchangeTimeout waits on a pooled timer rather than a context deadline,
+// as the UDP transport does.
+func (t *streamTransport) ExchangeTimeout(ctx context.Context, query []byte, timeout time.Duration) ([]byte, time.Duration, error) {
+	deadline := time.Now().Add(timeout)
+	timer := getTimer(timeout)
+	defer putTimer(timer)
+	return t.exchange(ctx, query, timer.C, deadline)
+}
+
+// exchange sends query and waits for the reply until ctx ends or, if
+// expired is not nil, until it fires, which means deadline has passed.
+func (t *streamTransport) exchange(ctx context.Context, query []byte, expired <-chan time.Time, deadline time.Time) ([]byte, time.Duration, error) {
 	for attempt := 0; ; attempt++ {
-		sc, err := t.connection(ctx)
+		sc, err := t.connection(ctx, deadline)
 		if err != nil {
 			return nil, 0, err
 		}
-		resp, rtt, err := sc.exchange(ctx, query)
+		resp, rtt, err := sc.exchange(ctx, query, expired, deadline)
 		// A server may close an idle connection just as we use it. Retry
 		// once on a fresh connection; the retry's time is what counts.
-		if errors.Is(err, errConnLost) && attempt == 0 && ctx.Err() == nil {
+		if errors.Is(err, errConnLost) && attempt == 0 && ctx.Err() == nil && (deadline.IsZero() || time.Now().Before(deadline)) {
 			continue
 		}
 		return resp, rtt, err
@@ -116,8 +140,11 @@ func (sc *streamConn) kill() {
 
 func (sc *streamConn) readLoop() {
 	defer sc.kill()
+	// Read whole TLS records at once rather than each length prefix and
+	// message separately.
+	r := bufio.NewReaderSize(sc.conn, 4096)
 	for {
-		msg, err := readFramed(sc.conn)
+		msg, err := readFramed(r)
 		if err != nil {
 			return
 		}
@@ -125,15 +152,16 @@ func (sc *streamConn) readLoop() {
 	}
 }
 
-func (sc *streamConn) exchange(ctx context.Context, query []byte) ([]byte, time.Duration, error) {
+// exchange sends query on sc and waits for the reply, as
+// streamTransport.exchange does.
+func (sc *streamConn) exchange(ctx context.Context, query []byte, expired <-chan time.Time, deadline time.Time) ([]byte, time.Duration, error) {
 	id, p := sc.pending.add(query)
-	defer sc.pending.remove(id, p)
-	sc.wmu.Lock()
-	if dl, ok := ctx.Deadline(); ok {
-		_ = sc.conn.SetWriteDeadline(dl)
-	} else {
-		_ = sc.conn.SetWriteDeadline(time.Time{})
+	// The write must not outlast the earlier deadline; zero means none.
+	if dl, ok := ctx.Deadline(); ok && (deadline.IsZero() || dl.Before(deadline)) {
+		deadline = dl
 	}
+	sc.wmu.Lock()
+	_ = sc.conn.SetWriteDeadline(deadline)
 	start := time.Now()
 	var err error
 	if sc.wbuf, err = appendFramed(sc.wbuf[:0], p.query); err == nil {
@@ -141,21 +169,29 @@ func (sc *streamConn) exchange(ctx context.Context, query []byte) ([]byte, time.
 	}
 	sc.wmu.Unlock()
 	if err != nil {
+		sc.pending.remove(id, p)
 		sc.kill()
 		return nil, 0, errConnLost
 	}
 	select {
 	case <-p.done:
-		return p.msg, p.at.Sub(start), nil
+		msg, at := p.reply()
+		return msg, at.Sub(start), nil
 	case <-sc.done:
 		// The reader may have delivered just before the connection died.
 		select {
 		case <-p.done:
-			return p.msg, p.at.Sub(start), nil
+			msg, at := p.reply()
+			return msg, at.Sub(start), nil
 		default:
 		}
+		sc.pending.remove(id, p)
 		return nil, 0, errConnLost
+	case <-expired:
+		sc.pending.remove(id, p)
+		return nil, 0, context.DeadlineExceeded
 	case <-ctx.Done():
+		sc.pending.remove(id, p)
 		return nil, 0, ctx.Err()
 	}
 }

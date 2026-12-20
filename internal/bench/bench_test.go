@@ -381,6 +381,60 @@ func TestRebindName(t *testing.T) {
 	}
 }
 
+// checkRebindingOn runs the rebinding check against a resolver serving h,
+// with the query timeout given, and times it.
+func checkRebindingOn(t *testing.T, h func([]byte) []byte, timeout time.Duration) (Rebinding, time.Duration) {
+	t.Helper()
+	cfg := testConfig(plain(dnstest.UDP(t, h), "r"))
+	cfg.Timeout = timeout
+	b := newBench(cfg)
+	tr, err := transport.New(b.res.Results[0].Resolver, cfg.Transport)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tr.Close()
+	b.transports[0] = tr
+	start := time.Now()
+	r := b.checkRebinding(context.Background(), 0)
+	return r, time.Since(start)
+}
+
+// TestRebindingTakesOneRoundTrip checks that the control lookup goes out
+// together with the others rather than before them.
+func TestRebindingTakesOneRoundTrip(t *testing.T) {
+	const latency = 300 * time.Millisecond
+	fake := &dnstest.Resolver{Latency: latency}
+	r, elapsed := checkRebindingOn(t, fake.Handle, time.Second)
+	if r.Unknown || len(r.Results) != len(rebindTargets) || r.Blocked() != 0 {
+		t.Errorf("rebinding = %+v, want every address returned", r)
+	}
+	if elapsed >= 2*latency {
+		t.Errorf("took %v; want one round trip of %v, not two", elapsed, latency)
+	}
+}
+
+// TestRebindingControlFails checks that a resolver through which the
+// rebinding test zone does not work is reported as untested, and that the
+// lookups of the other names stop rather than wait out their deadline.
+func TestRebindingControlFails(t *testing.T) {
+	control := rebindName(rebindControl, dnstest.RebindZone) + "."
+	timeout := time.Second // the other lookups would take twice this
+	r, elapsed := checkRebindingOn(t, func(q []byte) []byte {
+		// Refuse the control name; never answer the others.
+		if name, _, _ := dnswire.QuestionName(q); name != control {
+			return nil
+		}
+		resp, _ := dnswire.Reply(q, dnswire.ReplyOptions{RCode: dnswire.RCodeRefused})
+		return resp
+	}, timeout)
+	if !r.Tested || !r.Unknown || r.Results != nil {
+		t.Errorf("rebinding = %+v, want tested but unknown", r)
+	}
+	if elapsed >= timeout {
+		t.Errorf("took %v; the other lookups should stop when the control fails", elapsed)
+	}
+}
+
 // TestSidelining checks that a resolver is sidelined only after a streak of
 // lost queries that is long both in number and in time: a quarter of the
 // connectivity timeout.
@@ -390,7 +444,13 @@ func TestSidelining(t *testing.T) {
 	b := newBench(cfg)
 	ctx := context.Background()
 	lose := func() { b.record(ctx, 0, Cached, 0, 0, context.DeadlineExceeded) }
-	sidelined := func() bool { return b.res.Results[0].Status.Sidelined }
+	sidelined := func() bool {
+		st := b.res.Results[0].Status.Sidelined
+		if b.sidelined[0].Load() != st {
+			t.Fatalf("Status.Sidelined is %v, but the measurement loop sees %v", st, !st)
+		}
+		return st
+	}
 
 	// Many losses in quick succession, as a passing outage brings at a
 	// fast pace.

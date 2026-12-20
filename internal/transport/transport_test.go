@@ -284,6 +284,43 @@ func TestUDPExchangeTimeout(t *testing.T) {
 	})
 }
 
+// TestDoTExchangeTimeout covers the DoT transport's timeout fast path: a
+// lost query times out without costing the connection, which then serves
+// the next queries, and cancelling ctx still ends the wait.
+func TestDoTExchangeTimeout(t *testing.T) {
+	fake := &dnstest.Resolver{Known: map[string]netip.Addr{"example.com": netip.MustParseAddr("192.0.2.1")}}
+	tr := newTransport(t, resolver.DoT, dnstest.DoT(t, fake.Handle))
+	te := tr.(TimeoutExchanger)
+	ctx := context.Background()
+
+	fake.SetDropEvery(1) // drop every query
+	start := time.Now()
+	if _, _, err := te.ExchangeTimeout(ctx, query(t, "example.com"), 50*time.Millisecond); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("lost query: err = %v, want %v", err, context.DeadlineExceeded)
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Errorf("lost query took %v, want about 50ms", elapsed)
+	}
+
+	fake.SetDropEvery(0)
+	for range 3 {
+		resp, _, err := te.ExchangeTimeout(ctx, query(t, "example.com"), 5*time.Second)
+		if r, perr := dnswire.Parse(resp); err != nil || perr != nil || len(r.IPs()) != 1 {
+			t.Fatalf("got %+v, %v, %v; want the answer", r, err, perr)
+		}
+	}
+	if c := tr.Stats().Connects; c != 1 {
+		t.Errorf("Connects = %d, want 1: a timeout should not cost the connection", c)
+	}
+
+	fake.SetDropEvery(1)
+	cctx, cancel := context.WithCancel(ctx)
+	time.AfterFunc(20*time.Millisecond, cancel)
+	if _, _, err := te.ExchangeTimeout(cctx, query(t, "example.com"), time.Minute); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled query: err = %v, want %v", err, context.Canceled)
+	}
+}
+
 // TestPendingRemove checks that a query withdrawing after its reply leaves
 // its ID to whichever query has taken it since.
 func TestPendingRemove(t *testing.T) {
@@ -295,7 +332,7 @@ func TestPendingRemove(t *testing.T) {
 		t.Fatal("the reply was not claimed")
 	}
 	// Before the first query withdraws, a second draws the freed ID.
-	second := &pending{query: first.query, done: make(chan struct{})}
+	second := &pending{query: first.query, done: make(chan struct{}, 1)}
 	s.mu.Lock()
 	s.m[id] = second
 	s.mu.Unlock()

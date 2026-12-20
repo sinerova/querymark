@@ -62,6 +62,7 @@ func newBench(cfg Config) *bench {
 		events:       make(chan Event, 2*n+64),
 		transports:   make([]transport.Transport, n),
 		streaks:      make([]streak, n),
+		sidelined:    make([]atomic.Bool, n),
 		boot:         make(map[string]*bootEntry),
 		charPacer:    newPacer(cfg.Interval / 4),
 		connectPacer: newPacer(connect),
@@ -120,16 +121,25 @@ type bench struct {
 	mu      sync.Mutex // guards res and streaks
 	res     *Result
 	streaks []streak
+	// sidelined mirrors each resolver's Status.Sidelined, set under mu,
+	// for the measurement loop to read without it.
+	sidelined []atomic.Bool
 
 	bootMu sync.Mutex
 	boot   map[string]*bootEntry
 
 	lastAnswer atomic.Int64 // unix nanoseconds of the latest reply
 
-	progressMu   sync.Mutex
-	phaseStart   time.Time
-	lastProgress time.Time
+	progressMu sync.Mutex // guards phaseStart and serializes progress events
+	phaseStart time.Time
+	// progressDue is when the next progress event may go out, in
+	// monotonic nanoseconds since clockStart; zero means at once. Workers
+	// read it without progressMu, since most find it is not yet time.
+	progressDue atomic.Int64
 }
+
+// clockStart anchors the monotonic times kept as integers.
+var clockStart = time.Now()
 
 func (b *bench) run(ctx context.Context) (*Result, error) {
 	defer b.closeTransports()
@@ -257,7 +267,7 @@ rounds:
 		d.interval = spacing(b.cfg.Interval, b.active(live))
 		for _, k := range kinds {
 			for _, i := range order {
-				if b.sidelined(i) {
+				if b.sidelined[i].Load() {
 					b.progress(PhaseMeasure, int(done.Add(1)), total)
 					continue
 				}
@@ -307,12 +317,6 @@ func (b *bench) watchdog(ctx context.Context, cancel context.CancelCauseFunc) {
 			}
 		}
 	}
-}
-
-func (b *bench) sidelined(i int) bool {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.res.Results[i].Status.Sidelined
 }
 
 // active counts the resolvers in live that are not sidelined.
@@ -367,6 +371,7 @@ func (b *bench) record(ctx context.Context, i int, k Kind, rcode dnswire.RCode, 
 		t.Lost++
 		if b.streaks[i].lose(now, b.cfg.ConnectivityTimeout/4) && !r.Status.Sidelined {
 			r.Status.Sidelined = true
+			b.sidelined[i].Store(true)
 			st := r.Status
 			sideline = &st
 		}
@@ -452,7 +457,7 @@ func (b *bench) snapshot() *Result {
 func (b *bench) phase(ctx context.Context, p Phase) {
 	b.progressMu.Lock()
 	b.phaseStart = time.Now()
-	b.lastProgress = time.Time{}
+	b.progressDue.Store(0)
 	b.progressMu.Unlock()
 	b.send(ctx, PhaseEvent{Phase: p})
 }
@@ -468,12 +473,18 @@ func (b *bench) send(ctx context.Context, ev Event) {
 // progress sends a throttled, droppable progress event.
 func (b *bench) progress(p Phase, done, total int) {
 	now := time.Now()
+	t := int64(now.Sub(clockStart))
+	// Most calls come too soon after the last event: turn them away
+	// without contending for the lock.
+	if done < total && t < b.progressDue.Load() {
+		return
+	}
 	b.progressMu.Lock()
-	if done < total && now.Sub(b.lastProgress) < progressEvery {
+	if done < total && t < b.progressDue.Load() {
 		b.progressMu.Unlock()
 		return
 	}
-	b.lastProgress = now
+	b.progressDue.Store(t + int64(progressEvery))
 	elapsed := now.Sub(b.phaseStart)
 	b.progressMu.Unlock()
 	var remaining time.Duration

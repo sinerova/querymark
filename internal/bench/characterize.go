@@ -179,14 +179,22 @@ func (b *bench) checkRedirects(ctx context.Context, i int) Redirects {
 }
 
 // checkRebinding asks for public names that resolve to private addresses.
-// A protected resolver refuses to return them.
+// A protected resolver refuses to return them. A control name resolving to
+// a public address, asked at the same time, shows that the test zone works
+// through the resolver; if it does not, the other answers mean nothing and
+// their lookups are stopped.
 func (b *bench) checkRebinding(ctx context.Context, i int) Rebinding {
 	r := Rebinding{Tested: true}
-	resp, err := b.ask(ctx, i, rebindName(rebindControl, b.cfg.RebindZone), dnswire.TypeA, false)
-	if err != nil || !slices.Contains(resp.IPs(), rebindControl) {
-		r.Unknown = true
-		return r
-	}
+	rctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var control bool
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		resp, err := b.ask(rctx, i, rebindName(rebindControl, b.cfg.RebindZone), dnswire.TypeA, false)
+		if control = err == nil && slices.Contains(resp.IPs(), rebindControl); !control {
+			cancel()
+		}
+	})
 	resps := make([]*dnswire.Response, len(rebindTargets))
 	parallel(len(rebindTargets), func(k int) {
 		target := rebindTargets[k]
@@ -194,9 +202,10 @@ func (b *bench) checkRebinding(ctx context.Context, i int) Rebinding {
 		if target.Is6() {
 			qtype = dnswire.TypeAAAA
 		}
-		resps[k], _ = b.ask(ctx, i, rebindName(target, b.cfg.RebindZone), qtype, false)
+		resps[k], _ = b.ask(rctx, i, rebindName(target, b.cfg.RebindZone), qtype, false)
 	})
-	if ctx.Err() != nil {
+	wg.Wait()
+	if !control || ctx.Err() != nil {
 		r.Unknown = true
 		return r
 	}
