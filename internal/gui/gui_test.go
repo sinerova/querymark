@@ -404,7 +404,8 @@ func TestChartGeometry(t *testing.T) {
 			continue
 		}
 		if !o.wash.Visible() || o.wash.Position().X != g.plotX0 ||
-			math.Abs(float64(o.wash.Size().Width-(g.x(row.t[bench.Cached].Mean)-g.plotX0))) > 0.01 {
+			math.Abs(float64(o.wash.Size().Width-(g.x(row.t[bench.Cached].Mean)-g.plotX0))) > 0.01 ||
+			o.wash.Image != gradient(withAlpha(light[colorSeriesCached], 0x04), withAlpha(light[colorSeriesCached], 0x1E)) {
 			t.Errorf("row %d: wash %v %v", i, o.wash.Position(), o.wash.Size())
 		}
 		if !o.spans[0].Visible() || !o.spans[1].Visible() ||
@@ -449,16 +450,22 @@ func TestChartGeometry(t *testing.T) {
 	if got, want := c.body.rend.rows[sys].marks[bench.Uncached].FillColor, over(light[colorSurface], light[colorHighlight]); got != want {
 		t.Errorf("ring hollow on the highlighted row %v, want %v", got, want)
 	}
-	if o.spans[0].StartColor != withAlpha(light[colorSeriesCached], 0x70) || o.spans[0].EndColor != withAlpha(light[colorSeriesUncached], 0x70) {
-		t.Errorf("span 0 colors %v -> %v", o.spans[0].StartColor, o.spans[0].EndColor)
+	span := func(a uint8) image.Image {
+		return gradient(withAlpha(light[colorSeriesCached], a), withAlpha(light[colorSeriesUncached], a))
+	}
+	if o.spans[0].Image != span(0x70) {
+		t.Error("span 0 is not blended from the cached to the uncached color")
 	}
 	// The pointer strengthens a row's color-blended spans, and tints its ring's hollow.
 	origin := fyne.CurrentApp().Driver().AbsolutePositionForObject(c.body)
 	test.MoveMouse(w.Canvas(), origin.Add(fyne.NewPos(300, chartPadY+chartRowH/2)))
-	if o.spans[0].StartColor != withAlpha(light[colorSeriesCached], 0xB8) || o.marks[bench.Uncached].FillColor != over(light[colorSurface], light[colorHover]) {
-		t.Errorf("hovered: span %v, ring hollow %v", o.spans[0].StartColor, o.marks[bench.Uncached].FillColor)
+	if o.spans[0].Image != span(0xB8) || o.marks[bench.Uncached].FillColor != over(light[colorSurface], light[colorHover]) {
+		t.Errorf("hovered: span strengthened %v, ring hollow %v", o.spans[0].Image == span(0xB8), o.marks[bench.Uncached].FillColor)
 	}
 	test.MoveMouse(w.Canvas(), fyne.NewPos(0, 0))
+	if o.spans[0].Image != span(0x70) {
+		t.Error("span 0 stays strengthened once the pointer leaves")
+	}
 
 	// Rows are divided by quiet rules.
 	for i := range d.rows {
@@ -480,18 +487,24 @@ func TestChartGeometry(t *testing.T) {
 		t.Fatalf("baseline at %v, want a whole pixel by %v", x, g.x(base))
 	}
 	h := c.body.Size().Height
-	dashes := drawnDashes(c)
-	if n := int(math.Ceil(float64(h / (dashLen + dashGap)))); len(dashes) != n {
-		t.Fatalf("%d dashes down %v, want %d", len(dashes), h, n)
+	dash := drawnDash(c)
+	if dash == nil {
+		t.Fatal("no dashed line")
 	}
-	for i, dash := range dashes {
-		if dash.Position() != fyne.NewPos(x, float32(i*(dashLen+dashGap))) || dash.Size().Width != 1 ||
-			dash.FillColor != withAlpha(light[theme.ColorNamePrimary], 0x68) {
-			t.Errorf("dash %d at %v, size %v, %v", i, dash.Position(), dash.Size(), dash.FillColor)
+	if dash.Position() != fyne.NewPos(x, 0) || dash.Size() != fyne.NewSize(1, h) || dash.Image.Bounds().Dy() != int(math.Ceil(float64(h))) {
+		t.Errorf("dashed line at %v, size %v, %d pixels, want down %v from %v", dash.Position(), dash.Size(), dash.Image.Bounds().Dy(), h, x)
+	}
+	ink := withAlpha(light[theme.ColorNamePrimary], 0x68)
+	for y := range dash.Image.Bounds().Dy() {
+		want := color.NRGBA{}
+		if y%(dashLen+dashGap) < dashLen {
+			want = ink
+		}
+		if got := dash.Image.At(0, y); got != want {
+			t.Fatalf("dashed line at %d: %v, want %v", y, got, want)
 		}
 	}
-	if first, last := index(dashes[0]), index(dashes[len(dashes)-1]); first < index(c.body.rend.rows[len(d.rows)-1].rule) ||
-		last > index(c.body.rend.rows[0].marks[bench.DotCom]) {
+	if i := index(dash); i < index(c.body.rend.rows[len(d.rows)-1].rule) || i > index(c.body.rend.rows[0].marks[bench.DotCom]) {
 		t.Error("the dashed line is not between the rows' backgrounds and their marks")
 	}
 	ar := test.WidgetRenderer(c.axis).(*chartAxisRenderer)
@@ -582,21 +595,18 @@ func TestChartGeometry(t *testing.T) {
 	doc.Result.Results[0].Resolver.System = false
 	nd := buildChartData(newView(report.NewDocument("test", doc.Result), false), bench.Cached, bench.Kinds, nil)
 	c.SetData(nd)
-	if nd.hasBaseline() || len(drawnDashes(c)) != 0 || slices.Contains(ar.Objects(), fyne.CanvasObject(ar.notch)) {
-		t.Errorf("no baseline: %d dashes, notch drawn %v", len(drawnDashes(c)), slices.Contains(ar.Objects(), fyne.CanvasObject(ar.notch)))
+	if nd.hasBaseline() || drawnDash(c) != nil || slices.Contains(ar.Objects(), fyne.CanvasObject(ar.notch)) {
+		t.Errorf("no baseline: dashed line drawn %v, notch drawn %v", drawnDash(c) != nil, slices.Contains(ar.Objects(), fyne.CanvasObject(ar.notch)))
 	}
 }
 
-// drawnDashes are the dashes of the line at the user's own resolver that
-// the chart draws.
-func drawnDashes(c *barChart) []*canvas.Rectangle {
-	var drawn []*canvas.Rectangle
-	for _, d := range c.body.rend.dashes {
-		if slices.Contains(c.body.rend.Objects(), fyne.CanvasObject(d)) {
-			drawn = append(drawn, d)
-		}
+// drawnDash is the dashed line at the user's own resolver, if the chart
+// draws it.
+func drawnDash(c *barChart) *canvas.Image {
+	if d := c.body.rend.dash; slices.Contains(c.body.rend.Objects(), fyne.CanvasObject(d)) {
+		return d
 	}
-	return drawn
+	return nil
 }
 
 // TestChartSingleKind checks the distribution drawn for one lookup kind:
@@ -660,7 +670,7 @@ func TestChartSingleKind(t *testing.T) {
 		}
 	}
 	// The line at the user's own resolver follows the kind shown.
-	if base := v.baseline().res.Uncached.Mean; d.baselineVal != base || len(drawnDashes(c)) == 0 {
+	if base := v.baseline().res.Uncached.Mean; d.baselineVal != base || drawnDash(c) == nil {
 		t.Errorf("baseline %v, want the uncached mean %v", d.baselineVal, base)
 	}
 	// In the dark, the capsule's tint is stronger and the mean dot gets a soft halo.
@@ -1136,15 +1146,16 @@ func TestChartEdgeCases(t *testing.T) {
 		}
 	}
 
-	// So too the dashes of the line at the user's own resolver, drawn down
-	// a long chart and then a short one.
+	// So too the dashed line at the user's own resolver, drawn down a long
+	// chart and then a short one.
 	c.data.rows = slices.Repeat(few, 300/len(few)+1)
-	rend.Layout(fyne.NewSize(900, float32(len(c.data.rows)*chartRowH)))
-	long := len(c.body.rend.dashes)
+	long := len(c.data.rows) * chartRowH
+	rend.Layout(fyne.NewSize(900, float32(long)))
+	longPx := c.body.rend.dash.Image.Bounds().Dy()
 	c.data.rows = few
 	rend.Layout(fyne.NewSize(900, 400))
-	if got := c.body.rend.dashes; long <= chartKeepDashes || len(got) != int(math.Ceil(400.0/(dashLen+dashGap))) || cap(got) > chartKeepDashes {
-		t.Errorf("dashes: %d down the long chart, then %d with room for %d", long, len(got), cap(got))
+	if got := c.body.rend.dash.Image.Bounds().Dy(); longPx != long || got != 400 {
+		t.Errorf("dashed line: %d pixels down the long chart of %d, then %d down 400", longPx, long, got)
 	}
 
 	// Laid out at no size, as before the window is, it sizes nothing
@@ -3988,13 +3999,12 @@ func TestNoThemeOverridesOrNavigationLeaks(t *testing.T) {
 	}
 }
 
-func TestChartVirtualization(t *testing.T) {
-	test.NewTempApp(t).Settings().SetTheme(newTheme(ModeLight))
-	light := palettes[theme.VariantLight]
-
+// longChartData is a chart of 95 resolvers of every kind, the user's own
+// among them, their means moved by shift.
+func longChartData(shift float64) chartData {
 	d := chartData{kinds: bench.Kinds, valueKind: bench.Cached, baselineVal: 25}
 	for i := range 95 {
-		m := 8 + float64(i)*0.5
+		m := 8 + float64(i)*0.5 + shift
 		d.rows = append(d.rows, chartRow{
 			key:    fmt.Sprintf("r-%02d", i),
 			rank:   i + 1,
@@ -4009,7 +4019,49 @@ func TestChartVirtualization(t *testing.T) {
 			value: msText(m),
 		})
 	}
+	return d
+}
 
+// newLongChart is a scrolling chart of longChartData in a window.
+func newLongChart(tb testing.TB) *barChart {
+	test.NewTempApp(tb).Settings().SetTheme(newTheme(ModeLight))
+	c := newBarChart(true)
+	c.SetData(longChartData(0))
+	test.NewTempWindow(tb, c).Resize(fyne.NewSize(900, 700))
+	return c
+}
+
+// BenchmarkChartLayout lays out the rows in view as live updates move
+// their means, as every update, scroll and resize does.
+func BenchmarkChartLayout(b *testing.B) {
+	c := newLongChart(b)
+	ds := [2]chartData{longChartData(0), longChartData(0.3)}
+	for i := range ds {
+		ds[i].ensureScale()
+	}
+	size := c.body.Size()
+	b.ReportAllocs()
+	for i := 0; b.Loop(); i++ {
+		c.data = ds[i%2]
+		c.body.rend.Layout(size)
+	}
+}
+
+// BenchmarkChartRefreshRow restyles rows as the pointer moves down them.
+func BenchmarkChartRefreshRow(b *testing.B) {
+	c := newLongChart(b)
+	first, n := c.body.rend.first, c.body.rend.last-c.body.rend.first
+	b.ReportAllocs()
+	for i := 0; b.Loop(); i++ {
+		c.body.setHover(first + i%n)
+	}
+}
+
+func TestChartVirtualization(t *testing.T) {
+	test.NewTempApp(t).Settings().SetTheme(newTheme(ModeLight))
+	light := palettes[theme.VariantLight]
+
+	d := longChartData(0)
 	c := newBarChart(true)
 	c.SetData(d)
 	w := test.NewTempWindow(t, c)
@@ -4022,9 +4074,8 @@ func TestChartVirtualization(t *testing.T) {
 	if len(r.rows) >= 25 || r.first != 0 || r.last != len(r.rows) {
 		t.Fatalf("initial viewport laid out [%d,%d) (%d rows), want small virtualized window from 0", r.first, r.last, len(r.rows))
 	}
-	fullDashes := int(math.Ceil(float64(c.body.Size().Height / (dashLen + dashGap))))
-	if len(r.dashes) == 0 || len(r.dashes) >= fullDashes/2 {
-		t.Fatalf("initial viewport laid out %d dashes (full=%d), want virtualized slice", len(r.dashes), fullDashes)
+	if h := r.dash.Size().Height; h == 0 || h >= c.body.Size().Height/2 || r.dash.Image.Bounds().Dy() != int(math.Ceil(float64(h))) {
+		t.Fatalf("initial viewport laid out a dashed line %v long down %v, want just the part in view", h, c.body.Size().Height)
 	}
 
 	// Growing the window vertically without changing width must reveal newly
@@ -4051,8 +4102,15 @@ func TestChartVirtualization(t *testing.T) {
 	if lastObj.bg.FillColor != light[theme.ColorNameSelection] {
 		t.Errorf("row 94 FillColor = %v, want selection color", lastObj.bg.FillColor)
 	}
-	if len(r.dashes) == 0 || r.dashes[0].Position().Y != float32(r.dashFirst*(dashLen+dashGap)) {
-		t.Errorf("scrolled baseline dash misaligned: first=%d pos=%v", r.dashFirst, r.dashes[0].Position())
+	// The objects that showed the head show the tail now, their titles
+	// measured afresh.
+	for i := r.first; i < r.last; i++ {
+		if o := r.rowObj(i); o.title.Text != d.rows[i].title || o.title.Size() != o.title.MinSize() {
+			t.Errorf("row %d after End: title %q sized %v", i, o.title.Text, o.title.Size())
+		}
+	}
+	if top := r.dash.Position().Y; r.dashFirst == 0 || top != float32(r.dashFirst*(dashLen+dashGap)) || top+r.dash.Size().Height != c.body.Size().Height {
+		t.Errorf("scrolled dashed line misaligned: first=%d at %v, size %v", r.dashFirst, r.dash.Position(), r.dash.Size())
 	}
 
 	// Filtering to far fewer rows while scrolled near the bottom must clamp

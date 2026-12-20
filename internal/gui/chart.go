@@ -1,11 +1,14 @@
 package gui
 
 import (
+	"image"
 	"image/color"
+	"image/draw"
 	"math"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/canvas"
@@ -83,7 +86,7 @@ type chartRow struct {
 	key       string // stable identity, to keep the selection across updates
 	rank      int
 	title     string
-	proto     string // the protocol, under the title
+	proto     string // the protocol, under the title, and a separator when the address follows
 	address   string // after the protocol; empty when the title is the address
 	system    bool
 	t         [3]stats.Summary // per bench.Kind, in ms
@@ -186,6 +189,9 @@ func buildChartData(v *view, kind bench.Kind, kinds []bench.Kind, arrange func([
 			proto:   row.res.Resolver.Protocol.Label(),
 			address: displayAddress(row.address()),
 			system:  row.res.Resolver.System,
+		}
+		if cr.address != "" {
+			cr.proto += " · "
 		}
 		for _, k := range bench.Kinds {
 			cr.t[k] = row.res.Timing(k).Summary
@@ -542,7 +548,12 @@ var (
 )
 
 func (b *chartBody) CreateRenderer() fyne.WidgetRenderer {
-	b.rend = &chartBodyRenderer{b: b, base: canvas.NewLine(color.Transparent)}
+	b.rend = &chartBodyRenderer{
+		b:    b,
+		base: canvas.NewLine(color.Transparent),
+		// Scaled by whole pixels, so that the dashes stay crisp.
+		dash: &canvas.Image{ScaleMode: canvas.ImageScalePixels},
+	}
 	return b.rend
 }
 
@@ -670,10 +681,8 @@ func (b *chartBody) refreshRow(i int) {
 	if o == nil {
 		return
 	}
-	b.rend.styleRow(i, o)
+	b.rend.styleRow(i, o) // refreshes the spans whose gradients change
 	o.bg.Refresh()
-	o.spans[0].Refresh()
-	o.spans[1].Refresh()
 	o.marks[bench.Uncached].Refresh()
 }
 
@@ -688,10 +697,10 @@ type rowObjects struct {
 	value, delta   *canvas.Text
 
 	// Translucent Lunor-inspired gradient wash from 0 to the primary mean.
-	wash *canvas.LinearGradient
+	wash *canvas.Image
 	// Every kind's marks: color-blended spans between consecutive means,
 	// optional dark-mode glow halos, and each mean's mark.
-	spans    [2]*canvas.LinearGradient
+	spans    [2]*canvas.Image
 	spanCol  [2][2]color.Color // endpoint colors for hover/select restyling
 	spanLead bool              // spans[0] is an off-scale fade lead-in
 	halos    [3]*canvas.Rectangle
@@ -701,9 +710,26 @@ type rowObjects struct {
 	// The stub at the end of the plot that stands for marks past the scale.
 	stub *canvas.Rectangle
 
-	// The last ellipsized texts, to skip re-measuring unchanged ones.
-	rawTitle, rawAddr   string
-	titleMaxW, addrMaxW float32
+	// How the texts were last laid out, to skip re-measuring unchanged ones.
+	titleFit, protoFit, addrFit textFit
+}
+
+// textFit is how a row's text was last laid out: from what raw text, at
+// what size and to what width, and the size of the text shown.
+type textFit struct {
+	raw        string
+	size, maxW float32
+	shown      fyne.Size
+}
+
+// fit shows raw on t at size, ellipsized to maxW, and returns the size of
+// the text shown. Unchanged, it measures nothing.
+func (f *textFit) fit(t *canvas.Text, raw string, size, maxW float32) fyne.Size {
+	if raw != f.raw || size != f.size || maxW != f.maxW {
+		t.Text, t.TextSize = ellipsize(raw, size, t.TextStyle, maxW), size
+		*f = textFit{raw: raw, size: size, maxW: maxW, shown: t.MinSize()}
+	}
+	return f.shown
 }
 
 func newRowObjects() *rowObjects {
@@ -724,7 +750,7 @@ func newRowObjects() *rowObjects {
 		sysText: text(fyne.TextStyle{Bold: true}),
 		value:   text(mono),
 		delta:   text(mono),
-		wash:    canvas.NewHorizontalGradient(color.Transparent, color.Transparent),
+		wash:    newGradientImage(),
 		capsule: newRect(),
 		ci:      newRect(),
 		dotHalo: newRect(),
@@ -737,7 +763,7 @@ func newRowObjects() *rowObjects {
 	o.value.Alignment = fyne.TextAlignTrailing
 	o.delta.Alignment = fyne.TextAlignTrailing
 	for j := range o.spans {
-		o.spans[j] = canvas.NewHorizontalGradient(color.Transparent, color.Transparent)
+		o.spans[j] = newGradientImage()
 	}
 	for k := range o.marks {
 		o.halos[k] = newRect()
@@ -792,9 +818,9 @@ type chartBodyRenderer struct {
 	grid                []*canvas.Line
 	base                *canvas.Line
 	rows                []*rowObjects
-	first, last         int                 // half-open data row range currently in rows
-	dashes              []*canvas.Rectangle // the line at the user's own resolver
-	dashFirst, dashLast int                 // half-open dash index range currently in dashes
+	first, last         int           // half-open data row range currently in rows
+	dash                *canvas.Image // the line at the user's own resolver, where it is in view
+	dashFirst, dashLast int           // half-open dash index range currently in dash
 	objects             []fyne.CanvasObject
 }
 
@@ -852,10 +878,6 @@ func (r *chartBodyRenderer) visibleDashes(height, overscanPx float32) (first, la
 	last = clampInt(int(math.Ceil(hi/step)), first, total)
 	return first, last
 }
-
-// chartKeepDashes is how many dashes are kept for reuse, at least: enough
-// for chartKeepRows rows.
-const chartKeepDashes = chartKeepRows * chartRowH / (dashLen + dashGap)
 
 func (r *chartBodyRenderer) MinSize() fyne.Size {
 	n := len(r.b.chart.data.rows)
@@ -927,7 +949,6 @@ func (r *chartBodyRenderer) Layout(size fyne.Size) {
 	r.rows = reuse(r.rows, vis, chartKeepRows, newRowObjects)
 	if vis == 0 {
 		r.dashFirst, r.dashLast = 0, 0
-		r.dashes = reuse(r.dashes, 0, chartKeepDashes, newRect)
 		return
 	}
 
@@ -962,7 +983,9 @@ func (r *chartBodyRenderer) Layout(size fyne.Size) {
 }
 
 // layoutBaseline draws a dashed line down the chart at the user's own
-// resolver's mean, if it has one on the scale.
+// resolver's mean, if it has one on the scale: one image of the dashes in
+// view, from a whole dash step down the chart, so that they keep their
+// places as it scrolls.
 func (r *chartBodyRenderer) layoutBaseline(height float32, g *chartGeom) {
 	x, ok := r.b.chart.data.baselineX(g)
 	first, last := 0, 0
@@ -970,16 +993,35 @@ func (r *chartBodyRenderer) layoutBaseline(height float32, g *chartGeom) {
 		first, last = r.visibleDashes(height, chartOverscan*chartRowH)
 	}
 	r.dashFirst, r.dashLast = first, last
-	n := last - first
-	r.dashes = reuse(r.dashes, n, chartKeepDashes, newRect)
-	ink := withAlpha(themeColor(r.b.Theme(), theme.ColorNamePrimary), 0x68)
-	for j, dash := range r.dashes[:n] {
-		y := float32((first + j) * (dashLen + dashGap))
-		dash.FillColor = ink
-		dash.Move(fyne.NewPos(x, y))
-		dash.Resize(fyne.NewSize(1, min(dashLen, height-y)))
-		r.objects = append(r.objects, dash)
+	if first == last {
+		return
 	}
+	top := float32(first * (dashLen + dashGap))
+	h := min(float32(last*(dashLen+dashGap)), height) - top
+	ink := withAlpha(themeColor(r.b.Theme(), theme.ColorNamePrimary), 0x68)
+	// Its pixels are redrawn only for a new length or ink: its first is
+	// always a dash's.
+	rows := int(math.Ceil(float64(h)))
+	if img, _ := r.dash.Image.(*image.NRGBA); img == nil || img.Rect.Dy() != rows || img.NRGBAAt(0, 0) != ink {
+		r.dash.Image = dashedLine(rows, ink)
+		r.dash.Refresh()
+	}
+	r.dash.Move(fyne.NewPos(x, top))
+	r.dash.Resize(fyne.NewSize(1, h))
+	r.objects = append(r.objects, r.dash)
+}
+
+// dashedLine is a vertical dashed line in ink, a pixel wide and rows tall,
+// a pixel to a device-independent pixel: a dash at the top, then a gap,
+// and so on.
+func dashedLine(rows int, ink color.NRGBA) *image.NRGBA {
+	img := image.NewNRGBA(image.Rect(0, 0, 1, rows))
+	for y := range rows {
+		if y%(dashLen+dashGap) < dashLen {
+			img.SetNRGBA(0, y, ink)
+		}
+	}
+	return img
 }
 
 func (r *chartBodyRenderer) layoutRow(i int, o *rowObjects, size fyne.Size, g *chartGeom, p *rowInk) {
@@ -1011,12 +1053,8 @@ func (r *chartBodyRenderer) layoutRow(i int, o *rowObjects, size fyne.Size, g *c
 		stylePill(th, o.sysBg, o.sysText, toneAccent)
 		pill = pillSize(o.sysText).Width + 6
 	}
-	o.title.TextSize, o.title.Color = p.textSize, p.ink
-	if maxW := labelW - pill; o.rawTitle != row.title || o.titleMaxW != maxW {
-		o.title.Text = ellipsize(row.title, p.textSize, fyne.TextStyle{}, maxW)
-		o.rawTitle, o.titleMaxW = row.title, maxW
-	}
-	ts := o.title.MinSize()
+	o.title.Color = p.ink
+	ts := o.titleFit.fit(o.title, row.title, p.textSize, labelW-pill)
 	o.title.Move(fyne.NewPos(g.labelX0, top))
 	o.title.Resize(ts)
 	if row.system {
@@ -1025,20 +1063,12 @@ func (r *chartBodyRenderer) layoutRow(i int, o *rowObjects, size fyne.Size, g *c
 		placePill(o.sysBg, o.sysText, g.labelX0+ts.Width+6, top+p.titleH/2)
 	}
 
-	o.proto.Text, o.proto.TextSize, o.proto.Color = row.proto, p.smallSize, p.muted
-	if row.address != "" {
-		o.proto.Text += " · "
-	}
-	ps := o.proto.MinSize()
+	o.proto.Color, o.address.Color = p.muted, p.muted
+	ps := o.protoFit.fit(o.proto, row.proto, p.smallSize, math.MaxFloat32) // never cut short
 	o.proto.Move(fyne.NewPos(g.labelX0, sub+(p.addrH-ps.Height)/2))
 	o.proto.Resize(ps)
-	o.address.TextSize, o.address.Color = p.smallSize, p.muted
-	if maxW := labelW - ps.Width; o.rawAddr != row.address || o.addrMaxW != maxW {
-		o.address.Text = ellipsize(row.address, p.smallSize, o.address.TextStyle, maxW)
-		o.rawAddr, o.addrMaxW = row.address, maxW
-	}
 	o.address.Move(fyne.NewPos(g.labelX0+ps.Width, sub))
-	o.address.Resize(o.address.MinSize())
+	o.address.Resize(o.addrFit.fit(o.address, row.address, p.smallSize, labelW-ps.Width))
 
 	o.hideMarks()
 	if len(d.kinds) == 1 {
@@ -1101,6 +1131,50 @@ func placeHalo(m *canvas.Rectangle, x, cy float32, series color.Color) {
 	place(m, x, cy, markHalo)
 }
 
+// gradientW is the width of a gradient strip, in pixels. Fyne draws a
+// gradient by sampling its pixels' centers, so a strip of it stretched with
+// linear filtering draws the same ramp, but for half a strip pixel at
+// either end.
+const gradientW = 64
+
+// gradients holds the horizontal gradient strips drawn so far. It stays
+// small: a few series colors at a few opacities, in two palettes.
+var gradients = struct {
+	sync.Mutex
+	m map[[2]color.NRGBA]image.Image
+}{m: make(map[[2]color.NRGBA]image.Image)}
+
+// gradient is a strip of the horizontal gradient from start to end,
+// premultiplied as the GPU takes it.
+func gradient(start, end color.NRGBA) image.Image {
+	key := [2]color.NRGBA{start, end}
+	gradients.Lock()
+	defer gradients.Unlock()
+	if img, ok := gradients.m[key]; ok {
+		return img
+	}
+	img := image.NewRGBA(image.Rect(0, 0, gradientW, 1))
+	draw.Draw(img, img.Rect, canvas.NewHorizontalGradient(start, end).Generate(gradientW, 1), image.Point{}, draw.Src)
+	gradients.m[key] = img
+	return img
+}
+
+// newGradientImage is an image for setGradient, stretched by the GPU alone.
+func newGradientImage() *canvas.Image {
+	return &canvas.Image{ScaleMode: canvas.ImageScaleFastest}
+}
+
+// setGradient stretches the gradient from start to end over m. A
+// canvas.LinearGradient is rasterized afresh, at its full size, whenever
+// the chart refreshes or it resizes; m only uploads its strip again, and
+// only when its gradient or size changes.
+func setGradient(m *canvas.Image, start, end color.NRGBA) {
+	if img := gradient(start, end); m.Image != img {
+		m.Image = img
+		m.Refresh()
+	}
+}
+
 // layoutWash draws a translucent Lunor-inspired horizontal gradient bar from
 // the chart baseline to x1, fading in toward the primary mean mark.
 func layoutWash(o *rowObjects, series color.Color, x1, cy float32, g *chartGeom, p *rowInk) {
@@ -1108,8 +1182,7 @@ func layoutWash(o *rowObjects, series color.Color, x1, cy float32, g *chartGeom,
 	if w < 2 {
 		return
 	}
-	o.wash.StartColor = withAlpha(series, 0x04)
-	o.wash.EndColor = withAlpha(series, p.washEnd)
+	setGradient(o.wash, withAlpha(series, 0x04), withAlpha(series, p.washEnd))
 	o.wash.Move(fyne.NewPos(g.plotX0, cy-gradBarH/2))
 	o.wash.Resize(fyne.NewSize(w, gradBarH))
 	o.wash.Show()
@@ -1308,8 +1381,7 @@ func (r *chartBodyRenderer) styleRow(i int, o *rowObjects) {
 			if j == 0 && o.spanLead {
 				startA = 0x10
 			}
-			sp.StartColor = withAlpha(o.spanCol[j][0], startA)
-			sp.EndColor = withAlpha(o.spanCol[j][1], spanA)
+			setGradient(sp, withAlpha(o.spanCol[j][0], startA), withAlpha(o.spanCol[j][1], spanA))
 		}
 	}
 	o.marks[bench.Uncached].FillColor = over(themeColor(th, colorSurface), bg)
