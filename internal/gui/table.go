@@ -141,6 +141,18 @@ type resultsTable struct {
 	leftClip *container.Scroll
 	body     *tableGrid
 	scroll   *container.Scroll
+
+	bound  tableWindow   // what the cells in view were last bound for
+	offset fyne.Position // the scroll offset the sticky cells follow
+}
+
+// tableWindow is what a resultsTable's cells are bound for: its size, and
+// the rows [firstRow, lastRow) and scrollable columns [firstCol, lastCol)
+// in view.
+type tableWindow struct {
+	size              fyne.Size
+	firstRow, lastRow int
+	firstCol, lastCol int
 }
 
 var _ fyne.Focusable = (*resultsTable)(nil)
@@ -166,7 +178,7 @@ func newResultsTable(tv *tableView) *resultsTable {
 	t.leftClip = container.NewScroll(t.left)
 	t.leftClip.Direction = container.ScrollNone
 	t.scroll = container.NewScroll(t.body)
-	t.scroll.OnScrolled = func(fyne.Position) { t.sync() }
+	t.scroll.OnScrolled = func(fyne.Position) { t.sync(false) }
 	t.ExtendBaseWidget(t)
 	return t
 }
@@ -196,7 +208,7 @@ func (t *resultsTable) scrollToRow(row int) {
 	default:
 		return
 	}
-	t.sync()
+	t.sync(false)
 }
 
 func (t *resultsTable) refreshRow(row int) {
@@ -210,8 +222,12 @@ func (t *resultsTable) refreshRow(row int) {
 }
 
 // sync lays out and populates the cells currently in view across all four
-// regions (corner, scrollable header, sticky left columns and body).
-func (t *resultsTable) sync() {
+// regions (corner, scrollable header, sticky left columns and body). It
+// binds the cells to their rows and columns only when rebind is set, as
+// for new data, or when the size or the rows or columns in view changed:
+// scrolling within them moves the body as a whole, so then only the sticky
+// cells that follow the scroll offset move.
+func (t *resultsTable) sync(rebind bool) {
 	nRows := len(t.tv.rows)
 	nCols := len(columns)
 	stick := min(tableSticky, nCols)
@@ -235,21 +251,6 @@ func (t *resultsTable) sync() {
 		t.scroll.Offset = fyne.NewPos(offX, offY)
 	}
 
-	mk := func() *tableCell { return newTableCell(t.tv) }
-
-	// Corner headers: sticky columns in the header row.
-	if headerH > 0 && sw > 0 {
-		t.corner.setCount(stick, stick, mk)
-		for col := range stick {
-			c := t.corner.cells[col]
-			c.Move(fyne.NewPos(t.colX[col], 0))
-			c.Resize(fyne.NewSize(columns[col].width, headerH))
-			c.show(-1, col)
-		}
-	} else {
-		t.corner.setCount(0, stick, mk)
-	}
-
 	// Visible scrollable columns (col >= stick).
 	firstCol, lastCol := nCols, nCols
 	if bw > 0 {
@@ -269,6 +270,36 @@ func (t *resultsTable) sync() {
 	}
 	visCols := max(lastCol-firstCol, 0)
 
+	// Visible data rows.
+	firstRow, lastRow := 0, 0
+	if nRows > 0 && bh > 0 {
+		firstRow = min(int(offY/tableRowH), nRows)
+		lastRow = min(int(math.Ceil(float64((offY+bh)/tableRowH))), nRows)
+	}
+	visRows := max(lastRow-firstRow, 0)
+
+	win := tableWindow{size, firstRow, lastRow, firstCol, lastCol}
+	if !rebind && win == t.bound {
+		t.follow(offX, offY)
+		return
+	}
+	t.bound, t.offset = win, fyne.NewPos(offX, offY)
+
+	mk := func() *tableCell { return newTableCell(t.tv) }
+
+	// Corner headers: sticky columns in the header row.
+	if headerH > 0 && sw > 0 {
+		t.corner.setCount(stick, stick, mk)
+		for col := range stick {
+			c := t.corner.cells[col]
+			c.Move(fyne.NewPos(t.colX[col], 0))
+			c.Resize(fyne.NewSize(columns[col].width, headerH))
+			c.show(-1, col)
+		}
+	} else {
+		t.corner.setCount(0, stick, mk)
+	}
+
 	// Scrollable header row.
 	if headerH > 0 && visCols > 0 {
 		t.top.setCount(visCols, nCols, mk)
@@ -282,14 +313,6 @@ func (t *resultsTable) sync() {
 	} else {
 		t.top.setCount(0, nCols, mk)
 	}
-
-	// Visible data rows.
-	firstRow, lastRow := 0, 0
-	if nRows > 0 && bh > 0 {
-		firstRow = min(int(offY/tableRowH), nRows)
-		lastRow = min(int(math.Ceil(float64((offY+bh)/tableRowH))), nRows)
-	}
-	visRows := max(lastRow-firstRow, 0)
 
 	// Sticky leading columns.
 	if sw > 0 && visRows > 0 && stick > 0 {
@@ -332,6 +355,26 @@ func (t *resultsTable) sync() {
 	}
 }
 
+// follow moves the sticky cells to follow the scroll offset within the
+// cells in view: the header row sideways, the leading columns up and down.
+func (t *resultsTable) follow(offX, offY float32) {
+	if offX != t.offset.X {
+		for _, o := range t.top.objects {
+			c := o.(*tableCell)
+			c.Move(fyne.NewPos(t.colX[c.col]-t.stickyW-offX, 0))
+		}
+		canvas.Refresh(t.top)
+	}
+	if offY != t.offset.Y {
+		for _, o := range t.left.objects {
+			c := o.(*tableCell)
+			c.Move(fyne.NewPos(t.colX[c.col], float32(c.row*tableRowH)-offY))
+		}
+		canvas.Refresh(t.left)
+	}
+	t.offset = fyne.NewPos(offX, offY)
+}
+
 type resultsTableRenderer struct {
 	t *resultsTable
 }
@@ -355,7 +398,7 @@ func (r *resultsTableRenderer) Layout(size fyne.Size) {
 	t.leftClip.Resize(fyne.NewSize(sw, bh))
 	t.scroll.Move(fyne.NewPos(sw, headerH))
 	t.scroll.Resize(fyne.NewSize(bw, bh))
-	t.sync()
+	t.sync(false)
 	t.scroll.Refresh()
 }
 
@@ -366,7 +409,7 @@ func (r *resultsTableRenderer) Objects() []fyne.CanvasObject {
 func (r *resultsTableRenderer) Destroy() {}
 
 func (r *resultsTableRenderer) Refresh() {
-	r.t.sync()
+	r.t.sync(true)
 	r.t.scroll.Refresh()
 	r.t.topClip.Refresh()
 	r.t.leftClip.Refresh()
@@ -628,7 +671,8 @@ type tableCellRenderer struct {
 	bg, top, rule *canvas.Rectangle // top and rule outline a focused row
 	text          *canvas.Text
 	objects       []fyne.CanvasObject
-	fitted        fitKey // what text.Text was last fitted for
+	fitted        fitKey  // what text.Text was last fitted for
+	textH         float32 // text's height, measured when fitted
 }
 
 func (r *tableCellRenderer) MinSize() fyne.Size {
@@ -667,10 +711,11 @@ func (r *tableCellRenderer) Layout(size fyne.Size) {
 		r.text.Alignment = fyne.TextAlignTrailing
 	}
 	w := size.Width - 2*cellPadX
-	fit(r.text, &r.fitted, text, w)
-	h := r.text.MinSize().Height
-	r.text.Move(fyne.NewPos(cellPadX, (size.Height-h)/2))
-	r.text.Resize(fyne.NewSize(w, h))
+	if fit(r.text, &r.fitted, text, w) {
+		r.textH = r.text.MinSize().Height
+	}
+	r.text.Move(fyne.NewPos(cellPadX, (size.Height-r.textH)/2))
+	r.text.Resize(fyne.NewSize(w, r.textH))
 }
 
 // styleHeader styles the cell as col's heading, and returns its text: the
