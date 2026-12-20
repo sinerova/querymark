@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"strings"
 
 	"golang.org/x/net/dns/dnsmessage"
 )
@@ -70,81 +71,91 @@ type Query struct {
 
 // Pack encodes q, appending to buf[:0]. It does not allocate when buf has
 // room for the message.
+//
+// A query is always one question and at most one OPT record, so Pack
+// writes the wire format directly; the output is the same as
+// dnsmessage.Builder's, byte for byte.
 func (q Query) Pack(buf []byte) ([]byte, error) {
-	name, err := newName(q.Name)
+	flags := uint16(1 << 8) // RD
+	if q.CD {
+		flags |= 1 << 4
+	}
+	var arcount byte
+	if q.UDPSize > 0 {
+		arcount = 1
+	}
+	b := binary.BigEndian.AppendUint16(buf[:0], q.ID)
+	b = binary.BigEndian.AppendUint16(b, flags)
+	b = append(b, 0, 1, 0, 0, 0, 0, 0, arcount) // QDCOUNT, ANCOUNT, NSCOUNT, ARCOUNT
+	b, err := appendName(b, q.Name)
 	if err != nil {
 		return nil, err
 	}
-	pad := -1
-	if q.Pad && q.UDPSize > 0 {
-		// Uncompressed wire length of a single-question query with OPT + padding:
-		// 12-byte header + wire name + 4-byte qtype/qclass + 11-byte OPT header + 4-byte option header.
-		wireNameLen := int(name.Length) + 1
-		if name.Length == 1 && name.Data[0] == '.' {
-			wireNameLen = 1
-		}
-		total := HeaderLen + wireNameLen + 4 + 11 + 4
-		pad = (paddingBlock - total%paddingBlock) % paddingBlock
+	b = binary.BigEndian.AppendUint16(b, uint16(q.Type))
+	b = binary.BigEndian.AppendUint16(b, uint16(dnsmessage.ClassINET))
+	if q.UDPSize == 0 {
+		return b, nil
 	}
-	return q.pack(buf, name, pad)
+
+	// The EDNS(0) OPT record (RFC 6891): the root name, the payload size in
+	// place of a class, and the DO bit in the TTL.
+	var ttl uint32
+	if q.DO {
+		ttl = 1 << 15
+	}
+	b = append(b, 0)
+	b = binary.BigEndian.AppendUint16(b, uint16(dnsmessage.TypeOPT))
+	b = binary.BigEndian.AppendUint16(b, q.UDPSize)
+	b = binary.BigEndian.AppendUint32(b, ttl)
+	if !q.Pad {
+		return binary.BigEndian.AppendUint16(b, 0), nil // RDLENGTH
+	}
+	// Pad the message, counting RDLENGTH and the option's own 4-byte
+	// header, to a multiple of paddingBlock.
+	pad := (paddingBlock - (len(b)+2+4)%paddingBlock) % paddingBlock
+	b = binary.BigEndian.AppendUint16(b, uint16(4+pad)) // RDLENGTH
+	b = binary.BigEndian.AppendUint16(b, optionCodePadding)
+	b = binary.BigEndian.AppendUint16(b, uint16(pad))
+	return append(b, zeroPad[:pad]...), nil
 }
 
-func (q Query) pack(buf []byte, name dnsmessage.Name, pad int) ([]byte, error) {
-	b := dnsmessage.NewBuilder(buf[:0], dnsmessage.Header{
-		ID:               q.ID,
-		RecursionDesired: true,
-		CheckingDisabled: q.CD,
-	})
-	// No compression: a query holds a single name, so there is nothing to
-	// compress, and the compression map would cost an allocation.
-	if err := b.StartQuestions(); err != nil {
-		return nil, err
-	}
-	if err := b.Question(dnsmessage.Question{Name: name, Type: q.Type, Class: dnsmessage.ClassINET}); err != nil {
-		return nil, err
-	}
-	if q.UDPSize > 0 {
-		if err := b.StartAdditionals(); err != nil {
-			return nil, err
-		}
-		var rh dnsmessage.ResourceHeader
-		if err := rh.SetEDNS0(int(q.UDPSize), dnsmessage.RCodeSuccess, q.DO); err != nil {
-			return nil, err
-		}
-		var opt dnsmessage.OPTResource
-		if pad >= 0 {
-			opt.Options = []dnsmessage.Option{{Code: optionCodePadding, Data: zeroPad[:pad]}}
-		}
-		if err := b.OPTResource(rh, opt); err != nil {
-			return nil, err
-		}
-	}
-	return b.Finish()
-}
+// Limits on names and labels in wire format (RFC 1035).
+const (
+	maxNameLen  = 255
+	maxLabelLen = 63
+)
 
-// newName returns s as a fully qualified name. It builds the name in place
-// rather than appending a dot to s, so it does not allocate.
-func newName(s string) (dnsmessage.Name, error) {
-	var n dnsmessage.Name
-	if s == "" {
-		return n, errors.New("dnswire: empty name")
+// appendName appends name to b in uncompressed wire format. It accepts
+// what dnsmessage does: "." is the root, a trailing dot is otherwise
+// optional, and every label is 1 to 63 bytes long.
+func appendName(b []byte, name string) ([]byte, error) {
+	if name == "" {
+		return nil, errors.New("dnswire: empty name")
 	}
-	fqdn := s[len(s)-1] == '.'
-	size := len(s)
-	if !fqdn {
-		size++
+	rest := strings.TrimSuffix(name, ".")
+	if rest == "" {
+		return append(b, 0), nil
 	}
-	if size > len(n.Data) {
-		if !fqdn {
-			s += "."
+	// The wire form adds a length byte in front and the root label's zero
+	// byte at the end; the dots in between become length bytes.
+	if len(rest)+2 > maxNameLen {
+		return nil, fmt.Errorf("dnswire: invalid name %q: too long", name)
+	}
+	for {
+		label, tail, more := strings.Cut(rest, ".")
+		switch {
+		case label == "":
+			return nil, fmt.Errorf("dnswire: invalid name %q: empty label", name)
+		case len(label) > maxLabelLen:
+			return nil, fmt.Errorf("dnswire: invalid name %q: label longer than 63 bytes", name)
 		}
-		_, err := dnsmessage.NewName(s) // fails: the name is too long
-		return n, fmt.Errorf("dnswire: invalid name %q: %w", s, err)
+		b = append(b, byte(len(label)))
+		b = append(b, label...)
+		if !more {
+			return append(b, 0), nil
+		}
+		rest = tail
 	}
-	copy(n.Data[:], s)
-	n.Data[size-1] = '.'
-	n.Length = uint8(size)
-	return n, nil
 }
 
 // ID returns the message ID of msg, or 0 if msg is too short.
@@ -306,6 +317,61 @@ func (r *Response) IPs() []netip.Addr {
 // (name compared case-insensitively, type and class equal). Transports use
 // it to make sure a response belongs to the query it is matched with.
 func SameQuestion(a, b []byte) bool {
+	// A reply nearly always repeats the query's question uncompressed,
+	// which equalQuestions confirms without parsing. Anything else, such as
+	// a compressed name, a malformed one, or a different question, is left
+	// to the parser.
+	return equalQuestions(a, b) || sameParsedQuestion(a, b)
+}
+
+// equalQuestions reports whether a and b start with the same question,
+// written without compression. It only reports a match that
+// sameParsedQuestion would also report: false means "not sure", not
+// "different".
+func equalQuestions(a, b []byte) bool {
+	if len(a) < HeaderLen || len(b) < HeaderLen ||
+		binary.BigEndian.Uint16(a[4:]) == 0 || binary.BigEndian.Uint16(b[4:]) == 0 {
+		return false
+	}
+	// The names have the same labels, so the two walks stay in step.
+	i := HeaderLen
+	for {
+		if i >= len(a) || i >= len(b) || a[i] != b[i] {
+			return false
+		}
+		n := int(a[i])
+		i++
+		if n == 0 {
+			break
+		}
+		// Lengths above maxLabelLen mark pointers and reserved label types.
+		if n > maxLabelLen || i+n > len(a) || i+n > len(b) {
+			return false
+		}
+		for j := i; j < i+n; j++ {
+			// The parser rejects labels that contain dots.
+			if a[j] == '.' || !equalFoldASCII(a[j], b[j]) {
+				return false
+			}
+		}
+		i += n
+	}
+	return i-HeaderLen <= maxNameLen &&
+		len(a) >= i+4 && len(b) >= i+4 && bytes.Equal(a[i:i+4], b[i:i+4]) // QTYPE, QCLASS
+}
+
+// equalFoldASCII reports whether x and y are equal, ignoring the case of
+// ASCII letters.
+func equalFoldASCII(x, y byte) bool {
+	if x == y {
+		return true
+	}
+	x |= 0x20
+	return x == y|0x20 && 'a' <= x && x <= 'z'
+}
+
+// sameParsedQuestion is SameQuestion for any pair of messages.
+func sameParsedQuestion(a, b []byte) bool {
 	qa, ok := firstQuestion(a)
 	if !ok {
 		return false
