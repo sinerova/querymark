@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"github.com/sinerova/querymark/internal/dnstest"
 	"github.com/sinerova/querymark/internal/dnswire"
 	"github.com/sinerova/querymark/internal/resolver"
+	"github.com/sinerova/querymark/internal/stats"
 )
 
 // echoUDP serves a minimal resolver on a loopback UDP port. It turns each
@@ -91,23 +93,95 @@ func BenchmarkEngineNoPacing(b *testing.B) {
 	b.ReportMetric(float64(after.TotalAlloc-before.TotalAlloc)/q, "B/query")
 }
 
+// measureKind maps a query's question name to the measurement Kind it
+// belongs to in TestEngineScaleAndAccuracy. Queries belonging solely to
+// characterization (rebind, DNSSEC, random TLDs, www.<random>.com) return
+// false.
+func measureKind(q []byte) (Kind, bool) {
+	name, _, ok := dnswire.QuestionName(q)
+	if !ok {
+		return 0, false
+	}
+	name = strings.ToLower(strings.TrimSuffix(name, "."))
+	for _, d := range testDomains {
+		if name == d {
+			return Cached, true
+		}
+		if strings.HasSuffix(name, "."+d) {
+			return Uncached, true
+		}
+	}
+	if strings.HasSuffix(name, ".com") && strings.Count(name, ".") == 1 {
+		return DotCom, true
+	}
+	return 0, false
+}
+
+// dwellRecorder records how long a fake resolver actually spent handling
+// each query, by Kind. Comparing Querymark's reported RTT against the
+// server's measured handling time rather than the nominal sleep duration
+// separates Querymark's own timing overhead from OS timer coalescing and
+// VM scheduling jitter inside dnstest's time.Sleep.
+type dwellRecorder struct {
+	mu   sync.Mutex
+	held [3][]float64
+}
+
+func (r *dwellRecorder) wrap(h func([]byte) []byte) func([]byte) []byte {
+	return func(q []byte) []byte {
+		start := time.Now()
+		resp := h(q)
+		held := time.Since(start)
+		if resp != nil {
+			if k, ok := measureKind(q); ok {
+				r.mu.Lock()
+				r.held[k] = append(r.held[k], ms(held))
+				r.mu.Unlock()
+			}
+		}
+		return resp
+	}
+}
+
+// meanLast returns the mean of the last n recorded durations for kind k.
+// Because warm-up waits for every reply before measurement begins, and
+// wrap records each duration before the reply is written back, the last
+// cfg.Rounds entries are the exact measurement rounds. Using stats.Summarize
+// matches the sorted float64 summation order of Timing.Mean, so equal
+// durations on coarse clocks (such as Windows) never round below zero.
+func (r *dwellRecorder) meanLast(k Kind, n int) (float64, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	ds := r.held[k]
+	if len(ds) < n {
+		return 0, false
+	}
+	return stats.Summarize(ds[len(ds)-n:]).Mean, true
+}
+
 // TestEngineScaleAndAccuracy benchmarks 60 fake resolvers at the default
 // pace, with DNSSEC testing on: 55 healthy ones with latencies from 5 to
 // 100 ms, 2 lossy and 3 dead. Every healthy resolver must be timed at the
-// latency it injects, give or take scheduling noise.
+// latency it actually takes to answer, give or take loopback and client
+// scheduling noise.
 func TestEngineScaleAndAccuracy(t *testing.T) {
 	if testing.Short() {
 		t.Skip("benchmarks 60 resolvers for about 10 s")
 	}
 	const healthy, lossy, dead = 55, 2, 3
+	type healthyExpect struct {
+		latency time.Duration
+		dwell   *dwellRecorder
+	}
 	var rs []resolver.Resolver
-	latency := make(map[string]time.Duration)
+	expected := make(map[string]healthyExpect, healthy)
 	for k := range healthy {
 		l := time.Duration(5+k*95/(healthy-1)) * time.Millisecond
 		fake := &dnstest.Resolver{Latency: l, Known: known(), Validate: k%2 == 0}
 		name := "healthy-" + strconv.Itoa(k)
-		latency[name] = l
-		rs = append(rs, plain(dnstest.UDP(t, fake.Handle), name))
+		dwell := &dwellRecorder{}
+		expected[name] = healthyExpect{latency: l, dwell: dwell}
+		rs = append(rs, plain(dnstest.UDP(t, dwell.wrap(fake.Handle)), name))
 	}
 	for k := range lossy {
 		fake := &dnstest.Resolver{Latency: 20 * time.Millisecond, Known: known(), DropEvery: 10}
@@ -138,13 +212,13 @@ func TestEngineScaleAndAccuracy(t *testing.T) {
 	}
 	clock.log(t)
 
-	// Loopback, timers and scheduling add a little to the injected
-	// latency, never take from it.
+	// Loopback and client-side scheduling add a little to the time the
+	// fake resolver actually spent handling each query, never take from it.
 	const slack = 3.0 // ms
-	worst := 0.0
+	worst, worstNominal := 0.0, 0.0
 	for _, r := range res.Results {
 		name := r.Resolver.Name
-		want, ok := latency[name]
+		want, ok := expected[name]
 		switch {
 		case ok:
 			if r.Status.State != StateOK || r.Status.Sidelined {
@@ -153,11 +227,25 @@ func TestEngineScaleAndAccuracy(t *testing.T) {
 			}
 			for _, k := range Kinds {
 				tm := r.Timing(k)
-				over := tm.Mean - ms(want)
+				if tm.Answered != cfg.Rounds {
+					t.Errorf("%s %s: answered %d of %d", name, k, tm.Answered, cfg.Rounds)
+					continue
+				}
+				serverMean, ok := want.dwell.meanLast(k, cfg.Rounds)
+				if !ok {
+					t.Errorf("%s %s: server recorded fewer than %d queries", name, k, cfg.Rounds)
+					continue
+				}
+				if serverMean < ms(want.latency) {
+					t.Errorf("%s %s: server handled in %.2f ms, below injected latency %v",
+						name, k, serverMean, want.latency)
+				}
+				over := tm.Mean - serverMean
 				worst = max(worst, over)
-				if tm.Answered != cfg.Rounds || over < 0 || over > slack {
-					t.Errorf("%s %s: answered %d of %d, mean %.2f ms, want %v + [0, %.0f] ms",
-						name, k, tm.Answered, cfg.Rounds, tm.Mean, want, slack)
+				worstNominal = max(worstNominal, tm.Mean-ms(want.latency))
+				if over < 0 || over > slack {
+					t.Errorf("%s %s: mean %.2f ms, server handled in %.2f ms, want +[0, %.0f] ms",
+						name, k, tm.Mean, serverMean, slack)
 				}
 			}
 		case strings.HasPrefix(name, "lossy"):
@@ -170,5 +258,5 @@ func TestEngineScaleAndAccuracy(t *testing.T) {
 			}
 		}
 	}
-	t.Logf("largest excess of a mean over its injected latency: %.2f ms", worst)
+	t.Logf("largest excess of a mean over server handling time: %.2f ms (over nominal latency: %.2f ms)", worst, worstNominal)
 }
