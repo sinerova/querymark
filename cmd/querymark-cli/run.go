@@ -15,6 +15,7 @@ import (
 
 	"github.com/sinerova/querymark/data"
 	"github.com/sinerova/querymark/internal/bench"
+	"github.com/sinerova/querymark/internal/buildinfo"
 	"github.com/sinerova/querymark/internal/history"
 	"github.com/sinerova/querymark/internal/report"
 )
@@ -105,7 +106,7 @@ func cmdRun(args []string, stdout, stderr io.Writer) error {
 	prog.finish()
 	res, runErr := run.Wait()
 
-	doc := report.NewDocument(version, res)
+	doc := report.NewDocument(buildinfo.Version(version), res)
 	if runErr == nil && !*noSave {
 		path, err := saveRun(doc)
 		if err != nil {

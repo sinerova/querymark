@@ -130,7 +130,7 @@ func TestHistoryUnavailable(t *testing.T) {
 	}
 	code, stdout, stderr := run(t, "run", "-no-builtin", "-no-system", "-quiet",
 		"-add", dnstest.UDP(t, works.Handle).String(), "-domains", domains, "-rounds", "1", "-timeout", "300ms")
-	if code != exitOK || !strings.Contains(stdout, "Conclusions:") || !strings.Contains(stderr, "warning: could not save the run") {
+	if code != exitOK || !strings.HasPrefix(stdout, "Querymark dev: ") || !strings.Contains(stderr, "warning: could not save the run") {
 		t.Errorf("exit %d\nstdout: %s\nstderr: %s", code, stdout, stderr)
 	}
 }
