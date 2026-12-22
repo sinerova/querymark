@@ -634,9 +634,7 @@ func (c *tableCell) Tapped(*fyne.PointEvent) {
 		return
 	}
 	c.tv.selectRow(c.row)
-	if cv := fyne.CurrentApp().Driver().CanvasForObject(c.tv.table); cv != nil {
-		cv.Focus(c.tv.table)
-	}
+	requestFocus(c.tv.table)
 }
 
 func (c *tableCell) MouseIn(*desktop.MouseEvent)    { c.tv.setHover(c.row) }

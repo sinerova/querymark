@@ -574,9 +574,7 @@ func (b *chartBody) MouseOut()                        { b.setHover(-1) }
 
 func (b *chartBody) Tapped(e *fyne.PointEvent) {
 	b.chart.selectRow(b.rowAt(e.Position))
-	if c := fyne.CurrentApp().Driver().CanvasForObject(b); c != nil {
-		c.Focus(b)
-	}
+	requestFocus(b)
 }
 
 func (b *chartBody) FocusGained() {

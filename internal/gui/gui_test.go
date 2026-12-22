@@ -2913,6 +2913,11 @@ func TestButton(t *testing.T) {
 		t.Errorf("pressed: fill %v", bg.FillColor)
 	}
 	b.MouseUp(primary)
+	if bg.FillColor != hovered {
+		t.Errorf("let go: fill %v, want %v", bg.FillColor, hovered)
+	}
+	// Leaving it with the mouse button down ends the press too.
+	b.MouseDown(primary)
 	b.MouseOut()
 	if bg.FillColor != idle {
 		t.Errorf("after the pointer left: fill %v", bg.FillColor)

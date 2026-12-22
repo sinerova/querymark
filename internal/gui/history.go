@@ -11,7 +11,6 @@ import (
 	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/dialog"
-	"fyne.io/fyne/v2/driver/desktop"
 	"fyne.io/fyne/v2/layout"
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
@@ -511,16 +510,14 @@ func (l splitLayout) Layout(objs []fyne.CanvasObject, size fyne.Size) {
 // resolver and how many were measured. The run on show is marked with a
 // pill.
 type runItem struct {
-	widget.BaseWidget
-	h       *historyView
-	id      int
-	hovered bool
+	hoverable
+	h  *historyView
+	id int
 }
 
 var (
 	_ fyne.Tappable       = (*runItem)(nil)
 	_ fyne.DoubleTappable = (*runItem)(nil)
-	_ desktop.Hoverable   = (*runItem)(nil)
 )
 
 func newRunItem(h *historyView) *runItem {
@@ -540,17 +537,6 @@ func (it *runItem) Tapped(*fyne.PointEvent) { it.h.selectRun(it.id) }
 func (it *runItem) DoubleTapped(*fyne.PointEvent) {
 	it.h.selectRun(it.id)
 	it.h.openSelected()
-}
-
-func (it *runItem) MouseIn(*desktop.MouseEvent)    { it.setHovered(true) }
-func (it *runItem) MouseMoved(*desktop.MouseEvent) {}
-func (it *runItem) MouseOut()                      { it.setHovered(false) }
-
-func (it *runItem) setHovered(on bool) {
-	if it.hovered != on {
-		it.hovered = on
-		it.Refresh()
-	}
 }
 
 func (it *runItem) CreateRenderer() fyne.WidgetRenderer {

@@ -89,7 +89,6 @@ type ui struct {
 	cancel         context.CancelFunc // set while a run is in progress
 	stopping       bool
 	closed         bool
-	started        time.Time
 	benchDirty     bool
 	resolversDirty bool
 	writing        sync.WaitGroup // exports being written
@@ -326,7 +325,7 @@ func (u *ui) startRun() {
 		dialog.ShowError(err, u.win)
 		return
 	}
-	u.cancel, u.stopping, u.started = cancel, false, time.Now()
+	u.cancel, u.stopping = cancel, false
 	u.header.setRunning(true)
 	u.bench.setRunning(true)
 	u.history.setRunning(true)

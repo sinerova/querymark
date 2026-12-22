@@ -56,6 +56,109 @@ func passKey(o fyne.CanvasObject, e *fyne.KeyEvent) {
 	}
 }
 
+// hoverable is the part of a widget that follows the pointer, and redraws
+// it as the pointer comes and goes. A disabled widget ignores the pointer.
+type hoverable struct {
+	widget.BaseWidget
+	hovered  bool
+	pressed  bool // the mouse button is down on it
+	disabled bool
+}
+
+var _ desktop.Hoverable = (*hoverable)(nil)
+
+func (h *hoverable) MouseIn(*desktop.MouseEvent)    { h.setHovered(true) }
+func (h *hoverable) MouseMoved(*desktop.MouseEvent) {}
+func (h *hoverable) MouseOut() {
+	h.pressed = false
+	h.setHovered(false)
+}
+
+func (h *hoverable) setHovered(on bool) {
+	if !h.disabled && h.hovered != on {
+		h.hovered = on
+		h.Refresh()
+	}
+}
+
+// Hide hides the widget, which forgets the pointer: shown again, perhaps
+// for another row of a list, it is not left hovered or pressed.
+func (h *hoverable) Hide() {
+	h.hovered, h.pressed = false, false
+	h.BaseWidget.Hide()
+}
+
+// presser is a control with a pressable part.
+type presser interface {
+	fyne.Widget
+	fyne.Focusable
+	press() // does what the control is for
+}
+
+// pressable is the part of a control that has it pressed: by a click, or
+// with the focus by Space or Return. Disabled, it gives up the focus, so
+// that keys stop going to a control that shows none.
+type pressable struct {
+	hoverable
+	focused bool
+	self    presser // the control
+}
+
+var (
+	_ fyne.Tappable      = (*pressable)(nil)
+	_ fyne.Focusable     = (*pressable)(nil)
+	_ fyne.Disableable   = (*pressable)(nil)
+	_ desktop.Cursorable = (*pressable)(nil)
+)
+
+// ExtendBaseWidget makes p part of w, which must be a presser.
+func (p *pressable) ExtendBaseWidget(w fyne.Widget) {
+	p.self = w.(presser)
+	p.hoverable.ExtendBaseWidget(w)
+}
+
+func (p *pressable) Tapped(*fyne.PointEvent) {
+	if !p.disabled {
+		p.self.press()
+	}
+}
+
+func (p *pressable) Cursor() desktop.Cursor {
+	if p.disabled {
+		return desktop.DefaultCursor
+	}
+	return desktop.PointerCursor
+}
+
+func (p *pressable) FocusGained()   { p.focused = true; p.Refresh() }
+func (p *pressable) FocusLost()     { p.focused = false; p.Refresh() }
+func (p *pressable) TypedRune(rune) {}
+func (p *pressable) TypedKey(e *fyne.KeyEvent) {
+	switch e.Name {
+	case fyne.KeySpace, fyne.KeyReturn, fyne.KeyEnter:
+		p.Tapped(nil)
+	default:
+		passKey(p.self, e)
+	}
+}
+
+func (p *pressable) Enable()        { p.setDisabled(false) }
+func (p *pressable) Disable()       { p.setDisabled(true) }
+func (p *pressable) Disabled() bool { return p.disabled }
+
+func (p *pressable) setDisabled(on bool) {
+	if p.disabled == on {
+		return
+	}
+	p.disabled = on
+	p.hovered, p.pressed = false, false
+	if on {
+		p.focused = false
+		unfocus(p.self)
+	}
+	p.Refresh()
+}
+
 // btnVariant is how prominent a button is.
 type btnVariant int
 
@@ -76,26 +179,19 @@ const (
 // Return presses it. A ghost button can be toggled, to show that what it
 // switches is on.
 type uiButton struct {
-	widget.BaseWidget
+	pressable
 	text     string
 	icon     *icon
 	variant  btnVariant
 	toggled  bool
-	disabled bool
 	height   float32 // of the chrome, and the width when there is no text
 	minWidth float32 // the least width, so a changing label does not shift neighbors
 	OnTapped func()
-
-	hovered, pressed, focused bool
 }
 
 var (
-	_ fyne.Tappable      = (*uiButton)(nil)
-	_ fyne.Focusable     = (*uiButton)(nil)
-	_ fyne.Disableable   = (*uiButton)(nil)
-	_ desktop.Hoverable  = (*uiButton)(nil)
-	_ desktop.Mouseable  = (*uiButton)(nil)
-	_ desktop.Cursorable = (*uiButton)(nil)
+	_ presser           = (*uiButton)(nil)
+	_ desktop.Mouseable = (*uiButton)(nil)
 )
 
 func newButton(text string, ic *icon, v btnVariant, onTapped func()) *uiButton {
@@ -198,48 +294,9 @@ func (b *uiButton) SetToggled(on bool) {
 	}
 }
 
-func (b *uiButton) Enable()        { b.setDisabled(false) }
-func (b *uiButton) Disable()       { b.setDisabled(true) }
-func (b *uiButton) Disabled() bool { return b.disabled }
-
-func (b *uiButton) setDisabled(on bool) {
-	if b.disabled != on {
-		b.disabled = on
-		b.hovered, b.pressed = false, false
-		if on {
-			b.focused = false
-			unfocus(b)
-		}
-		b.Refresh()
-	}
-}
-
-// Hide hides the button, which forgets the pointer: shown again, perhaps
-// for another row of a list, it is not left hovered or pressed.
-func (b *uiButton) Hide() {
-	b.hovered, b.pressed = false, false
-	b.BaseWidget.Hide()
-}
-
-func (b *uiButton) Tapped(*fyne.PointEvent) { b.press() }
-
 func (b *uiButton) press() {
-	if !b.disabled && b.OnTapped != nil {
+	if b.OnTapped != nil {
 		b.OnTapped()
-	}
-}
-
-func (b *uiButton) MouseIn(*desktop.MouseEvent)    { b.setHovered(true) }
-func (b *uiButton) MouseMoved(*desktop.MouseEvent) {}
-func (b *uiButton) MouseOut() {
-	b.pressed = false
-	b.setHovered(false)
-}
-
-func (b *uiButton) setHovered(on bool) {
-	if !b.disabled && b.hovered != on {
-		b.hovered = on
-		b.Refresh()
 	}
 }
 
@@ -255,25 +312,6 @@ func (b *uiButton) MouseUp(*desktop.MouseEvent) {
 	if b.pressed {
 		b.pressed = false
 		b.Refresh()
-	}
-}
-
-func (b *uiButton) Cursor() desktop.Cursor {
-	if b.disabled {
-		return desktop.DefaultCursor
-	}
-	return desktop.PointerCursor
-}
-
-func (b *uiButton) FocusGained()   { b.focused = true; b.Refresh() }
-func (b *uiButton) FocusLost()     { b.focused = false; b.Refresh() }
-func (b *uiButton) TypedRune(rune) {}
-func (b *uiButton) TypedKey(e *fyne.KeyEvent) {
-	switch e.Name {
-	case fyne.KeySpace, fyne.KeyReturn, fyne.KeyEnter:
-		b.press()
-	default:
-		passKey(b, e)
 	}
 }
 
@@ -875,21 +913,13 @@ var iconTick = &icon{"tick", `<path stroke-width="3" d="M5.5 12.5 L10 17 L18.5 7
 // uiCheck is a check box with an optional label. Clicking it, or Space
 // with focus, switches it.
 type uiCheck struct {
-	widget.BaseWidget
+	pressable
 	Text      string
 	Checked   bool
 	OnChanged func(bool)
-
-	disabled, hovered, focused bool
 }
 
-var (
-	_ fyne.Tappable      = (*uiCheck)(nil)
-	_ fyne.Focusable     = (*uiCheck)(nil)
-	_ fyne.Disableable   = (*uiCheck)(nil)
-	_ desktop.Hoverable  = (*uiCheck)(nil)
-	_ desktop.Cursorable = (*uiCheck)(nil)
-)
+var _ presser = (*uiCheck)(nil)
 
 func newCheck(label string, onChanged func(bool)) *uiCheck {
 	c := &uiCheck{Text: label, OnChanged: onChanged}
@@ -910,66 +940,7 @@ func (c *uiCheck) SetChecked(on bool) {
 	}
 }
 
-func (c *uiCheck) Enable()        { c.setDisabled(false) }
-func (c *uiCheck) Disable()       { c.setDisabled(true) }
-func (c *uiCheck) Disabled() bool { return c.disabled }
-
-func (c *uiCheck) setDisabled(on bool) {
-	if c.disabled != on {
-		c.disabled = on
-		c.hovered = false
-		if on {
-			c.focused = false
-			unfocus(c)
-		}
-		c.Refresh()
-	}
-}
-
-// Hide hides the check box, which forgets the pointer, so that it does
-// not come back hovered.
-func (c *uiCheck) Hide() {
-	c.hovered = false
-	c.BaseWidget.Hide()
-}
-
-func (c *uiCheck) Tapped(*fyne.PointEvent) { c.toggle() }
-
-func (c *uiCheck) toggle() {
-	if !c.disabled {
-		c.SetChecked(!c.Checked)
-	}
-}
-
-func (c *uiCheck) MouseIn(*desktop.MouseEvent)    { c.setHovered(true) }
-func (c *uiCheck) MouseMoved(*desktop.MouseEvent) {}
-func (c *uiCheck) MouseOut()                      { c.setHovered(false) }
-
-func (c *uiCheck) setHovered(on bool) {
-	if !c.disabled && c.hovered != on {
-		c.hovered = on
-		c.Refresh()
-	}
-}
-
-func (c *uiCheck) Cursor() desktop.Cursor {
-	if c.disabled {
-		return desktop.DefaultCursor
-	}
-	return desktop.PointerCursor
-}
-
-func (c *uiCheck) FocusGained()   { c.focused = true; c.Refresh() }
-func (c *uiCheck) FocusLost()     { c.focused = false; c.Refresh() }
-func (c *uiCheck) TypedRune(rune) {}
-func (c *uiCheck) TypedKey(e *fyne.KeyEvent) {
-	switch e.Name {
-	case fyne.KeySpace, fyne.KeyReturn, fyne.KeyEnter:
-		c.toggle()
-	default:
-		passKey(c, e)
-	}
-}
+func (c *uiCheck) press() { c.SetChecked(!c.Checked) }
 
 func (c *uiCheck) CreateRenderer() fyne.WidgetRenderer {
 	r := &uiCheckRenderer{
@@ -1277,20 +1248,13 @@ func (r *segmentedRenderer) Refresh() {
 // togglePill switches something on or off, such as a protocol: a label
 // with a count in a chip, tinted when on. With focus, Space switches it.
 type togglePill struct {
-	widget.BaseWidget
+	pressable
 	label, count string
 	on           bool
-	hovered      bool
-	focused      bool
 	onToggle     func(on bool)
 }
 
-var (
-	_ fyne.Tappable      = (*togglePill)(nil)
-	_ fyne.Focusable     = (*togglePill)(nil)
-	_ desktop.Hoverable  = (*togglePill)(nil)
-	_ desktop.Cursorable = (*togglePill)(nil)
-)
+var _ presser = (*togglePill)(nil)
 
 func newTogglePill(label string, on bool, onToggle func(bool)) *togglePill {
 	p := &togglePill{label: label, on: on, onToggle: onToggle}
@@ -1306,39 +1270,13 @@ func (p *togglePill) set(on bool, count string) {
 	}
 }
 
-func (p *togglePill) toggle() {
+func (p *togglePill) press() {
 	p.on = !p.on
 	p.Refresh()
 	if p.onToggle != nil {
 		p.onToggle(p.on)
 	}
 }
-
-func (p *togglePill) Tapped(*fyne.PointEvent) { p.toggle() }
-
-// Hide hides the pill, which forgets the pointer, so that it does not
-// come back hovered.
-func (p *togglePill) Hide() {
-	p.hovered = false
-	p.BaseWidget.Hide()
-}
-
-func (p *togglePill) FocusGained()   { p.focused = true; p.Refresh() }
-func (p *togglePill) FocusLost()     { p.focused = false; p.Refresh() }
-func (p *togglePill) TypedRune(rune) {}
-func (p *togglePill) TypedKey(e *fyne.KeyEvent) {
-	switch e.Name {
-	case fyne.KeySpace, fyne.KeyReturn, fyne.KeyEnter:
-		p.toggle()
-	default:
-		passKey(p, e)
-	}
-}
-
-func (p *togglePill) MouseIn(*desktop.MouseEvent)    { p.hovered = true; p.Refresh() }
-func (p *togglePill) MouseMoved(*desktop.MouseEvent) {}
-func (p *togglePill) MouseOut()                      { p.hovered = false; p.Refresh() }
-func (p *togglePill) Cursor() desktop.Cursor         { return desktop.PointerCursor }
 
 func (p *togglePill) CreateRenderer() fyne.WidgetRenderer {
 	r := &togglePillRenderer{
@@ -1427,17 +1365,15 @@ const (
 // navTab is one of the header's tabs: a label with an optional quiet
 // count, underlined when active.
 type navTab struct {
-	widget.BaseWidget
-	label   string
-	count   string // empty hides the count
-	active  bool
-	hovered bool
-	onTap   func()
+	hoverable
+	label  string
+	count  string // empty hides the count
+	active bool
+	onTap  func()
 }
 
 var (
 	_ fyne.Tappable      = (*navTab)(nil)
-	_ desktop.Hoverable  = (*navTab)(nil)
 	_ desktop.Cursorable = (*navTab)(nil)
 )
 
@@ -1467,17 +1403,7 @@ func (n *navTab) Tapped(*fyne.PointEvent) {
 	}
 }
 
-func (n *navTab) MouseIn(*desktop.MouseEvent)    { n.setHovered(true) }
-func (n *navTab) MouseMoved(*desktop.MouseEvent) {}
-func (n *navTab) MouseOut()                      { n.setHovered(false) }
-func (n *navTab) Cursor() desktop.Cursor         { return desktop.PointerCursor }
-
-func (n *navTab) setHovered(on bool) {
-	if n.hovered != on {
-		n.hovered = on
-		n.Refresh()
-	}
-}
+func (n *navTab) Cursor() desktop.Cursor { return desktop.PointerCursor }
 
 func (n *navTab) CreateRenderer() fyne.WidgetRenderer {
 	r := &navTabRenderer{
