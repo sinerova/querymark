@@ -71,7 +71,9 @@ func JSON(w io.Writer, doc *Document) error {
 	return enc.Encode(doc)
 }
 
-// ReadJSON reads a Document written by JSON.
+// ReadJSON reads a Document written by JSON. It analyzes the results afresh
+// rather than trust the analysis in the file, which may be damaged or date
+// from a version that drew other conclusions.
 func ReadJSON(r io.Reader) (*Document, error) {
 	var doc Document
 	if err := json.NewDecoder(r).Decode(&doc); err != nil {
@@ -80,8 +82,6 @@ func ReadJSON(r io.Reader) (*Document, error) {
 	if doc.Tool != "querymark" || doc.Result == nil {
 		return nil, fmt.Errorf("not a Querymark report")
 	}
-	if doc.Analysis == nil {
-		doc.Analysis = analysis.Analyze(doc.Result)
-	}
+	doc.Analysis = analysis.Analyze(doc.Result)
 	return &doc, nil
 }

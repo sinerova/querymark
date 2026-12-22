@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"encoding/csv"
 	"net/netip"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 	"unicode/utf8"
 
+	"github.com/sinerova/querymark/internal/analysis"
 	"github.com/sinerova/querymark/internal/bench"
 	"github.com/sinerova/querymark/internal/resolver"
 	"github.com/sinerova/querymark/internal/stats"
@@ -125,5 +127,21 @@ func TestJSONRoundTrip(t *testing.T) {
 	}
 	if _, err := ReadJSON(strings.NewReader(`{"tool":"other"}`)); err == nil {
 		t.Error("expected an error for a foreign document")
+	}
+}
+
+// TestReadJSONIgnoresAnalysis checks that a report's results are analyzed
+// afresh, so that a damaged analysis cannot point outside them.
+func TestReadJSONIgnoresAnalysis(t *testing.T) {
+	doc := NewDocument("test", sampleResult())
+	want := doc.Analysis
+	doc.Analysis = &analysis.Analysis{Ranking: []int{99}, Baseline: 99}
+	var buf bytes.Buffer
+	if err := JSON(&buf, doc); err != nil {
+		t.Fatal(err)
+	}
+	back, err := ReadJSON(&buf)
+	if err != nil || !reflect.DeepEqual(back.Analysis, want) {
+		t.Errorf("analysis = %+v, %v; want %+v", back.Analysis, err, want)
 	}
 }

@@ -15,8 +15,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/sinerova/querymark/internal/analysis"
+	"github.com/sinerova/querymark/internal/bench"
 	"github.com/sinerova/querymark/internal/report"
 	"github.com/sinerova/querymark/internal/resolver"
+	"github.com/sinerova/querymark/internal/stats"
 )
 
 // Dir returns the directory runs are saved in: querymark/runs under the
@@ -79,7 +82,7 @@ func Load(path string) (*report.Document, error) {
 }
 
 // Entry describes a saved run. Entries are cached as JSON in the runs
-// directory's index: change indexVersion when changing their fields.
+// directory's index: change indexVersion when changing what they hold.
 type Entry struct {
 	ID       string    `json:"-"` // file name without extension
 	Path     string    `json:"-"`
@@ -91,15 +94,6 @@ type Entry struct {
 	BestMean float64   `json:"best_mean,omitempty"` // the fastest resolver's mean cached lookup, in ms
 }
 
-// setBest records r, with mean cached lookup mean, as e's fastest resolver.
-func (e *Entry) setBest(r resolver.Resolver, mean float64) {
-	e.Best, e.BestName, e.BestMean = r.Spec(), r.Spec(), mean
-	if r.Name != "" {
-		e.Best = r.Name + " (" + e.Best + ")"
-		e.BestName = r.Name
-	}
-}
-
 // summaryDoc decodes just the fields List needs, skipping raw samples and
 // findings so scanning many saved runs stays fast and low-memory.
 type summaryDoc struct {
@@ -108,14 +102,12 @@ type summaryDoc struct {
 		Started time.Time `json:"started"`
 		Results []struct {
 			Resolver resolver.Resolver `json:"resolver"`
-			Cached   struct {
-				Mean float64 `json:"mean"`
-			} `json:"cached"`
+			Status   bench.Status      `json:"status"`
+			Cached   stats.Summary     `json:"cached"`
+			Uncached stats.Summary     `json:"uncached"`
+			DotCom   stats.Summary     `json:"dotcom"`
 		} `json:"results"`
 	} `json:"result"`
-	Analysis *struct {
-		Ranking []int `json:"ranking"`
-	} `json:"analysis"`
 }
 
 // readEntry reads the entry of the run at path, all but its ID and Path.
@@ -130,48 +122,33 @@ func readEntry(path string) (Entry, bool) {
 	if err != nil || raw.Tool != "querymark" || raw.Result == nil {
 		return Entry{}, false
 	}
-	if raw.Analysis == nil {
-		doc, err := Load(path)
-		if err != nil {
-			return Entry{}, false
-		}
-		return entryFromDoc(doc), true
+	res := &bench.Result{}
+	for _, r := range raw.Result.Results {
+		res.Results = append(res.Results, bench.ResolverResult{
+			Resolver: r.Resolver, Status: r.Status,
+			Cached: bench.Timing{Summary: r.Cached}, Uncached: bench.Timing{Summary: r.Uncached}, DotCom: bench.Timing{Summary: r.DotCom},
+		})
 	}
-	e := Entry{
-		Started:  raw.Result.Started,
-		Tested:   len(raw.Result.Results),
-		Measured: len(raw.Analysis.Ranking),
-	}
-	if len(raw.Analysis.Ranking) > 0 {
-		if idx := raw.Analysis.Ranking[0]; idx >= 0 && idx < len(raw.Result.Results) {
-			r := raw.Result.Results[idx]
-			e.setBest(r.Resolver, r.Cached.Mean)
+	// Rank the results as opening the run will, whatever the file says.
+	ranking := analysis.Rank(res)
+	e := Entry{Started: raw.Result.Started, Tested: len(res.Results), Measured: len(ranking)}
+	if len(ranking) > 0 {
+		best := &res.Results[ranking[0]]
+		spec := best.Resolver.Spec()
+		e.Best, e.BestName, e.BestMean = spec, spec, best.Cached.Mean
+		if name := best.Resolver.Name; name != "" {
+			e.Best, e.BestName = name+" ("+spec+")", name
 		}
 	}
 	return e, true
 }
 
-func entryFromDoc(doc *report.Document) Entry {
-	e := Entry{
-		Started:  doc.Result.Started,
-		Tested:   len(doc.Result.Results),
-		Measured: len(doc.Analysis.Ranking),
-	}
-	if len(doc.Analysis.Ranking) > 0 {
-		if idx := doc.Analysis.Ranking[0]; idx >= 0 && idx < len(doc.Result.Results) {
-			r := doc.Result.Results[idx]
-			e.setBest(r.Resolver, r.Cached.Mean)
-		}
-	}
-	return e
-}
-
 // indexName is the file in the runs directory that caches List's entries.
 const indexName = "index.json"
 
-// indexVersion is the version of the index's format. An index of another
-// version is ignored and rebuilt.
-const indexVersion = 1
+// indexVersion is the version of the index's format, and of how entries are
+// worked out from runs. An index of another version is ignored and rebuilt.
+const indexVersion = 2
 
 // index is what the index file holds: the entries of the saved runs, by
 // file name.
