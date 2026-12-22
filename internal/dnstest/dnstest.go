@@ -14,10 +14,12 @@ import (
 	"errors"
 	"io"
 	"math/big"
+	mrand "math/rand/v2"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -153,6 +155,35 @@ func UDP(t testing.TB, h func([]byte) []byte) netip.AddrPort {
 	if err != nil {
 		t.Fatal(err)
 	}
+	return serveUDP(t, pc, h)
+}
+
+// UDPAndTCP serves udp over UDP and tcp over TCP, on one port, until the
+// test ends.
+func UDPAndTCP(t testing.TB, udp, tcp func([]byte) []byte) netip.AddrPort {
+	t.Helper()
+	// A port free for one may be in use for the other or, on Windows,
+	// reserved. Windows reserves runs of hundreds and hands out ports in
+	// order, so asking it for another could take as many tries.
+	for range 100 {
+		addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(49152+mrand.IntN(1<<16-49152)))
+		pc, err := net.ListenPacket("udp", addr)
+		if err != nil {
+			continue
+		}
+		ln, err := net.Listen("tcp", addr)
+		if err != nil {
+			pc.Close()
+			continue
+		}
+		serveTCP(t, ln, tcp)
+		return serveUDP(t, pc, udp)
+	}
+	t.Fatal("found no port free for both UDP and TCP")
+	return netip.AddrPort{}
+}
+
+func serveUDP(t testing.TB, pc net.PacketConn, h func([]byte) []byte) netip.AddrPort {
 	t.Cleanup(func() { pc.Close() })
 	go func() {
 		buf := make([]byte, 65535)
@@ -175,7 +206,7 @@ func UDP(t testing.TB, h func([]byte) []byte) netip.AddrPort {
 	return pc.LocalAddr().(*net.UDPAddr).AddrPort()
 }
 
-// DoT serves h over DNS over TLS until the test ends. Use TLSConfig to
+// DoT serves h over DNS over TLS until the test ends. Use ClientTLS to
 // trust the server.
 func DoT(t testing.TB, h func([]byte) []byte) netip.AddrPort {
 	t.Helper()
@@ -183,27 +214,10 @@ func DoT(t testing.TB, h func([]byte) []byte) netip.AddrPort {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { ln.Close() })
-	go func() {
-		for {
-			conn, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			go serveStream(conn, h)
-		}
-	}()
-	return ln.Addr().(*net.TCPAddr).AddrPort()
+	return serveTCP(t, ln, h)
 }
 
-// TCP serves h over plain DNS over TCP on addr (port 0 picks one) until the
-// test ends.
-func TCP(t testing.TB, addr netip.AddrPort, h func([]byte) []byte) netip.AddrPort {
-	t.Helper()
-	ln, err := net.Listen("tcp", addr.String())
-	if err != nil {
-		t.Fatal(err)
-	}
+func serveTCP(t testing.TB, ln net.Listener, h func([]byte) []byte) netip.AddrPort {
 	t.Cleanup(func() { ln.Close() })
 	go func() {
 		for {

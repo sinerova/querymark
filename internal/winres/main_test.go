@@ -75,47 +75,54 @@ func TestResizeAreaPreservesTransparencyAndColor(t *testing.T) {
 	}
 }
 
-func TestGenerateCOFFFromAppIcon(t *testing.T) {
-	iconPath := filepath.Join("..", "..", "cmd", "querymark", "Icon.png")
-	if _, err := os.Stat(iconPath); err != nil {
-		t.Fatalf("missing app icon at %s: %v", iconPath, err)
+// TestGenerate checks the resources built for each architecture, and that
+// building them again gives the same file.
+func TestGenerate(t *testing.T) {
+	// The app's icon is large, and slow to resize, so one architecture has
+	// it and the others a small one.
+	appIcon := filepath.Join("..", "..", "cmd", "querymark", "Icon.png")
+	small := filepath.Join(t.TempDir(), "small.png")
+	img := image.NewNRGBA(image.Rect(0, 0, 32, 32))
+	for i := range img.Pix {
+		img.Pix[i] = uint8(i)
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(small, buf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	vi := buildVersionInfo("v1.2.3", "Querymark", "Querymark DNS Benchmark", "querymark.exe", "querymark", "Licensed under GNU AGPL-3.0")
+	build := func(t *testing.T, icon, arch string) []byte {
+		t.Helper()
+		out := filepath.Join(t.TempDir(), "rsrc.syso")
+		if err := generate(icon, out, arch, vi); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := os.ReadFile(out)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
 	}
 
 	for _, tc := range []struct {
+		icon      string
 		arch      string
 		machine   uint16
 		relocType uint16
 	}{
-		{"amd64", 0x8664, 0x0003},
-		{"arm64", 0xaa64, 0x0002},
-		{"386", 0x014c, 0x0007},
+		{appIcon, "amd64", 0x8664, 0x0003},
+		{small, "arm64", 0xaa64, 0x0002},
+		{small, "386", 0x014c, 0x0007},
 	} {
 		t.Run(tc.arch, func(t *testing.T) {
-			out1 := filepath.Join(t.TempDir(), "rsrc1.syso")
-			out2 := filepath.Join(t.TempDir(), "rsrc2.syso")
-			vi := buildVersionInfo("v1.2.3", "Querymark", "Querymark DNS Benchmark", "querymark.exe", "querymark", "Licensed under GNU AGPL-3.0")
-
-			if err := generate(iconPath, out1, tc.arch, vi); err != nil {
-				t.Fatalf("generate #1 failed: %v", err)
-			}
-			if err := generate(iconPath, out2, tc.arch, vi); err != nil {
-				t.Fatalf("generate #2 failed: %v", err)
-			}
-
-			raw1, err := os.ReadFile(out1)
-			if err != nil {
-				t.Fatal(err)
-			}
-			raw2, err := os.ReadFile(out2)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if !bytes.Equal(raw1, raw2) {
-				t.Fatal("generated .syso is not deterministic")
-			}
-
-			verifyCOFFStructure(t, raw1, tc.machine, tc.relocType)
+			verifyCOFFStructure(t, build(t, tc.icon, tc.arch), tc.machine, tc.relocType)
 		})
+	}
+	if !bytes.Equal(build(t, small, "amd64"), build(t, small, "amd64")) {
+		t.Error("the same icon and version give different files")
 	}
 }
 
