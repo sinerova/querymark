@@ -180,7 +180,7 @@ func (d *DNSSEC) NotValidating() bool { return d != nil && !d.Unknown && !d.Reje
 type Timing struct {
 	Sent     int `json:"sent"`
 	Answered int `json:"answered"` // NOERROR or NXDOMAIN in time
-	Failed   int `json:"failed"`   // SERVFAIL, REFUSED or malformed replies
+	Failed   int `json:"failed"`   // SERVFAIL, REFUSED, HTTP errors or malformed replies
 	Lost     int `json:"lost"`     // no reply within the timeout
 	// Summary of the round-trip times of answered queries, in ms. Its
 	// fields are flattened into the Timing's JSON.

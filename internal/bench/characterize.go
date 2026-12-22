@@ -304,7 +304,7 @@ func (b *bench) bootstrap(ctx context.Context, host string) (netip.Addr, error) 
 
 // describeErr shortens common connection errors for display.
 func describeErr(err error) string {
-	var certErr *x509.UnknownAuthorityError
+	var certErr x509.UnknownAuthorityError
 	var hostErr x509.HostnameError
 	var invalidErr x509.CertificateInvalidError
 	switch {

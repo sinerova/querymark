@@ -100,6 +100,11 @@ func (b *bench) timed(ctx context.Context, i int, name string, buf []byte) (dnsw
 	if err != nil {
 		return 0, 0, err
 	}
+	// A computer that slept with the query under way reads the reply when
+	// it wakes. It came too late, by however long the sleep was.
+	if rtt > b.cfg.Timeout {
+		return 0, 0, context.DeadlineExceeded
+	}
 	rcode, err := dnswire.CheckRCode(raw)
 	if err != nil {
 		return 0, 0, errInvalidReply
@@ -136,7 +141,7 @@ var errInvalidReply = errors.New("invalid reply")
 // classify maps a timed query's result to an outcome.
 func classify(rcode dnswire.RCode, err error) outcome {
 	switch {
-	case errors.Is(err, errInvalidReply), errors.Is(err, transport.ErrMismatch):
+	case errors.Is(err, errInvalidReply), errors.Is(err, transport.ErrMismatch), errors.Is(err, transport.ErrHTTP):
 		return failed
 	case err != nil:
 		return lost
