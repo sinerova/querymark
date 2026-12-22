@@ -75,6 +75,8 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "13.0" # as in release.yml
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-go@v5
@@ -98,3 +100,6 @@ jobs:
             flags="$flags -H=windowsgui"
           fi
           go build -tags no_emoji -trimpath -ldflags "$flags" -o dist/ ./cmd/querymark
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            otool -l dist/querymark | grep "minos $MACOSX_DEPLOYMENT_TARGET"
+          fi
