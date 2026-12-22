@@ -752,6 +752,23 @@ func onlyResolvers(p fyne.Preferences, specs string) {
 	p.SetString(prefCustom, specs+"\n")
 }
 
+// TestRunTakesStopHook checks that Fyne has no stop hook left to wait for
+// when the app quits, which can hang it, and that the hook still runs.
+func TestRunTakesStopHook(t *testing.T) {
+	isolate(t)
+	a := test.NewTempApp(t)
+	l := a.Lifecycle().(stopHook)
+	ran := 0
+	l.SetOnStoppedHookExecuted(func() { ran++ })
+	Run(a, "test", Options{})
+	if l.OnStopped() != nil {
+		t.Error("Fyne still has its stop hook")
+	}
+	if ran != 1 {
+		t.Errorf("the stop hook ran %d times, want 1", ran)
+	}
+}
+
 // TestRunEndToEnd runs a benchmark of fake resolvers through the window,
 // as a user would, and checks every tab shows it and History saved it.
 func TestRunEndToEnd(t *testing.T) {
