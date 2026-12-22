@@ -644,15 +644,19 @@ func (r *themedTextRenderer) Refresh() {
 
 // secondaryText is a label in the secondary text color that can wrap.
 type secondaryText struct {
-	*widget.RichText
+	widget.RichText
 	seg *widget.TextSegment
 }
 
 func newSecondaryText(text string, size fyne.ThemeSizeName) *secondaryText {
-	seg := &widget.TextSegment{Text: text, Style: widget.RichTextStyle{
+	l := &secondaryText{seg: &widget.TextSegment{Text: text, Style: widget.RichTextStyle{
 		ColorName: colorTextSecondary, SizeName: size, Inline: true,
-	}}
-	return &secondaryText{RichText: widget.NewRichText(seg), seg: seg}
+	}}}
+	l.Segments, l.Scroll = []widget.RichTextSegment{l.seg}, container.ScrollNone
+	// Extended, it redraws itself as it is on show. Otherwise the RichText
+	// in it redraws a copy of its own, and lines come and go unseen.
+	l.ExtendBaseWidget(l)
+	return l
 }
 
 func (l *secondaryText) SetText(s string) {

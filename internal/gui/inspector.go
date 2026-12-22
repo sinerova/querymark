@@ -186,16 +186,17 @@ func (in *resolverInspector) show(v *view, key string) {
 	}
 	res := row.res
 
-	// Showing or hiding a part changes the layout; text changes only
-	// resize, which the canvas handles.
-	relayout := false
+	// Showing or hiding a part changes the layout, and so does the title,
+	// which is as wide as its text, up to the width there is. Other text
+	// changes only resize, which the canvas handles.
+	relayout := in.title.Text() != row.title
+	in.title.SetText(row.title)
 	show := func(o fyne.CanvasObject, on bool) {
 		if setVisible(o, on) {
 			relayout = true
 		}
 	}
 
-	in.title.SetText(row.title)
 	show(in.system, res.Resolver.System)
 	in.spec.SetText(row.key)
 	in.meta.SetText(inspectorMeta(row, v.measured))

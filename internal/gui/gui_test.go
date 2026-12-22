@@ -1685,6 +1685,35 @@ func TestInspector(t *testing.T) {
 	if in.content.Visible() || !in.empty.Visible() {
 		t.Error("with nothing to inspect, the placeholder should show")
 	}
+
+	// A title longer than the one before it is not cut to its width.
+	in.show(v, "8.8.8.8")
+	in.show(v, "1.1.1.1")
+	if got := in.title.text.Text; got != "Cloudflare" {
+		t.Errorf("after a shorter title, Cloudflare is drawn as %q", got)
+	}
+}
+
+// TestWrappedText checks that wrapped text is drawn in full, and nothing
+// else is, as the text and the room for it change.
+func TestWrappedText(t *testing.T) {
+	test.NewTempApp(t).Settings().SetTheme(newTheme(ModeLight))
+	const long = "The server's certificate could not be verified: it expired a year ago, and is for another name."
+	l := caption("")
+	for _, c := range []struct {
+		text  string
+		width float32
+	}{{"No answer.", 300}, {long, 300}, {long, 120}, {long, 900}, {long, 300}, {"No answer.", 300}} {
+		l.SetText(c.text)
+		l.Resize(fyne.NewSize(c.width, 200))
+		var lines []string
+		for _, line := range objectsOf[*canvas.Text](l) {
+			lines = append(lines, line.Text)
+		}
+		if got := strings.Join(lines, " "); got != c.text {
+			t.Errorf("%v wide, %q is drawn as %q", c.width, c.text, lines)
+		}
+	}
 }
 
 // TestInspectorLayout checks the inspector in a 1280×820 window: open on
@@ -2716,6 +2745,17 @@ func TestResolversView(t *testing.T) {
 		t.Errorf("recycled for an added resolver: remove shown %v, hovered %v", first.remove.Visible(), first.remove.hovered)
 	}
 	first.show(0)
+
+	// Rows filtered out as the appearance changes come back in the new one,
+	// check boxes and all.
+	r.search.SetText("no such resolver")
+	a.Settings().SetTheme(newTheme(ModeDark))
+	r.search.SetText("")
+	for _, it := range objectsOf[*resolverItem](r.root) {
+		if got, want := test.WidgetRenderer(it.check).(*uiCheckRenderer).box.FillColor, palettes[theme.VariantDark][theme.ColorNamePrimary]; got != want {
+			t.Fatalf("a row shown again after a change to dark has its check box in %v, want %v", got, want)
+		}
+	}
 
 	// With every protocol off, the list says why it is empty.
 	for _, p := range resolver.AllProtocols {

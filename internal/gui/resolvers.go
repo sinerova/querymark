@@ -594,6 +594,10 @@ func (r *resolverItemRenderer) MinSize() fyne.Size           { return fyne.NewSi
 func (r *resolverItemRenderer) Objects() []fyne.CanvasObject { return r.objects }
 func (r *resolverItemRenderer) Destroy()                     {}
 func (r *resolverItemRenderer) Refresh() {
+	// The theme may have changed while the row was out of view, where Fyne
+	// does not restyle the controls in it.
+	r.it.check.Refresh()
+	r.it.remove.Refresh()
 	r.Layout(r.it.Size())
 	canvas.Refresh(r.it)
 }
