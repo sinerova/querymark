@@ -202,6 +202,7 @@ type resolversView struct {
 	entries  []resolver.Resolver
 	query    string
 	status   map[string]*resolverRow
+	live     bool // status is of a run in progress
 	protos   map[resolver.Protocol]*togglePill
 	selected *kpi
 	estimate *kpi
@@ -295,6 +296,7 @@ func newResolversView(u *ui, c *catalog) *resolversView {
 // setStatuses shows each resolver's outcome in the current run.
 func (r *resolversView) setStatuses(v *view) {
 	r.status = make(map[string]*resolverRow)
+	r.live = v != nil && v.live
 	if v != nil {
 		for _, row := range v.rows {
 			r.status[row.key] = row
@@ -430,7 +432,9 @@ func (r *resolversView) statusOf(spec string) (text string, t tone, figures bool
 	switch {
 	case row == nil:
 		return "", toneNeutral, false
-	case row.rank > 0:
+	case row.res.Status.State == bench.StatePending && !r.live:
+		return "Not tested", toneNeutral, false // the run was stopped first
+	case row.rank > 0 && !row.res.Status.Sidelined:
 		return fmt.Sprintf("#%d · %s", row.rank, msText(row.res.Cached.Mean)), toneNeutral, true
 	}
 	return shortState(row), stateTone(row), false

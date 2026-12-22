@@ -14,10 +14,6 @@ import (
 	"github.com/sinerova/querymark/internal/stats"
 )
 
-// noticeable is the saving per lookup, in ms, below which a faster
-// resolver makes no difference anyone would feel.
-const noticeable = 5
-
 // view is one run prepared for display: either a finished or saved run, or
 // a snapshot of one in progress.
 type view struct {
@@ -117,13 +113,15 @@ func (v *view) baseline() *resolverRow {
 }
 
 // ranked returns the measured rows that have timings for kind, fastest
-// first. For cached lookups this is the official ranking.
+// first, then those sidelined during the run. For cached lookups this is
+// the official ranking.
 func (v *view) ranked(kind bench.Kind) []*resolverRow {
 	out := slices.Clone(v.rows[:v.measured])
 	out = slices.DeleteFunc(out, func(r *resolverRow) bool { return r.res.Timing(kind).N == 0 })
 	if kind != bench.Cached {
 		slices.SortStableFunc(out, func(a, b *resolverRow) int {
-			return cmp.Compare(a.res.Timing(kind).Mean, b.res.Timing(kind).Mean)
+			return cmp.Or(analysis.SidelinedLast(a.res, b.res),
+				cmp.Compare(a.res.Timing(kind).Mean, b.res.Timing(kind).Mean))
 		})
 	}
 	return out
@@ -150,12 +148,13 @@ type baselineDelta struct {
 }
 
 // deltaVsBaseline compares r with the user's own resolver. ok is false
-// when there is no baseline, r is the baseline, or r has no cached
-// timings. Faster resolvers are those of the analysis, so the two always
-// agree.
+// when there is no baseline, r is the baseline, or r has no cached timings
+// or was sidelined, which the analysis does not compare. Faster resolvers
+// are those of the analysis, so the two always agree.
 func (v *view) deltaVsBaseline(r *resolverRow) (d baselineDelta, ok bool) {
 	base := v.baseline()
-	if base == nil || r == nil || r.index == base.index || r.res.Cached.N == 0 {
+	if base == nil || r == nil || r.index == base.index || r.res.Cached.N == 0 ||
+		analysis.SidelinedLast(r.res, base.res) > 0 {
 		return d, false
 	}
 	d.ms = r.res.Cached.Mean - base.res.Cached.Mean
@@ -183,15 +182,24 @@ func (v *view) verdictSummary() (string, analysis.Severity) {
 	case v.measured == 0:
 		return "No resolver could be measured · check the connection, then run again", analysis.Bad
 	case base == nil:
+		yours := "was not measured"
+		if slices.ContainsFunc(v.rows, func(r *resolverRow) bool { return r.res.Resolver.System && r.res.Status.Sidelined }) {
+			yours, sev = "stopped answering", analysis.Bad
+		}
 		best := v.rows[0]
-		text = fmt.Sprintf("Fastest: %s at %s · your DNS was not measured", best.title, msText(best.res.Cached.Mean))
+		text = fmt.Sprintf("Fastest: %s at %s · your DNS %s", best.title, msText(best.res.Cached.Mean), yours)
 	case len(an.Faster) == 0:
+		best := v.rows[0]
+		if saving := base.res.Cached.Mean - best.res.Cached.Mean; saving >= analysis.Noticeable {
+			text = fmt.Sprintf("%s may be %s faster than your DNS · more rounds would tell", best.title, msText(saving))
+			break
+		}
 		text, sev = "Your DNS is as fast as any resolver tested · no speed reason to switch", analysis.Good
 	default:
 		best := an.Faster[0]
 		text = fmt.Sprintf("%s is %s faster than your DNS per cached lookup", v.rowAt(best.Index).title, msText(best.Saving))
 		sev = analysis.Warn
-		if best.Saving < noticeable {
+		if best.Saving < analysis.Noticeable {
 			text += " · too small to notice"
 			sev = analysis.Info
 		}
@@ -257,7 +265,7 @@ func meanText(t *bench.Timing) string {
 
 // numText formats a statistic of n samples, or a dash when there are none.
 func numText(v float64, n int) string {
-	if n == 0 {
+	if n <= 0 {
 		return "—"
 	}
 	return fmt.Sprintf("%.1f", v)
@@ -293,11 +301,7 @@ func stateText(r *resolverRow) string {
 	case bench.StatePending:
 		return "Not tested yet"
 	}
-	text := strings.TrimSuffix(st.State.Describe(), ".")
-	if st.Detail != "" {
-		text += ": " + st.Detail
-	}
-	return text
+	return strings.TrimSuffix(st.Describe(), ".")
 }
 
 // stateTone is how much a resolver's state calls for attention: one

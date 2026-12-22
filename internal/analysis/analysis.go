@@ -20,6 +20,10 @@ const Alpha = 0.05
 // flagged as unreliable.
 const MinReliability = 0.99
 
+// Noticeable is the saving per lookup, in ms, below which a faster resolver
+// makes no difference anyone would feel.
+const Noticeable = 5
+
 // Severity grades a finding.
 type Severity string
 
@@ -48,9 +52,10 @@ type Comparison struct {
 
 // Analysis is the interpretation of a Result.
 type Analysis struct {
-	// Ranking lists measured resolvers fastest first.
+	// Ranking lists measured resolvers fastest first, then those that
+	// stopped answering during the run.
 	Ranking []int `json:"ranking"`
-	// Baseline is the fastest measured system resolver, or -1.
+	// Baseline is the fastest system resolver that kept answering, or -1.
 	Baseline int `json:"baseline"`
 	// Faster lists resolvers significantly faster than the baseline at
 	// cached lookups, fastest first.
@@ -59,7 +64,9 @@ type Analysis struct {
 }
 
 // Rank orders measured resolvers by mean cached lookup time, breaking ties
-// with uncached and then dotcom times, as GRC's benchmark does.
+// with uncached and then dotcom times, as GRC's benchmark does. Resolvers
+// that stopped answering during the run come last: however fast they were
+// until then, they are no use.
 func Rank(res *bench.Result) []int {
 	var idx []int
 	for i := range res.Results {
@@ -70,6 +77,7 @@ func Rank(res *bench.Result) []int {
 	slices.SortStableFunc(idx, func(a, b int) int {
 		ra, rb := &res.Results[a], &res.Results[b]
 		return cmp.Or(
+			SidelinedLast(ra, rb),
 			cmp.Compare(ra.Cached.Mean, rb.Cached.Mean),
 			cmp.Compare(ra.Uncached.Mean, rb.Uncached.Mean),
 			cmp.Compare(ra.DotCom.Mean, rb.DotCom.Mean),
@@ -78,10 +86,28 @@ func Rank(res *bench.Result) []int {
 	return idx
 }
 
+// SidelinedLast orders resolvers that stopped answering during the run after
+// those that did not.
+func SidelinedLast(a, b *bench.ResolverResult) int {
+	switch {
+	case a.Status.Sidelined == b.Status.Sidelined:
+		return 0
+	case b.Status.Sidelined:
+		return -1
+	}
+	return 1
+}
+
 // Analyze ranks the resolvers and draws conclusions.
 func Analyze(res *bench.Result) *Analysis {
 	a := &Analysis{Ranking: Rank(res), Baseline: -1}
-	for _, i := range a.Ranking {
+	// Compare the resolvers that kept answering. If none did, it was the
+	// connection that went down, and all their times are worth comparing.
+	compared := a.Ranking
+	if n := slices.IndexFunc(compared, func(i int) bool { return res.Results[i].Status.Sidelined }); n > 0 {
+		compared = compared[:n]
+	}
+	for _, i := range compared {
 		if res.Results[i].Resolver.System {
 			a.Baseline = i
 			break
@@ -90,7 +116,7 @@ func Analyze(res *bench.Result) *Analysis {
 	a.Findings = append(a.Findings, overview(res, a))
 	if a.Baseline >= 0 {
 		base := &res.Results[a.Baseline]
-		for _, i := range a.Ranking {
+		for _, i := range compared {
 			if i == a.Baseline {
 				continue
 			}
@@ -102,9 +128,13 @@ func Analyze(res *bench.Result) *Analysis {
 		a.Findings = append(a.Findings, baselineFindings(res, a)...)
 	} else if len(a.Ranking) > 0 {
 		best := &res.Results[a.Ranking[0]]
+		why := "Your system's resolvers were not part of this run"
+		if slices.ContainsFunc(res.Results, func(r bench.ResolverResult) bool { return r.Resolver.System }) {
+			why = "Your system's resolvers were not measured to the end of this run"
+		}
 		a.Findings = append(a.Findings, Finding{Info, fmt.Sprintf(
-			"The fastest resolver is %s, averaging %s for cached lookups. Your system's resolvers were not part of this run, so there is nothing to compare it with.",
-			label(best), msec(best.Cached.Mean))})
+			"The fastest resolver is %s, averaging %s for cached lookups. %s, so there is nothing to compare it with.",
+			label(best), msec(best.Cached.Mean), why)})
 	}
 	a.Findings = append(a.Findings, problemFindings(res, a)...)
 	return a
@@ -119,7 +149,9 @@ func overview(res *bench.Result, a *Analysis) Finding {
 			sidelined++
 		}
 	}
-	text := fmt.Sprintf("Tested %d resolvers; %d were measured.", len(res.Results), len(a.Ranking))
+	text := fmt.Sprintf("Tested %d %s; %d %s measured.",
+		len(res.Results), plural(len(res.Results), "resolver", "resolvers"),
+		len(a.Ranking), plural(len(a.Ranking), "was", "were"))
 	var unusable []string
 	for _, s := range []bench.State{bench.StateDead, bench.StateRefused, bench.StateNoRecursion, bench.StateInvalid, bench.StateError} {
 		if n := counts[s]; n > 0 {
@@ -130,7 +162,7 @@ func overview(res *bench.Result, a *Analysis) Finding {
 		text += " Not usable: " + strings.Join(unusable, ", ") + "."
 	}
 	if sidelined > 0 {
-		text += fmt.Sprintf(" %d stopped answering during the test and were sidelined.", sidelined)
+		text += fmt.Sprintf(" %d stopped answering during the test and %s sidelined.", sidelined, plural(sidelined, "was", "were"))
 	}
 	if res.Interrupted {
 		text += " The run did not finish, so these results are partial."
@@ -158,6 +190,11 @@ func baselineFindings(res *bench.Result, a *Analysis) []Finding {
 	base := &res.Results[a.Baseline]
 	rank := slices.Index(a.Ranking, a.Baseline) + 1
 	if len(a.Faster) == 0 {
+		if best := &res.Results[a.Ranking[0]]; base.Cached.Mean-best.Cached.Mean >= Noticeable {
+			return []Finding{{Info, fmt.Sprintf(
+				"%s averaged %s less than your system's resolver %s for cached lookups, but not with 95%% confidence: the times are too few or vary too much. A run with more rounds may tell.",
+				label(best), msec(base.Cached.Mean-best.Cached.Mean), label(base))}}
+		}
 		return []Finding{{Good, fmt.Sprintf(
 			"Your system's resolver %s (ranked %d of %d, %s cached) is as fast as any resolver tested: none is faster with 95%% confidence. There is no speed reason to change.",
 			label(base), rank, len(a.Ranking), msec(base.Cached.Mean))}}
@@ -167,7 +204,7 @@ func baselineFindings(res *bench.Result, a *Analysis) []Finding {
 		"%d %s significantly faster than your system's resolver %s (95%% confidence). The fastest, %s, answers cached lookups in %s on average versus %s, saving %s per lookup.",
 		len(a.Faster), plural(len(a.Faster), "resolver is", "resolvers are"), label(base),
 		label(best), msec(best.Cached.Mean), msec(base.Cached.Mean), msec(a.Faster[0].Saving))}
-	if a.Faster[0].Saving < 5 {
+	if a.Faster[0].Saving < Noticeable {
 		f.Severity = Info
 		f.Text += " That difference is too small to notice in everyday browsing."
 	}
@@ -187,8 +224,12 @@ func problemFindings(res *bench.Result, a *Analysis) []Finding {
 		r := &res.Results[i]
 		st := r.Status
 		if st.State != bench.StateOK {
-			if r.Resolver.System {
-				out = append(out, Finding{Bad, fmt.Sprintf("Your system's resolver %s is not usable: %s", label(r), strings.TrimSuffix(st.State.Describe(), "."))})
+			switch {
+			case !r.Resolver.System:
+			case st.State == bench.StatePending:
+				out = append(out, Finding{Info, fmt.Sprintf("The run ended before your system's resolver %s was tested.", label(r))})
+			default:
+				out = append(out, Finding{Bad, fmt.Sprintf("Your system's resolver %s is not usable. %s", label(r), st.Describe())})
 			}
 			continue
 		}
@@ -202,7 +243,11 @@ func problemFindings(res *bench.Result, a *Analysis) []Finding {
 			}
 		}
 		if st.Sidelined {
-			out = append(out, Finding{Warn, fmt.Sprintf("%s stopped answering during the test and was sidelined.", label(r))})
+			f := Finding{Warn, fmt.Sprintf("%s stopped answering during the test and was sidelined.", label(r))}
+			if r.Resolver.System {
+				f = Finding{Bad, "Your system's resolver " + f.Text}
+			}
+			out = append(out, f)
 		} else if rel := r.Reliability(); r.Measured() && rel < MinReliability {
 			out = append(out, Finding{Warn, fmt.Sprintf("%s answered only %.1f%% of queries in time.", label(r), rel*100)})
 		}

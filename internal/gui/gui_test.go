@@ -1937,6 +1937,53 @@ func TestBlendPixel(t *testing.T) {
 	}
 }
 
+// TestSidelinedRows checks how a resolver that stopped answering appears:
+// last for every lookup kind, not compared with the user's own, and as
+// sidelined in Resolvers rather than by its rank and time.
+func TestSidelinedRows(t *testing.T) {
+	doc := sampleDoc()
+	doc.Result.Results[1].Status.Sidelined = true // Cloudflare, the fastest
+	v := newView(report.NewDocument("test", doc.Result), false)
+	const key = "1.1.1.1"
+	for _, k := range bench.Kinds {
+		if rows := v.ranked(k); len(rows) != 4 || rows[3].key != key {
+			t.Errorf("%s: %s is not last of 4", k, key)
+		}
+		if d := buildChartData(v, k, bench.Kinds, nil); d.rows[3].delta != "Sidelined" || d.rows[0].delta == "Sidelined" {
+			t.Errorf("%s: the chart labels the rows %q and %q", k, d.rows[0].delta, d.rows[3].delta)
+		}
+	}
+	if d, ok := v.deltaVsBaseline(v.row(key)); ok {
+		t.Errorf("compared with the baseline: %+v", d)
+	}
+	if text, _ := v.verdictSummary(); !strings.HasPrefix(text, "Google is ") {
+		t.Errorf("verdict = %q", text)
+	}
+	r := &resolversView{status: map[string]*resolverRow{key: v.row(key)}}
+	if text, _, _ := r.statusOf(key); text != "Sidelined" {
+		t.Errorf("status = %q", text)
+	}
+
+	doc.Result.Results[0].Status.Sidelined = true // the user's own too
+	v = newView(report.NewDocument("test", doc.Result), false)
+	if text, sev := v.verdictSummary(); !strings.HasPrefix(text, "Fastest: Google") || !strings.HasSuffix(text, "your DNS stopped answering") || sev != analysis.Bad {
+		t.Errorf("verdict without the user's own = %q, %v", text, sev)
+	}
+}
+
+// TestUntestedStatus checks that a resolver not reached yet counts as being
+// checked only while the run is on.
+func TestUntestedStatus(t *testing.T) {
+	const key = "1.1.1.1"
+	row := &resolverRow{res: &bench.ResolverResult{Status: bench.Status{State: bench.StatePending}}}
+	for live, want := range map[bool]string{true: "Checking…", false: "Not tested"} {
+		r := &resolversView{live: live, status: map[string]*resolverRow{key: row}}
+		if text, _, _ := r.statusOf(key); text != want {
+			t.Errorf("live %v: status = %q, want %q", live, text, want)
+		}
+	}
+}
+
 func TestBaselineDeltaAndVerdict(t *testing.T) {
 	v := newView(sampleDoc(), false)
 	d, ok := v.deltaVsBaseline(v.row("1.1.1.1"))
@@ -1966,6 +2013,14 @@ func TestBaselineDeltaAndVerdict(t *testing.T) {
 	doc.Result.Interrupted = true
 	if text, _ := newView(doc, false).verdictSummary(); !strings.HasPrefix(text, "Partial run · ") {
 		t.Errorf("verdict of a partial run = %q", text)
+	}
+
+	// The run was stopped after the user's resolver had answered just once.
+	doc = sampleDoc()
+	doc.Result.Results[0].Cached.Summary = stats.Summarize([]float64{21})
+	doc = report.NewDocument("test", doc.Result)
+	if text, sev := newView(doc, false).verdictSummary(); !strings.HasPrefix(text, "Cloudflare may be ") || sev != analysis.Info {
+		t.Errorf("verdict from one answer = %q, %v", text, sev)
 	}
 
 	for in, want := range map[float64]string{-1.234: "−1.2 ms", 2.06: "+2.1 ms", 0.01: "±0.0 ms"} {
