@@ -26,6 +26,7 @@ import (
 
 	"github.com/quic-go/quic-go"
 
+	"github.com/sinerova/querymark/internal/clock"
 	"github.com/sinerova/querymark/internal/dnswire"
 )
 
@@ -80,8 +81,10 @@ func (r *Resolver) SetDropEvery(n int) { r.dropEvery.Store(int64(n)) }
 // Handle answers query, returning nil to drop it.
 func (r *Resolver) Handle(query []byte) []byte {
 	n := r.queries.Add(1)
-	if r.Latency > 0 {
-		time.Sleep(r.Latency)
+	// time.Sleep goes by Go's own clock, whose steps on Windows can cut a
+	// sleep short.
+	for start := clock.Now(); clock.Since(start) < r.Latency; {
+		time.Sleep(r.Latency - clock.Since(start))
 	}
 	every := int64(r.DropEvery)
 	if d := r.dropEvery.Load(); d > 0 {

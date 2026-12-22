@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sinerova/querymark/internal/clock"
 	"github.com/sinerova/querymark/internal/dnstest"
 	"github.com/sinerova/querymark/internal/dnswire"
 	"github.com/sinerova/querymark/internal/resolver"
@@ -112,6 +113,34 @@ func TestLatencyAndLoss(t *testing.T) {
 			if s.proto.Encrypted() {
 				if st := tr.Stats(); st.Connects != 1 {
 					t.Errorf("Connects = %d, want 1 (connection should be reused)", st.Connects)
+				}
+			}
+		})
+	}
+}
+
+// TestShortRoundTrips checks that every transport can time replies that
+// come well within a millisecond, as they do on a local network. A round
+// trip can never be shorter than the time the server held the query.
+func TestShortRoundTrips(t *testing.T) {
+	const hold = 300 * time.Microsecond
+	for _, s := range servers {
+		t.Run(string(s.proto), func(t *testing.T) {
+			fake := &dnstest.Resolver{}
+			tr := newTransport(t, s.proto, s.serve(t, func(q []byte) []byte {
+				for start := clock.Now(); clock.Since(start) < hold; {
+				}
+				return fake.Handle(q)
+			}))
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			for range 20 {
+				_, rtt, err := tr.Exchange(ctx, query(t, "example.com"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if rtt < hold {
+					t.Errorf("rtt = %v, but the server alone took %v", rtt, hold)
 				}
 			}
 		})

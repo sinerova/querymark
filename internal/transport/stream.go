@@ -9,6 +9,8 @@ import (
 	"net/netip"
 	"sync"
 	"time"
+
+	"github.com/sinerova/querymark/internal/clock"
 )
 
 // streamTransport sends DNS over TLS (RFC 7858) on one persistent
@@ -61,7 +63,7 @@ func (t *streamTransport) connection(ctx context.Context, deadline time.Time) (*
 		ctx, cancel = context.WithDeadline(ctx, deadline)
 		defer cancel()
 	}
-	start := time.Now()
+	start := clock.Now()
 	var d net.Dialer
 	raw, err := d.DialContext(ctx, "tcp", addrString(t.addr))
 	if err != nil {
@@ -72,7 +74,7 @@ func (t *streamTransport) connection(ctx context.Context, deadline time.Time) (*
 		raw.Close()
 		return nil, err
 	}
-	t.record(tlsInfo(tc.ConnectionState(), time.Since(start)))
+	t.record(tlsInfo(tc.ConnectionState(), clock.Since(start)))
 	sc := &streamConn{conn: tc, done: make(chan struct{})}
 	go sc.readLoop()
 	t.cur = sc
@@ -148,7 +150,7 @@ func (sc *streamConn) readLoop() {
 		if err != nil {
 			return
 		}
-		sc.pending.deliver(msg, time.Now(), false)
+		sc.pending.deliver(msg, clock.Now(), false)
 	}
 }
 
@@ -162,7 +164,7 @@ func (sc *streamConn) exchange(ctx context.Context, query []byte, expired <-chan
 	}
 	sc.wmu.Lock()
 	_ = sc.conn.SetWriteDeadline(deadline)
-	start := time.Now()
+	start := clock.Now()
 	var err error
 	if sc.wbuf, err = appendFramed(sc.wbuf[:0], p.query); err == nil {
 		_, err = sc.conn.Write(sc.wbuf)
