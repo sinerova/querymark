@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"runtime/debug"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -90,6 +91,7 @@ type ui struct {
 	started        time.Time
 	benchDirty     bool
 	resolversDirty bool
+	writing        sync.WaitGroup // exports being written
 
 	onFinish func() // called when a run ends; for tests
 }
@@ -113,6 +115,7 @@ func Run(a fyne.App, version string, opts Options) {
 		time.AfterFunc(2*time.Second, releaseMemory)
 	})
 	u.win.ShowAndRun()
+	u.writing.Wait()
 }
 
 var (

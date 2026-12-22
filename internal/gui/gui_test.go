@@ -7,6 +7,7 @@ import (
 	"image"
 	"image/color"
 	"image/png"
+	"io"
 	"math"
 	"math/rand/v2"
 	"net/netip"
@@ -24,6 +25,7 @@ import (
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/dialog"
 	"fyne.io/fyne/v2/driver/desktop"
+	"fyne.io/fyne/v2/storage"
 	"fyne.io/fyne/v2/test"
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
@@ -241,19 +243,24 @@ func TestThemeForcedVariant(t *testing.T) {
 
 func TestNiceTicks(t *testing.T) {
 	for _, c := range []struct {
-		max   float64
-		n     int
-		top   float64
-		count int
+		max  float64
+		n    int
+		want string
 	}{
-		{37.5, 5, 40, 5},
-		{0, 5, 1, 6},
-		{512, 6, 600, 7},
-		{3.2, 4, 4, 5},
+		{37.5, 5, "0 10 20 30 40"},
+		{512, 6, "0 100 200 300 400 500 600"},
+		{3.2, 4, "0 1 2 3 4"},
+		{0.9, 4, "0 0.25 0.5 0.75 1"},
+		{0.3, 4, "0 0.1 0.2 0.3"},
+		{0, 5, "0 0.2 0.4 0.6 0.8 1"},
 	} {
 		ticks, top := niceTicks(c.max, c.n)
-		if top != c.top || len(ticks) != c.count || ticks[0] != 0 || ticks[len(ticks)-1] != top {
-			t.Errorf("niceTicks(%v, %d) = %v, %v; want top %v, %d ticks", c.max, c.n, ticks, top, c.top, c.count)
+		labels := make([]string, len(ticks))
+		for i, v := range ticks {
+			labels[i] = tickLabel(v)
+		}
+		if got := strings.Join(labels, " "); got != c.want || top != ticks[len(ticks)-1] {
+			t.Errorf("niceTicks(%v, %d) = %s, up to %v; want %s", c.max, c.n, got, top, c.want)
 		}
 	}
 }
@@ -847,16 +854,9 @@ func colIndex(t *testing.T, title string) int {
 	return i
 }
 
-func TestRenderChartPNG(t *testing.T) {
+func TestDrawChart(t *testing.T) {
 	test.NewTempApp(t).Settings().SetTheme(newTheme(ModeDark))
-	b, err := renderChartPNG(newView(sampleDoc(), false))
-	if err != nil {
-		t.Fatal(err)
-	}
-	img, err := png.Decode(bytes.NewReader(b))
-	if err != nil {
-		t.Fatal(err)
-	}
+	img := drawChart(newView(sampleDoc(), false))
 	if w := img.Bounds().Dx(); w != 2*pngWidth {
 		t.Errorf("width %d, want %d", w, 2*pngWidth)
 	}
@@ -875,6 +875,36 @@ func TestRenderChartPNG(t *testing.T) {
 	}
 	if dots := 4 * (2 * markDot) * (2 * markDot) / 2; accented < dots {
 		t.Errorf("%d pixels in the accent, want at least %d for the cached dots", accented, dots)
+	}
+}
+
+// TestWriteFile checks an export is written, and that failing to is reported.
+func TestWriteFile(t *testing.T) {
+	isolate(t)
+	u := newUI(test.NewTempApp(t), "test", systemDNS())
+	path := filepath.Join(t.TempDir(), "report.txt")
+	write := func(f func(io.Writer) error) (reported string) {
+		t.Helper()
+		wc, err := storage.Writer(storage.NewFileURI(path))
+		if err != nil {
+			t.Fatal(err)
+		}
+		u.writeFile(wc, f)
+		u.writing.Wait()
+		if o := u.win.Canvas().Overlays().Top(); o != nil {
+			for _, l := range objectsOf[*widget.Label](o) {
+				reported += l.Text
+			}
+		}
+		return reported
+	}
+	reported := write(func(w io.Writer) error { _, err := io.WriteString(w, "a report"); return err })
+	if b, err := os.ReadFile(path); reported != "" || string(b) != "a report" {
+		t.Errorf("wrote %q (%v), reported %q", b, err, reported)
+	}
+	reported = write(func(io.Writer) error { return errors.New("the disk is full") })
+	if !strings.Contains(reported, "report.txt: the disk is full") {
+		t.Errorf("a failed export reported %q", reported)
 	}
 }
 
@@ -1476,13 +1506,7 @@ func TestScreenshots(t *testing.T) {
 		shot(u, "settings", mode)
 		u.win.Canvas().Overlays().Remove(u.win.Canvas().Overlays().Top())
 
-		img, err := renderChartPNG(u.current)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(dir, "export-"+string(mode)+".png"), img, 0o644); err != nil {
-			t.Fatal(err)
-		}
+		savePNG(t, filepath.Join(dir, "export-"+string(mode)+".png"), drawChart(u.current))
 		if mode == ModeLight {
 			// Switching appearance restyles the window in place.
 			u.app.Settings().SetTheme(newTheme(ModeDark))
@@ -1520,12 +1544,17 @@ func copyRuns(t *testing.T, src, dst string) {
 
 func save(t *testing.T, path string, c fyne.Canvas) {
 	t.Helper()
+	savePNG(t, path, c.Capture())
+}
+
+func savePNG(t *testing.T, path string, img image.Image) {
+	t.Helper()
 	f, err := os.Create(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer f.Close()
-	if err := png.Encode(f, c.Capture()); err != nil {
+	if err := png.Encode(f, img); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -2929,11 +2958,6 @@ func TestHistoryCompareDeferred(t *testing.T) {
 		t.Fatal(err)
 	}
 	u.showPage(pageHistory)
-	h.selB.SetSelected(h.labels[0])
-	h.selA.SetSelected(h.labels[1])
-	if h.selA.Selected != h.labels[1] || h.selB.Selected != h.labels[0] {
-		t.Fatalf("pickers: A %q, B %q", h.selA.Selected, h.selB.Selected)
-	}
 	if !slices.Equal(h.deltas, want) || !strings.HasPrefix(h.summary.String(), "Mean cached lookups") {
 		t.Errorf("the finished run against the last: %q, deltas %+v, want %+v", h.summary.String(), h.deltas, want)
 	}
@@ -2949,6 +2973,55 @@ func TestHistoryCompareDeferred(t *testing.T) {
 	h.reload()
 	if h.compareDirty || h.deltas != nil || h.selA.Selected != "" || !strings.HasPrefix(h.summary.String(), "Compare runs") {
 		t.Errorf("a run deleted on History: dirty %v, %d deltas, A %q, %q", h.compareDirty, len(h.deltas), h.selA.Selected, h.summary.String())
+	}
+}
+
+// TestHistoryFollowsLatest checks History compares the two latest runs,
+// moving on with each new one, until others are chosen.
+func TestHistoryFollowsLatest(t *testing.T) {
+	isolate(t)
+	u := newUI(test.NewTempApp(t), "test", systemDNS())
+	h := u.history
+	dir, err := history.Dir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	finish := func(day int) {
+		t.Helper()
+		doc := sampleDoc()
+		doc.Result.Started = time.Date(2026, 12, day, 6, 0, 0, 0, time.UTC)
+		path, err := history.Save(dir, doc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		u.finishRun(doc, path, nil, nil)
+	}
+	comparing := func(when string, wantA, wantB int) {
+		t.Helper()
+		a, b := h.entries[h.indexOf(h.selA.Selected)].Started.Day(), h.entries[h.indexOf(h.selB.Selected)].Started.Day()
+		if a != wantA || b != wantB {
+			t.Errorf("%s: comparing run %d with %d, want %d with %d", when, a, b, wantA, wantB)
+		}
+	}
+	finish(1)
+	finish(2)
+	comparing("after two runs", 1, 2)
+	finish(3)
+	comparing("after a third", 2, 3)
+	h.selA.SetSelected(h.labels[2])
+	finish(4)
+	comparing("after a fourth, the first having been chosen", 1, 3)
+}
+
+// TestHistoryUnreadable checks History says when the saved runs cannot be
+// read, rather than that there are none.
+func TestHistoryUnreadable(t *testing.T) {
+	for _, k := range []string{"APPDATA", "HOME", "XDG_CONFIG_HOME"} {
+		t.Setenv(k, "")
+	}
+	h := newUI(test.NewTempApp(t), "test", systemDNS()).history
+	if got := h.empty.String(); !h.empty.Visible() || !strings.HasPrefix(got, "The saved runs could not be read: ") {
+		t.Errorf("History says %q", got)
 	}
 }
 

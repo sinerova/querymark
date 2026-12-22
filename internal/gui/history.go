@@ -40,7 +40,6 @@ var deltaWidths = []float32{56, 84, 84, 92, 128}
 type historyView struct {
 	root     fyne.CanvasObject
 	u        *ui
-	dir      string
 	entries  []history.Entry
 	labels   []string // unique dropdown labels aligned with entries
 	list     *rowList
@@ -77,7 +76,6 @@ func newHistoryView(u *ui) *historyView {
 		matched:  newKPI("Matched", 56),
 		changed:  newKPI("Changed", 56),
 	}
-	h.dir, _ = history.Dir()
 	h.summary.Truncation = fyne.TextTruncateEllipsis
 
 	// The strip.
@@ -91,7 +89,7 @@ func newHistoryView(u *ui) *historyView {
 		func() fyne.CanvasObject { return newRunItem(h) },
 		func(id int, o fyne.CanvasObject) { o.(*runItem).show(id) },
 	)
-	h.empty = caption("No saved runs yet. Every finished run is saved here automatically.")
+	h.empty = caption("")
 	h.empty.seg.Style.Alignment = fyne.TextAlignCenter
 	h.open = newButton("Load run", iconFolder, btnPrimary, h.openSelected)
 	h.remove = newButton("Delete", iconDelete, btnGhost, h.deleteSelected)
@@ -148,7 +146,16 @@ func (h *historyView) setRunning(running bool) {
 // reload re-reads the saved runs. The comparison, which reads both runs
 // in full, waits until History is shown.
 func (h *historyView) reload() {
-	entries, _ := history.List(h.dir)
+	var entries []history.Entry
+	dir, err := history.Dir()
+	if err == nil {
+		entries, err = history.List(dir)
+	}
+	if err != nil {
+		h.empty.SetText("The saved runs could not be read: " + err.Error())
+	} else {
+		h.empty.SetText("No saved runs yet. Every finished run is saved here automatically.")
+	}
 	h.entries = entries
 	h.selected = -1
 	h.list.Refresh()
@@ -158,9 +165,12 @@ func (h *historyView) reload() {
 	h.saved.set(strconv.Itoa(len(entries)), "", theme.ColorNameForeground)
 	setVisible(h.empty, len(entries) == 0)
 
+	// Keep comparing the same runs, unless they are the two latest: then
+	// move on to a new run and the one before it.
+	a, b := h.selA.Selected, h.selB.Selected
+	latest := len(h.labels) > 1 && a == h.labels[1] && b == h.labels[0]
 	labels := buildHistoryLabels(entries)
 	h.labels = labels
-	a, b := h.selA.Selected, h.selB.Selected
 	h.selA.ClearSelected()
 	h.selB.ClearSelected()
 	if len(entries) < 2 {
@@ -170,7 +180,7 @@ func (h *historyView) reload() {
 	} else {
 		h.selA.Enable()
 		h.selB.Enable()
-		if !slices.Contains(labels, a) || !slices.Contains(labels, b) || a == b {
+		if latest || !slices.Contains(labels, a) || !slices.Contains(labels, b) {
 			a, b = labels[1], labels[0]
 		}
 	}
