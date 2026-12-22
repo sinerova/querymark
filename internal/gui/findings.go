@@ -2,7 +2,6 @@ package gui
 
 import (
 	"fmt"
-	"time"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
@@ -31,10 +30,7 @@ var fasterWidths = []float32{72, 88, 88, 92, 92}
 type findingsView struct {
 	root    fyne.CanvasObject
 	content *fyne.Container
-	copied  *uiButton   // the Copy button saying "Copied", if any
-	timer   *time.Timer // ends the Copied feedback
-	copyGen uint64      // counts each start and end of the Copied feedback
-	closed  bool        // the window has closed; no feedback may outlive it
+	copied  copyFeedback
 }
 
 func newFindingsView() *findingsView {
@@ -48,7 +44,7 @@ func newFindingsView() *findingsView {
 // set shows the findings of v, or what to do to get some. The report is
 // rebuilt: it changes only when a finished run is shown.
 func (f *findingsView) set(v *view) {
-	f.resetCopy()
+	f.copied.end()
 	f.content.RemoveAll()
 	heading := title("Findings")
 	switch {
@@ -137,62 +133,16 @@ func (f *findingsView) fasterTable(v *view, faster []analysis.Comparison) fyne.C
 			t.SetAlignment(trailing)
 			return t
 		}
-		var copyBtn *uiButton
-		copyBtn = newCopyButton(func() { f.copySpec(copyBtn, row.key) })
 		table.Add(padded(3, 3, 0, 0, container.New(cols,
 			newThemedText(row.title, theme.ColorNameForeground, theme.SizeNameText, fyne.TextStyle{}).truncating(),
 			newThemedText(row.res.Resolver.Protocol.Label(), colorTextSecondary, theme.SizeNameText, fyne.TextStyle{}),
 			num(msText(row.res.Cached.Mean), theme.ColorNameForeground),
 			num(msText(c.Saving), toneGood.ink()),
 			num(pText(c.P), colorTextSecondary),
-			hbox(0, layout.NewSpacer(), copyBtn))))
+			hbox(0, layout.NewSpacer(), newCopyButton(&f.copied, func() string { return row.key })))))
 		table.Add(newHairline(false))
 	}
 	return table
-}
-
-// copySpec copies a resolver's address, and says so on its button for a
-// moment.
-func (f *findingsView) copySpec(b *uiButton, spec string) {
-	fyne.CurrentApp().Clipboard().SetContent(spec)
-	f.resetCopy()
-	b.SetText("Copied")
-	b.SetIcon(iconCheck)
-	f.copied = b
-	f.copyGen++
-	gen := f.copyGen
-	// The timer's own goroutine only hands over to the UI goroutine, which
-	// owns every field read there.
-	f.timer = time.AfterFunc(copiedFor, func() { fyne.Do(func() { f.endCopy(gen) }) })
-}
-
-// endCopy ends the Copied feedback that started as generation gen. A
-// timer can fire just as a newer Copy stops it, too late: its callback is
-// then stale, and must not end the newer feedback.
-func (f *findingsView) endCopy(gen uint64) {
-	if !f.closed && f.copyGen == gen {
-		f.resetCopy()
-	}
-}
-
-// close ends any Copied feedback for good, as the window closes.
-func (f *findingsView) close() {
-	f.closed = true
-	f.resetCopy()
-}
-
-// resetCopy ends any Copied feedback.
-func (f *findingsView) resetCopy() {
-	f.copyGen++
-	if f.timer != nil {
-		f.timer.Stop()
-		f.timer = nil
-	}
-	if f.copied != nil {
-		f.copied.SetText("Copy")
-		f.copied.SetIcon(iconCopy)
-		f.copied = nil
-	}
 }
 
 // readableLayout insets its content from the edges of the workspace and

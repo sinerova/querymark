@@ -2,6 +2,7 @@ package gui
 
 import (
 	"image/color"
+	"time"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/canvas"
@@ -108,14 +109,61 @@ func newIconButton(ic *icon, onTapped func()) *uiButton {
 	return newButton("", ic, btnGhost, onTapped)
 }
 
-// newCopyButton is a ghost Copy button that keeps room to say "Copied",
-// so that its feedback neither overflows it nor shifts its neighbors.
-func newCopyButton(onTapped func()) *uiButton {
-	b := newButton("Copied", iconCheck, btnGhost, onTapped)
+// newCopyButton is a ghost button that copies text, and says so through f.
+// It keeps room to say "Copied", so that its feedback neither overflows it
+// nor shifts its neighbors.
+func newCopyButton(f *copyFeedback, text func() string) *uiButton {
+	var b *uiButton
+	b = newButton("Copied", iconCheck, btnGhost, func() { f.copy(b, text()) })
 	b.minWidth = b.MinSize().Width
 	b.SetText("Copy")
 	b.SetIcon(iconCopy)
 	return b
+}
+
+// copiedFor is how long a Copy button says "Copied".
+const copiedFor = 1500 * time.Millisecond
+
+// copyFeedback has a Copy button say "Copied" for a moment after it copied.
+// Buttons that share one say it one at a time.
+type copyFeedback struct {
+	button *uiButton   // the button saying it, or nil
+	timer  *time.Timer // ends it
+	ended  int         // how often it has ended
+}
+
+// copy copies text, and has b say so.
+func (f *copyFeedback) copy(b *uiButton, text string) {
+	fyne.CurrentApp().Clipboard().SetContent(text)
+	f.end()
+	b.SetText("Copied")
+	b.SetIcon(iconCheck)
+	f.button = b
+	ended := f.ended
+	// The timer's own goroutine only hands over to the UI goroutine, which
+	// owns the fields.
+	f.timer = time.AfterFunc(copiedFor, func() { fyne.Do(func() { f.expire(ended) }) })
+}
+
+// expire ends the feedback that started after it had ended so many times.
+// A timer can fire just as the feedback ends, too late to be stopped: it
+// must not cut a newer one short.
+func (f *copyFeedback) expire(ended int) {
+	if f.ended == ended {
+		f.end()
+	}
+}
+
+// end has the button, if any, say Copy again.
+func (f *copyFeedback) end() {
+	if f.button == nil {
+		return
+	}
+	f.timer.Stop()
+	f.button.SetText("Copy")
+	f.button.SetIcon(iconCopy)
+	f.button, f.timer = nil, nil
+	f.ended++
 }
 
 // Text is the button's label.

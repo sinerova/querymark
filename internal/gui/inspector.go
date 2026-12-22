@@ -8,7 +8,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"time"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/canvas"
@@ -22,9 +21,6 @@ import (
 
 // inspectorW is the width of the resolver inspector.
 const inspectorW = 320
-
-// copiedFor is how long the Copy button says "Copied".
-const copiedFor = 1500 * time.Millisecond
 
 // inspectorStats are the rows of the inspector's statistics grid.
 var inspectorStats = []struct {
@@ -64,15 +60,13 @@ type resolverInspector struct {
 	row     *resolverRow
 	mode    int // index into kindModes: 0 = All, 1..3 = Cached/Uncached/.com
 
-	title     *themedText
-	system    *pillBadge
-	spec      *themedText
-	copyBtn   *uiButton
-	copyTimer *time.Timer
-	copyGen   uint64 // counts each start and end of the Copied feedback
-	closed    bool   // the window has closed; no feedback may outlive it
-	meta      *themedText
-	state     *secondaryText // why a resolver was not measured
+	title   *themedText
+	system  *pillBadge
+	spec    *themedText
+	copyBtn *uiButton // copies spec
+	copied  copyFeedback
+	meta    *themedText
+	state   *secondaryText // why a resolver was not measured
 
 	callout                  *fyne.Container
 	calloutDot               *themedRect
@@ -101,7 +95,7 @@ func newResolverInspector() *resolverInspector {
 		sec:         newCheckRow("DNSSEC"),
 		conn:        newCheckRow("Connection"),
 	}
-	in.copyBtn = newCopyButton(in.copySpec)
+	in.copyBtn = newCopyButton(&in.copied, in.spec.Text)
 	in.kinds = newCompactSegmented(kindModes, func(i int) {
 		in.mode = i
 		in.refreshSamples()
@@ -176,7 +170,7 @@ func (in *resolverInspector) show(v *view, key string) {
 		row = v.row(key)
 	}
 	if in.row == nil || row == nil || in.row.key != row.key {
-		in.resetCopy()
+		in.copied.end()
 	}
 	in.row = row
 	setVisible(in.content, row != nil)
@@ -309,49 +303,6 @@ func (in *resolverInspector) refreshSamples() {
 		note = fmt.Sprintf("median %.1f · p95 %.1f · %d %s", t.Median, t.P95, t.N, plural(t.N, "sample", "samples"))
 	}
 	in.sparkNote.SetText(note)
-}
-
-func (in *resolverInspector) copySpec() {
-	if in.row == nil {
-		return
-	}
-	fyne.CurrentApp().Clipboard().SetContent(in.row.key)
-	in.copyBtn.SetText("Copied")
-	in.copyBtn.SetIcon(iconCheck)
-	if in.copyTimer != nil {
-		in.copyTimer.Stop()
-	}
-	in.copyGen++
-	gen := in.copyGen
-	// The timer's own goroutine only hands over to the UI goroutine, which
-	// owns every field read there.
-	in.copyTimer = time.AfterFunc(copiedFor, func() { fyne.Do(func() { in.endCopy(gen) }) })
-}
-
-// endCopy ends the Copied feedback that started as generation gen. A
-// timer can fire just as a newer Copy stops it, too late: its callback is
-// then stale, and must not end the newer feedback.
-func (in *resolverInspector) endCopy(gen uint64) {
-	if !in.closed && in.copyGen == gen {
-		in.resetCopy()
-	}
-}
-
-// close ends the Copy button's feedback for good, as the window closes.
-func (in *resolverInspector) close() {
-	in.closed = true
-	in.resetCopy()
-}
-
-// resetCopy ends the Copy button's feedback.
-func (in *resolverInspector) resetCopy() {
-	in.copyGen++
-	if in.copyTimer != nil {
-		in.copyTimer.Stop()
-		in.copyTimer = nil
-	}
-	in.copyBtn.SetText("Copy")
-	in.copyBtn.SetIcon(iconCopy)
 }
 
 // pRelation formats a p-value after "p": "< 0.0001" or "= 0.0123".

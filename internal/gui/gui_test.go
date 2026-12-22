@@ -1511,7 +1511,7 @@ func TestInspector(t *testing.T) {
 		t.Errorf("after Copy: clipboard %q, button %q", got, in.copyBtn.Text())
 	}
 	in.show(v, "192.168.1.1")
-	if in.copyBtn.Text() != "Copy" || in.copyBtn.icon != iconCopy || in.copyTimer != nil {
+	if in.copyBtn.Text() != "Copy" || in.copied.button != nil {
 		t.Errorf("Copy feedback outlived its resolver: %q", in.copyBtn.Text())
 	}
 	if in.callout.Visible() || !in.system.Visible() {
@@ -2263,82 +2263,19 @@ func TestFindingsView(t *testing.T) {
 		t.Errorf("second Copy: clipboard %q, buttons %q, %q", got, copies[0].Text(), copies[1].Text())
 	}
 	f.set(v)
-	if f.copied != nil || f.timer != nil || copies[1].Text() != "Copy" {
+	if f.copied.button != nil || copies[1].Text() != "Copy" {
 		t.Errorf("the Copied feedback outlived the report: %q", copies[1].Text())
 	}
 }
 
-// TestStaleCopyFeedback checks a Copy timer that fires just as a newer
-// Copy stops it, too late, cannot end the newer Copied feedback: its
-// callback, already handed to the UI goroutine, is stale.
-func TestStaleCopyFeedback(t *testing.T) {
-	isolate(t)
-	a := test.NewTempApp(t)
-	dir, err := history.Dir()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := history.Save(dir, richDoc(false)); err != nil {
-		t.Fatal(err)
-	}
-	u := newUI(a, "test", systemDNS())
-	defer u.win.Close()
-	b := u.bench
-
-	in := b.inspector
-	width := in.copyBtn.MinSize().Width
-	test.Tap(in.copyBtn)
-	stale := in.copyGen
-	test.Tap(in.copyBtn)
-	in.endCopy(stale) // the first timer's callback, run after the second Copy
-	if in.copyBtn.Text() != "Copied" || in.copyTimer == nil || in.copyBtn.MinSize().Width != width {
-		t.Errorf("inspector after a stale callback: %q, timer %v, width %v, want %v",
-			in.copyBtn.Text(), in.copyTimer != nil, in.copyBtn.MinSize().Width, width)
-	}
-	in.endCopy(in.copyGen)
-	if in.copyBtn.Text() != "Copy" || in.copyTimer != nil {
-		t.Errorf("inspector after its own callback: %q, timer %v", in.copyBtn.Text(), in.copyTimer != nil)
-	}
-
-	u.showPage(pageFindings)
-	f := b.findings
-	var copyBtn *uiButton
-	for _, btn := range objectsOf[*uiButton](f.content) {
-		if btn.Text() == "Copy" {
-			copyBtn = btn
-			break
-		}
-	}
-	if copyBtn == nil {
-		t.Fatal("no Copy button in the findings")
-	}
-	width = copyBtn.MinSize().Width
-	test.Tap(copyBtn)
-	stale = f.copyGen
-	test.Tap(copyBtn)
-	f.endCopy(stale)
-	if copyBtn.Text() != "Copied" || f.timer == nil || f.copied != copyBtn || copyBtn.MinSize().Width != width {
-		t.Errorf("findings after a stale callback: %q, timer %v, width %v, want %v",
-			copyBtn.Text(), f.timer != nil, copyBtn.MinSize().Width, width)
-	}
-	f.endCopy(f.copyGen)
-	if copyBtn.Text() != "Copy" || f.timer != nil || f.copied != nil {
-		t.Errorf("findings after its own callback: %q, timer %v", copyBtn.Text(), f.timer != nil)
-	}
-}
-
-// TestCloseStopsCopyFeedback checks closing the window ends the Copied
+// TestCloseStopsFeedback checks that closing the window ends the Copied
 // feedback in the inspector and the findings, stopping their timers well
-// before they are due, and stops the empty state's spinner, so nothing
+// before they are due, and stops the empty state's spinner, so that nothing
 // fires on a closed window.
-func TestCloseStopsCopyFeedback(t *testing.T) {
+func TestCloseStopsFeedback(t *testing.T) {
 	isolate(t)
 	a := test.NewTempApp(t)
-	dir, err := history.Dir()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := history.Save(dir, richDoc(false)); err != nil {
+	if _, err := history.Add(richDoc(false)); err != nil {
 		t.Fatal(err)
 	}
 	u := newUI(a, "test", systemDNS())
@@ -2349,40 +2286,28 @@ func TestCloseStopsCopyFeedback(t *testing.T) {
 
 	test.Tap(b.inspector.copyBtn)
 	u.showPage(pageFindings)
-	var copyBtn *uiButton
-	for _, btn := range objectsOf[*uiButton](b.findings.content) {
-		if btn.Text() == "Copy" {
-			copyBtn = btn
-			break
-		}
-	}
-	if copyBtn == nil {
+	copies := objectsOf[*uiButton](b.findings.content)
+	if len(copies) == 0 {
 		t.Fatal("no Copy button in the findings")
 	}
-	test.Tap(copyBtn)
+	test.Tap(copies[0])
 	b.empty.set(newView(report.NewDocument("test", &bench.Result{Started: time.Now()}), true))
-	inTimer, findingsTimer := b.inspector.copyTimer, b.findings.timer
-	if inTimer == nil || findingsTimer == nil || b.inspector.copyBtn.Text() != "Copied" || copyBtn.Text() != "Copied" || !b.empty.spinning {
-		t.Fatalf("before closing: inspector %q, findings %q, spinning %v",
-			b.inspector.copyBtn.Text(), copyBtn.Text(), b.empty.spinning)
+	buttons := []*uiButton{b.inspector.copyBtn, copies[0]}
+	timers := []*time.Timer{b.inspector.copied.timer, b.findings.copied.timer}
+	if timers[0] == nil || timers[1] == nil || buttons[0].Text() != "Copied" || buttons[1].Text() != "Copied" || !b.empty.spinning {
+		t.Fatalf("before closing: inspector %q, findings %q, spinning %v", buttons[0].Text(), buttons[1].Text(), b.empty.spinning)
 	}
 
 	u.win.Close()
-	if !b.inspector.closed || b.inspector.copyTimer != nil || b.inspector.copyBtn.Text() != "Copy" {
-		t.Errorf("inspector after closing: closed %v, timer %v, button %q",
-			b.inspector.closed, b.inspector.copyTimer != nil, b.inspector.copyBtn.Text())
-	}
-	if !b.findings.closed || b.findings.timer != nil || b.findings.copied != nil || copyBtn.Text() != "Copy" {
-		t.Errorf("findings after closing: closed %v, timer %v, button %q",
-			b.findings.closed, b.findings.timer != nil, copyBtn.Text())
+	for i, where := range []string{"inspector", "findings"} {
+		// Stop reports whether it stopped a pending timer: these were stopped
+		// on closing, long before they were due.
+		if pending := timers[i].Stop(); pending || buttons[i].Text() != "Copy" {
+			t.Errorf("%s after closing: button %q, timer pending %v", where, buttons[i].Text(), pending)
+		}
 	}
 	if b.empty.spinning {
 		t.Error("the empty state still spins after the window closed")
-	}
-	// Stop reports whether it stopped a pending timer: these were stopped
-	// on closing, long before they were due.
-	if inTimer.Stop() || findingsTimer.Stop() {
-		t.Error("a Copy timer was still pending after the window closed")
 	}
 }
 
@@ -3223,27 +3148,37 @@ func TestHiddenControlsForgetPointer(t *testing.T) {
 	}
 }
 
-// TestCopyButtonWidth checks a Copy button keeps room to say "Copied", so
-// its feedback neither overflows it nor shifts its neighbors.
-func TestCopyButtonWidth(t *testing.T) {
+// TestCopyButton checks that a Copy button says "Copied" for a moment after
+// copying, in the width it always had, and that a timer that fires just as
+// a second Copy stops it, too late, does not cut short what that one says.
+func TestCopyButton(t *testing.T) {
 	test.NewTempApp(t).Settings().SetTheme(newTheme(ModeLight))
-	b := newCopyButton(nil)
+	var f copyFeedback
+	b := newCopyButton(&f, func() string { return "1.1.1.1" })
 	test.NewTempWindow(t, container.NewCenter(b))
 	r := test.WidgetRenderer(b).(*uiButtonRenderer)
 	w := b.MinSize().Width
-	if b.Text() != "Copy" || b.icon != iconCopy || r.text.Text != "Copy" {
-		t.Errorf("new: %q, drawn %q", b.Text(), r.text.Text)
+	check := func(when, label string, ic *icon) {
+		t.Helper()
+		if b.Text() != label || b.icon != ic || r.text.Text != label || (f.timer != nil) != (label == "Copied") {
+			t.Errorf("%s: %q, drawn %q, timer %v", when, b.Text(), r.text.Text, f.timer != nil)
+		}
+		if got := b.MinSize().Width; got != w || r.contentWidth()+2*btnPadX > w || r.bg.Size().Width != w {
+			t.Errorf("%s: width %v, content %v, chrome %v, want %v", when, got, r.contentWidth()+2*btnPadX, r.bg.Size().Width, w)
+		}
 	}
-	b.SetText("Copied")
-	b.SetIcon(iconCheck)
-	if got := b.MinSize().Width; got != w || r.contentWidth()+2*btnPadX > w || r.bg.Size().Width != w {
-		t.Errorf("Copied: width %v, content %v, chrome %v, want %v", got, r.contentWidth()+2*btnPadX, r.bg.Size().Width, w)
+	check("new", "Copy", iconCopy)
+	test.Tap(b)
+	if got := fyne.CurrentApp().Clipboard().Content(); got != "1.1.1.1" {
+		t.Errorf("copied %q", got)
 	}
-	b.SetText("Copy")
-	b.SetIcon(iconCopy)
-	if got := b.MinSize().Width; got != w {
-		t.Errorf("Copy again: width %v, want %v", got, w)
-	}
+	check("after Copy", "Copied", iconCheck)
+	first := f.ended
+	test.Tap(b)
+	f.expire(first)
+	check("after the first Copy's timer", "Copied", iconCheck)
+	f.expire(f.ended)
+	check("after its own timer", "Copy", iconCopy)
 }
 
 // TestCheck checks ticking a box by mouse and keyboard, and that disabled
