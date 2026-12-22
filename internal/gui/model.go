@@ -166,6 +166,8 @@ func (v *view) verdictSummary() (string, analysis.Severity) {
 	var text string
 	sev := analysis.Info
 	switch base := v.baseline(); {
+	case v.measured == 0 && v.doc.Result.Stopped():
+		return "Stopped before any resolver was measured", analysis.Info
 	case v.measured == 0:
 		return "No resolver could be measured · check the connection, then run again", analysis.Bad
 	case base == nil:

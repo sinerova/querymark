@@ -202,7 +202,7 @@ type resolversView struct {
 	none     *secondaryText // says why the list is empty
 	addSpec  *uiInput
 	addName  *uiInput
-	notice   *secondaryText // the outcome of adding, when worth saying
+	notice   *secondaryText // the outcome of the last add, when worth saying
 }
 
 func newResolversView(u *ui, c *catalog) *resolversView {
@@ -224,6 +224,7 @@ func newResolversView(u *ui, c *catalog) *resolversView {
 	for _, p := range resolver.AllProtocols {
 		pill := newTogglePill(p.Label(), c.protocols[p], func(on bool) {
 			c.setProtocol(p, on)
+			r.setNotice("", toneNeutral) // it may say that p is off
 			r.refresh()
 		})
 		r.protos[p] = pill
@@ -340,7 +341,11 @@ func (r *resolversView) refresh() {
 		r.none.Show()
 	}
 	r.selected.set(fmt.Sprintf("%d/%d", sel, len(all)), "", theme.ColorNameForeground)
-	r.estimate.set("~"+durationText(bench.Estimate(sel, r.u.settings.rounds(), r.u.settings.interval())), "", theme.ColorNameForeground)
+	if sel > 0 {
+		r.estimate.set("~"+durationText(bench.Estimate(sel, r.u.settings.rounds(), r.u.settings.interval())), "", theme.ColorNameForeground)
+	} else {
+		r.estimate.set("—", "", colorTextMuted)
+	}
 	// The figures and counts may have changed width.
 	r.strip.Refresh()
 	r.controls.Refresh()
@@ -381,13 +386,20 @@ func (r *resolversView) add() {
 		return
 	}
 	res.Name = strings.Join(strings.Fields(r.addName.Text()), " ")
-	r.c.addCustom(res)
+	outcome := "Added " + res.Spec()
+	known := r.c.addCustom(res) == 0
+	if known {
+		outcome = res.Spec() + " is already listed"
+	}
 	r.addSpec.SetText("")
 	r.addName.SetText("")
-	if !r.c.protocols[res.Protocol] {
-		r.setNotice(fmt.Sprintf("Added %s, but %s is switched off above, so it is hidden and will not be tested.", res.Spec(), protocolName(res.Protocol)), toneWarn)
-	} else {
-		r.setNotice("", toneNeutral)
+	switch {
+	case !r.c.protocols[res.Protocol]:
+		r.setNotice(fmt.Sprintf("%s, but %s is switched off above, so it is hidden and will not be tested.", outcome, protocolName(res.Protocol)), toneWarn)
+	case known:
+		r.setNotice(outcome+".", toneNeutral)
+	default:
+		r.setNotice("", toneNeutral) // the list shows it
 	}
 	r.refresh()
 }
@@ -419,6 +431,7 @@ func (r *resolversView) importList() {
 		if len(warnings) > 0 {
 			msg += fmt.Sprintf(" %d %s skipped.", len(warnings), plural(len(warnings), "line was", "lines were"))
 		}
+		r.setNotice("", toneNeutral)
 		r.refresh()
 		dialog.ShowInformation("Resolvers imported", msg, r.u.win)
 	}, r.u.win)
@@ -520,6 +533,7 @@ func (it *resolverItem) show(id int) {
 	if it.r.c.isCustom(spec) {
 		it.remove.OnTapped = func() {
 			it.r.c.removeCustom(spec)
+			it.r.setNotice("", toneNeutral) // it may be about this one
 			it.r.refresh()
 		}
 	}

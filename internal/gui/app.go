@@ -180,6 +180,10 @@ func newUI(a fyne.App, version string, detect func() ([]resolver.Resolver, error
 	for i, k := range []fyne.KeyName{fyne.Key1, fyne.Key2, fyne.Key3, fyne.Key4, fyne.Key5} {
 		u.addShortcut(k, func() { u.showPage(i) })
 	}
+	// A text field gets them in the window's place while it has the focus.
+	for _, in := range []*uiInput{u.bench.search, u.resolvers.search, u.resolvers.addSpec, u.resolvers.addName} {
+		in.OnShortcut = u.handleShortcut
+	}
 	u.win.SetOnClosed(func() {
 		u.closed = true
 		u.bench.close()
@@ -207,10 +211,11 @@ func (u *ui) addShortcut(k fyne.KeyName, f func()) {
 	u.win.Canvas().AddShortcut(s, u.handleShortcut)
 }
 
-// handleShortcut runs the action bound to shortcut s, if any. Every
-// shortcut added by addShortcut is handled here.
+// handleShortcut runs the action bound to shortcut s, if any, unless a
+// dialog or menu is open over what it acts on. Every shortcut added by
+// addShortcut is handled here.
 func (u *ui) handleShortcut(s fyne.Shortcut) {
-	if f := u.shortcuts[s.ShortcutName()]; f != nil {
+	if f := u.shortcuts[s.ShortcutName()]; f != nil && u.win.Canvas().Overlays().Top() == nil {
 		f()
 	}
 }
@@ -252,6 +257,29 @@ func (u *ui) showPage(i int) {
 		u.history.ensureCompared()
 	}
 	u.syncStatus()
+	u.keepFocusInView()
+}
+
+// keepFocusInView takes the focus from a control that went out of sight
+// with its page, where it would still get the keys. The chart or table of
+// the page on show takes it over.
+func (u *ui) keepFocusInView() {
+	c := u.win.Canvas()
+	f := c.Focused()
+	if f == nil {
+		return
+	}
+	c.Unfocus()
+	c.Focus(f) // does nothing if f is hidden
+	if c.Focused() != nil {
+		return
+	}
+	switch u.page {
+	case pageChart:
+		c.Focus(u.bench.chart.body)
+	case pageTable:
+		c.Focus(u.bench.table.table)
+	}
 }
 
 // syncStatus shows the header's status except where it would repeat the
@@ -329,8 +357,8 @@ func (u *ui) startRun() {
 	u.detectSystem()
 	list := u.catalog.selected()
 	if len(list) == 0 {
-		dialog.ShowInformation("Nothing to test", "Select at least one resolver, and at least one protocol, in Resolvers.", u.win)
 		u.showPage(pageResolvers)
+		dialog.ShowInformation("Nothing to test", "Select at least one resolver, and at least one protocol, in Resolvers.", u.win)
 		return
 	}
 	s := u.settings

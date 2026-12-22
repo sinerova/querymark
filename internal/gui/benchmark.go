@@ -565,6 +565,7 @@ func (e *emptyState) set(v *view) {
 		e.title.SetText("Checking resolvers…")
 		e.body.SetText("Each resolver is checked for how it handles nonexistent names, private addresses and DNSSEC, then its cache is warmed. Timings appear here as soon as they arrive.")
 		e.run.Hide()
+		unfocus(e.run)
 		e.activityBox.Show()
 		if !e.spinning {
 			e.activity.Start()
@@ -575,11 +576,15 @@ func (e *emptyState) set(v *view) {
 	e.stop()
 	e.activityBox.Hide()
 	e.run.Show()
-	if v != nil {
+	switch {
+	case v == nil:
+		e.title.SetText("Find the fastest DNS for this computer")
+		e.body.SetText("Querymark times your current DNS resolver against public alternatives over IPv4, IPv6, DNS over TLS, HTTPS and QUIC, then tells you whether switching would make browsing faster.")
+	case v.doc.Result.Stopped():
+		e.title.SetText("The run was stopped early")
+		e.body.SetText("It had not measured any resolver yet. Run the benchmark again to see how they compare.")
+	default:
 		e.title.SetText("No resolver could be measured")
 		e.body.SetText("None of the resolvers gave a usable answer. Check the Internet connection, or the Table for what went wrong with each, then run the benchmark again.")
-		return
 	}
-	e.title.SetText("Find the fastest DNS for this computer")
-	e.body.SetText("Querymark times your current DNS resolver against public alternatives over IPv4, IPv6, DNS over TLS, HTTPS and QUIC, then tells you whether switching would make browsing faster.")
 }

@@ -9,6 +9,7 @@
 package bench
 
 import (
+	"context"
 	"fmt"
 	"net/netip"
 	"strings"
@@ -275,6 +276,10 @@ type Result struct {
 	Interrupted bool   `json:"interrupted,omitempty"`
 	Error       string `json:"error,omitempty"`
 }
+
+// Stopped reports whether the run was stopped, rather than finished or cut
+// short by a failure.
+func (r *Result) Stopped() bool { return r.Error == context.Canceled.Error() }
 
 // Phase is a stage of a run.
 type Phase string

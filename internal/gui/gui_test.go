@@ -662,6 +662,27 @@ func TestTableSort(t *testing.T) {
 	}
 }
 
+// TestTableHeadings checks that every heading fits its column in full, with
+// the arrow it has while the table is sorted by it.
+func TestTableHeadings(t *testing.T) {
+	test.NewTempApp(t).Settings().SetTheme(newTheme(ModeLight))
+	tv := newTableView()
+	tv.set(newView(sampleDoc(), false), "")
+	test.NewTempWindow(t, tv.root).Resize(fyne.NewSize(1600, 400)) // every column in view
+	for i, col := range columns {
+		tv.sortBy(i)
+		var heading string
+		for _, c := range objectsOf[*tableCell](tv.root) {
+			if c.row < 0 && c.col == i {
+				heading = test.WidgetRenderer(c).(*tableCellRenderer).text.Text
+			}
+		}
+		if !strings.Contains(heading, col.title) || heading == col.title {
+			t.Errorf("sorted by %q, its heading says %q", col.title, heading)
+		}
+	}
+}
+
 // colIndex finds the results table's column titled title.
 func colIndex(t *testing.T, title string) int {
 	t.Helper()
@@ -933,9 +954,16 @@ func TestStopRun(t *testing.T) {
 	u.onFinish = func() { close(done) }
 	h := u.header
 
-	test.Tap(h.run)
+	// Start it with the button of the empty page, from the keyboard. The
+	// button goes, and the keys no longer go to it.
+	c := u.win.Canvas()
+	c.Focus(u.bench.empty.run)
+	pressKey(c, fyne.KeyReturn)
 	if u.cancel == nil || h.run.Text() != "Stop" || !h.export.Disabled() {
 		t.Fatalf("started: running %v, button %q, export disabled %v", u.cancel != nil, h.run.Text(), h.export.Disabled())
+	}
+	if u.bench.empty.run.Visible() || c.Focused() != nil {
+		t.Errorf("started: the empty page's button is shown %v, and %T has the focus", u.bench.empty.run.Visible(), c.Focused())
 	}
 	test.Tap(h.run)
 	select {
@@ -948,6 +976,12 @@ func TestStopRun(t *testing.T) {
 	}
 	if got := u.bench.eyebrow.Text(); !strings.HasPrefix(got, "Stopped early · ") || !u.current.doc.Result.Interrupted {
 		t.Errorf("status line %q, interrupted %v", got, u.current.doc.Result.Interrupted)
+	}
+	// Nothing was measured because the run was stopped, not for want of a
+	// connection.
+	if verdict, page := u.bench.headline.Text(), u.bench.empty.title.Text(); verdict != "Stopped before any resolver was measured" ||
+		page != "The run was stopped early" || u.bench.dot.fill == theme.ColorNameError {
+		t.Errorf("verdict %q (dot %s), over %q", verdict, u.bench.dot.fill, page)
 	}
 }
 
@@ -1881,6 +1915,12 @@ func TestBaselineDeltaAndVerdict(t *testing.T) {
 		t.Errorf("verdict from one answer = %q, %v", text, sev)
 	}
 
+	// No resolver answered.
+	doc = report.NewDocument("test", &bench.Result{Results: sampleDoc().Result.Results[4:], Interrupted: true, Error: bench.ErrNoConnectivity.Error()})
+	if text, sev := newView(doc, false).verdictSummary(); !strings.HasPrefix(text, "No resolver could be measured") || sev != analysis.Bad {
+		t.Errorf("verdict with no resolver answering = %q, %v", text, sev)
+	}
+
 	for in, want := range map[float64]string{-1.234: "−1.2 ms", 2.06: "+2.1 ms", 0.01: "±0.0 ms"} {
 		if got := deltaText(in); got != want {
 			t.Errorf("deltaText(%v) = %q, want %q", in, got, want)
@@ -2013,6 +2053,47 @@ func TestNavigation(t *testing.T) {
 	}
 }
 
+// TestFocusStaysInView checks that a control keeps the focus from one page
+// to another only while it is in view: hidden, it would still take the
+// keys. The chart or table shown takes it over.
+func TestFocusStaysInView(t *testing.T) {
+	isolate(t)
+	a := test.NewTempApp(t)
+	u := newUI(a, "test", systemDNS())
+	u.showDoc(sampleDoc(), false)
+	c, b := u.win.Canvas(), u.bench
+	chart, table, filter := b.chart.body, b.table.table, b.search.entry
+	for _, s := range []struct {
+		from  int
+		focus fyne.Focusable
+		to    int
+		want  fyne.Focusable
+	}{
+		{pageChart, chart, pageTable, table},
+		{pageTable, table, pageChart, chart},
+		{pageChart, b.kinds, pageTable, table},
+		{pageChart, filter, pageTable, filter}, // they share it
+		{pageChart, filter, pageHistory, nil},
+		{pageTable, table, pageFindings, nil},
+		{pageResolvers, u.resolvers.addSpec.entry, pageChart, chart},
+		{pageChart, u.header.run, pageHistory, u.header.run},
+		{pageChart, nil, pageTable, nil},
+	} {
+		u.showPage(s.from)
+		c.Unfocus()
+		if s.focus != nil {
+			c.Focus(s.focus)
+		}
+		if c.Focused() != s.focus {
+			t.Fatalf("%T does not take the focus on page %d", s.focus, s.from)
+		}
+		u.showPage(s.to)
+		if got := c.Focused(); got != s.want {
+			t.Errorf("from %T on page %d, page %d has the focus on %T, want %T", s.focus, s.from, s.to, got, s.want)
+		}
+	}
+}
+
 // objectsOf lists the objects of type T drawn under o, through the
 // widgets' own renderers, leaving out the hidden ones.
 func objectsOf[T fyne.CanvasObject](o fyne.CanvasObject) []T {
@@ -2050,9 +2131,10 @@ func TestShortcuts(t *testing.T) {
 	// The test canvas does not pass shortcuts on to the canvas that holds
 	// them, so press them on the handler every shortcut is bound to, as the
 	// desktop driver does.
-	press := func(k fyne.KeyName) {
-		u.handleShortcut(&desktop.CustomShortcut{KeyName: k, Modifier: fyne.KeyModifierShortcutDefault})
+	shortcut := func(k fyne.KeyName) fyne.Shortcut {
+		return &desktop.CustomShortcut{KeyName: k, Modifier: fyne.KeyModifierShortcutDefault}
 	}
+	press := func(k fyne.KeyName) { u.handleShortcut(shortcut(k)) }
 	for _, s := range []struct {
 		key  fyne.KeyName
 		page int
@@ -2072,13 +2154,39 @@ func TestShortcuts(t *testing.T) {
 		}
 	}
 
+	// They work in every text field too, which gets them in the window's
+	// place while it has the focus.
+	u.showDoc(sampleDoc(), false)
+	fields := 0
+	for _, page := range []int{pageChart, pageTable, pageResolvers, pageHistory} {
+		u.showPage(page)
+		for _, in := range objectsOf[*uiInput](u.win.Content()) {
+			fields++
+			u.win.Canvas().Focus(in.entry)
+			in.entry.TypedShortcut(shortcut(fyne.Key3))
+			if u.page != pageFindings {
+				t.Errorf("shortcut %s, typed in %q on page %d, does nothing", fyne.Key3, in.entry.PlaceHolder, page)
+			}
+			u.showPage(page)
+		}
+	}
+	if fields != 5 { // the filter on two pages, and three fields on Resolvers
+		t.Errorf("typed in %d text fields, want 5", fields)
+	}
+
 	// With nothing selected, the run shortcut says so and shows where to
-	// choose resolvers, rather than starting a run.
+	// choose resolvers, rather than starting a run. Until that message is
+	// closed, no shortcut acts behind it.
 	u.resolvers.setAll(false)
 	press(fyne.KeyR)
 	if u.cancel != nil || u.page != pageResolvers || u.win.Canvas().Overlays().Top() == nil {
 		t.Errorf("run with nothing selected: running %v, page %d, dialog shown %v",
 			u.cancel != nil, u.page, u.win.Canvas().Overlays().Top() != nil)
+	}
+	press(fyne.KeyR)
+	press(fyne.Key1)
+	if n := len(u.win.Canvas().Overlays().List()); n != 1 || u.page != pageResolvers {
+		t.Errorf("shortcuts with a message open: %d messages, page %d, want 1 and %d", n, u.page, pageResolvers)
 	}
 }
 
@@ -2270,6 +2378,16 @@ func TestFindingsView(t *testing.T) {
 	if len(faster) < 2 || len(copies) != len(faster) {
 		t.Fatalf("%d Copy buttons for %d faster resolvers", len(copies), len(faster))
 	}
+	// Each is listed with its address, as one provider may have several.
+	var texts []string
+	for _, s := range objectsOf[*themedText](f.content) {
+		texts = append(texts, s.Text())
+	}
+	for _, want := range []string{"Cloudflare (1.1.1.1)", "Cloudflare (2606:4700:4700::1111)"} {
+		if !slices.Contains(texts, want) {
+			t.Errorf("%q is not listed among the faster resolvers: %q", want, texts)
+		}
+	}
 	clip := fyne.CurrentApp().Clipboard()
 	test.Tap(copies[0])
 	if got := clip.Content(); got != v.rowAt(faster[0].Index).key || copies[0].Text() != "Copied" {
@@ -2421,14 +2539,67 @@ func TestResolversView(t *testing.T) {
 		}
 	}
 
-	// With every protocol off, the list says why it is empty.
+	// With every protocol off, the list says why it is empty, and there is
+	// no run to estimate.
 	for _, p := range resolver.AllProtocols {
 		if c.protocols[p] {
 			test.Tap(r.protos[p])
 		}
 	}
-	if len(r.entries) != 0 || !r.none.Visible() || !strings.HasPrefix(r.none.String(), "Every protocol") || badge() != "0" {
-		t.Errorf("all off: %d entries, note %q, badge %q", len(r.entries), r.none.String(), badge())
+	if len(r.entries) != 0 || !r.none.Visible() || !strings.HasPrefix(r.none.String(), "Every protocol") || badge() != "0" || r.estimate.value != "—" {
+		t.Errorf("all off: %d entries, note %q, badge %q, estimate %q", len(r.entries), r.none.String(), badge(), r.estimate.value)
+	}
+}
+
+// TestAddResolver checks what the Resolvers page says of an address added
+// there, and that it says so only for as long as it is true.
+func TestAddResolver(t *testing.T) {
+	isolate(t)
+	a := test.NewTempApp(t)
+	u := newUI(a, "test", systemDNS())
+	u.showPage(pageResolvers)
+	r, c := u.resolvers, u.win.Canvas()
+	if u.catalog.protocols[resolver.DoQ] {
+		test.Tap(r.protos[resolver.DoQ])
+	}
+	add := func(spec string) func() {
+		return func() {
+			r.addSpec.SetText(spec)
+			c.Focus(r.addSpec.entry)
+			pressKey(c, fyne.KeyReturn)
+		}
+	}
+	remove := func() {
+		for _, it := range objectsOf[*resolverItem](r.root) {
+			if it.res.Spec() == "quic://a.example" {
+				test.Tap(it.remove)
+				return
+			}
+		}
+		t.Error("quic://a.example is not in the list")
+	}
+	const off = ", but DNS over QUIC is switched off above, so it is hidden and will not be tested."
+	for _, step := range []struct {
+		name string
+		do   func()
+		want string
+	}{
+		{"a new address, its protocol off", add("quic://a.example"), "Added quic://a.example" + off},
+		{"the same one again", add("quic://a.example"), "quic://a.example is already listed" + off},
+		{"switching the protocol on", func() { test.Tap(r.protos[resolver.DoQ]) }, ""},
+		{"the same one, its protocol on", add("quic://a.example"), "quic://a.example is already listed."},
+		{"a new address, its protocol on", add("quic://b.example"), ""},
+		{"filtering the list", func() { r.search.SetText("a.example") }, ""},
+		{"the first one again", add("quic://a.example"), "quic://a.example is already listed."},
+		{"removing it", remove, ""},
+	} {
+		step.do()
+		if got := r.notice.String(); got != step.want || r.notice.Visible() != (step.want != "") {
+			t.Errorf("%s: says %q (shown %v), want %q", step.name, got, r.notice.Visible(), step.want)
+		}
+	}
+	if u.catalog.isCustom("quic://a.example") || !u.catalog.isCustom("quic://b.example") {
+		t.Errorf("custom resolvers left: %v, want only quic://b.example", u.catalog.custom)
 	}
 }
 
