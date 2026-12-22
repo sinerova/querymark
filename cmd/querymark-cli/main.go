@@ -62,14 +62,7 @@ Usage:
 Run "querymark-cli <command> -h" for a command's flags.
 `
 
-func main() {
-	// quic-go warns on stderr when it cannot enlarge UDP buffers. That is
-	// irrelevant at the tiny rates a DNS benchmark uses.
-	if os.Getenv("QUIC_GO_DISABLE_RECEIVE_BUFFER_WARNING") == "" {
-		os.Setenv("QUIC_GO_DISABLE_RECEIVE_BUFFER_WARNING", "true")
-	}
-	os.Exit(runMain(os.Args[1:], os.Stdout, os.Stderr))
-}
+func main() { os.Exit(runMain(os.Args[1:], os.Stdout, os.Stderr)) }
 
 func runMain(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {

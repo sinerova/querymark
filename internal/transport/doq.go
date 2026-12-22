@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"net/netip"
+	"os"
 	"time"
 
 	"github.com/quic-go/quic-go"
@@ -17,6 +18,15 @@ const (
 	doqNoError          = 0x0
 	doqRequestCancelled = 0x3
 )
+
+func init() {
+	// quic-go warns on stderr when it cannot enlarge socket buffers; the
+	// benchmark's traffic is far too light for that to matter.
+	const setting = "QUIC_GO_DISABLE_RECEIVE_BUFFER_WARNING"
+	if os.Getenv(setting) == "" {
+		os.Setenv(setting, "true")
+	}
+}
 
 // doqTransport sends DNS over QUIC (RFC 9250): one QUIC connection per
 // resolver, one bidirectional stream per query.

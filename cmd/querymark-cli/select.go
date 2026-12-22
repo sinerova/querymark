@@ -56,15 +56,11 @@ func (s *selection) resolvers(stderr io.Writer) ([]resolver.Resolver, error) {
 
 	var list []resolver.Resolver
 	if !s.noSystem {
-		addrs, err := sysdns.Servers()
+		system, err := sysdns.Resolvers()
 		if err != nil {
 			fmt.Fprintf(stderr, "warning: cannot read the system's DNS resolvers: %v\n", err)
 		}
-		for _, ip := range addrs {
-			r := resolver.Plain(ip)
-			r.System = true
-			list = append(list, r)
-		}
+		list = system
 	}
 	if !s.noBuiltin {
 		list = resolver.Merge(list, resolver.Builtin()...)

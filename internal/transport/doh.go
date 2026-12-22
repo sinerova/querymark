@@ -45,7 +45,7 @@ func newDoH(addr netip.AddrPort, url string, conf *tls.Config) *dohTransport {
 		Proxy: nil, // always connect directly
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 			var d net.Dialer
-			return d.DialContext(ctx, "tcp", addrString(addr))
+			return d.DialContext(ctx, "tcp", addr.String())
 		},
 		TLSClientConfig:     conf,
 		ForceAttemptHTTP2:   true,

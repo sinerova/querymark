@@ -55,7 +55,7 @@ func CSV(w io.Writer, res *bench.Result) error {
 		}
 		row := []string{
 			rank, r.Resolver.Name, r.Resolver.Spec(), string(r.Resolver.Protocol), addr,
-			boolean(r.Resolver.System), string(st.State), st.Detail, boolean(st.Sidelined),
+			strconv.FormatBool(r.Resolver.System), string(st.State), st.Detail, strconv.FormatBool(st.Sidelined),
 			num(r.Reliability()),
 		}
 		for _, k := range bench.Kinds {
@@ -68,7 +68,7 @@ func CSV(w io.Writer, res *bench.Result) error {
 		}
 		bad, com, www, redirectTo := "", "", "", ""
 		if st.Redirects.Tested {
-			bad, com, www = boolean(st.Redirects.BadDomains), boolean(st.Redirects.DotCom), boolean(st.Redirects.WWW)
+			bad, com, www = strconv.FormatBool(st.Redirects.BadDomains), strconv.FormatBool(st.Redirects.DotCom), strconv.FormatBool(st.Redirects.WWW)
 		}
 		if st.Redirects.To.IsValid() {
 			redirectTo = st.Redirects.To.String()
@@ -81,9 +81,9 @@ func CSV(w io.Writer, res *bench.Result) error {
 		rejects, ad := "", ""
 		if st.DNSSEC != nil {
 			if !st.DNSSEC.Unknown {
-				rejects = boolean(st.DNSSEC.RejectsBogus)
+				rejects = strconv.FormatBool(st.DNSSEC.RejectsBogus)
 			}
-			ad = boolean(st.DNSSEC.SetsAD)
+			ad = strconv.FormatBool(st.DNSSEC.SetsAD)
 		}
 		row = append(row,
 			strconv.Itoa(r.Conn.Connects), optNum(r.Conn.Handshake.Mean, r.Conn.Handshake.N > 0), r.Conn.TLSVersion, r.Conn.ALPN,
@@ -104,11 +104,4 @@ func optNum(v float64, ok bool) string {
 		return ""
 	}
 	return num(v)
-}
-
-func boolean(b bool) string {
-	if b {
-		return "true"
-	}
-	return "false"
 }

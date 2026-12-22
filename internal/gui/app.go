@@ -26,6 +26,7 @@ import (
 	"github.com/sinerova/querymark/internal/history"
 	"github.com/sinerova/querymark/internal/report"
 	"github.com/sinerova/querymark/internal/resolver"
+	"github.com/sinerova/querymark/internal/sysdns"
 )
 
 // Pages, in tab order. Chart, Table and Findings are three views of the
@@ -104,7 +105,7 @@ type Options struct {
 
 // Run opens the main window and runs the app until it is closed.
 func Run(a fyne.App, version string, opts Options) {
-	u := newUI(a, version, systemResolvers)
+	u := newUI(a, version, sysdns.Resolvers)
 	a.Lifecycle().SetOnStarted(func() {
 		if opts.RunOnStart {
 			fyne.Do(u.startRun)
@@ -419,12 +420,7 @@ func (u *ui) pump(run *bench.Run, n int) {
 				saveErr error
 			)
 			if e.Err == nil {
-				dir, err := history.Dir()
-				if err != nil {
-					saveErr = err
-				} else {
-					path, saveErr = history.Save(dir, doc)
-				}
+				path, saveErr = history.Add(doc)
 			}
 			fyne.Do(func() { u.finishRun(doc, path, e.Err, saveErr) })
 		}

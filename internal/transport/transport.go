@@ -16,7 +16,6 @@ import (
 	"fmt"
 	"io"
 	"math/rand/v2"
-	"net/netip"
 	"slices"
 	"sync"
 	"time"
@@ -274,5 +273,3 @@ func readFramed(r io.Reader) ([]byte, error) {
 }
 
 func truncated(msg []byte) bool { return len(msg) > 2 && msg[2]&0x02 != 0 }
-
-func addrString(ap netip.AddrPort) string { return ap.String() }

@@ -12,11 +12,26 @@ import (
 	"io"
 	"net/netip"
 	"strings"
+
+	"github.com/sinerova/querymark/internal/resolver"
 )
 
 // Servers returns the system's configured DNS resolvers, in order of
 // preference and without duplicates.
 func Servers() ([]netip.Addr, error) { return servers() }
+
+// Resolvers returns the system's configured DNS resolvers, as Servers does,
+// ready to benchmark.
+func Resolvers() ([]resolver.Resolver, error) {
+	addrs, err := Servers()
+	var out []resolver.Resolver
+	for _, ip := range addrs {
+		r := resolver.Plain(ip)
+		r.System = true
+		out = append(out, r)
+	}
+	return out, err
+}
 
 // parseResolvConf extracts nameserver addresses from resolv.conf content.
 func parseResolvConf(r io.Reader) []netip.Addr {

@@ -108,7 +108,7 @@ func cmdRun(args []string, stdout, stderr io.Writer) error {
 
 	doc := report.NewDocument(buildinfo.Version(version), res)
 	if runErr == nil && !*noSave {
-		path, err := saveRun(doc)
+		path, err := history.Add(doc)
 		if err != nil {
 			fmt.Fprintf(stderr, "warning: could not save the run: %v\n", err)
 		} else if !*quiet {
@@ -147,15 +147,6 @@ func cmdRun(args []string, stdout, stderr io.Writer) error {
 		return exitf(exitConnectivityLost, "%v; results are partial", runErr)
 	}
 	return runErr
-}
-
-// saveRun adds a run to the history, returning its path.
-func saveRun(doc *report.Document) (string, error) {
-	dir, err := history.Dir()
-	if err != nil {
-		return "", err
-	}
-	return history.Save(dir, doc)
 }
 
 // empty discards what f holds, if it is a regular file: a pipe or a device
