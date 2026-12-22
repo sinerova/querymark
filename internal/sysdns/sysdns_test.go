@@ -57,8 +57,8 @@ resolver #1
 }
 
 func TestClean(t *testing.T) {
-	in := addrs("::ffff:8.8.8.8", "fec0:0:0:ffff::1", "0.0.0.0", "8.8.8.8", "fe80::1%eth0", "::1")
-	if got, want := clean(in), addrs("8.8.8.8", "::1"); !slices.Equal(got, want) {
+	in := addrs("::ffff:8.8.8.8", "fec0:0:0:ffff::1", "0.0.0.0", "8.8.8.8", "fe80::1%eth0", "fe80::1", "::1", "169.254.169.253")
+	if got, want := clean(in), addrs("8.8.8.8", "::1", "169.254.169.253"); !slices.Equal(got, want) {
 		t.Fatalf("got %v, want %v", got, want)
 	}
 }

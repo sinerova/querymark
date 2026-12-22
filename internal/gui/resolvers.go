@@ -27,6 +27,7 @@ import (
 // switched on. It persists in the app's preferences.
 type catalog struct {
 	s         settings
+	detect    func() ([]resolver.Resolver, error) // finds the system's resolvers
 	system    []resolver.Resolver
 	sysErr    error
 	builtin   []resolver.Resolver
@@ -36,16 +37,16 @@ type catalog struct {
 	protocols map[resolver.Protocol]bool
 }
 
-func newCatalog(s settings, system []resolver.Resolver, sysErr error) *catalog {
+func newCatalog(s settings, detect func() ([]resolver.Resolver, error)) *catalog {
 	c := &catalog{
 		s:         s,
-		system:    system,
-		sysErr:    sysErr,
+		detect:    detect,
 		builtin:   resolver.Builtin(),
 		customSet: make(map[string]bool),
 		disabled:  make(map[string]bool),
 		protocols: s.protocols(),
 	}
+	c.detectSystem()
 	c.custom, _, _ = resolver.ParseList(strings.NewReader(s.p.String(prefCustom)))
 	for _, r := range c.custom {
 		c.customSet[r.Spec()] = true
@@ -69,6 +70,10 @@ func systemResolvers() ([]resolver.Resolver, error) {
 	}
 	return out, err
 }
+
+// detectSystem finds the system's resolvers again. They change with the
+// network, as when a laptop moves or a VPN connects.
+func (c *catalog) detectSystem() { c.system, c.sysErr = c.detect() }
 
 // all lists every resolver: the system's first, then the built-in list,
 // then the user's own.
@@ -197,6 +202,7 @@ type resolversView struct {
 	u        *ui
 	c        *catalog
 	strip    *fyne.Container
+	noSystem *fyne.Container // in the strip, warns that Your DNS was not found
 	controls *fyne.Container
 	list     *rowList
 	entries  []resolver.Resolver
@@ -217,24 +223,14 @@ func newResolversView(u *ui, c *catalog) *resolversView {
 	r := &resolversView{
 		u:        u,
 		c:        c,
+		noSystem: container.NewStack(),
 		protos:   make(map[resolver.Protocol]*togglePill),
 		selected: newKPI("Selected", 64),
 		estimate: newKPI("Est. run", 64),
 	}
 
 	// The strip: what is selected and how long a run takes.
-	figures := hbox(0)
-	if len(c.system) == 0 {
-		warn := hbox(8, container.NewCenter(newPill("Your DNS not detected", toneWarn)))
-		if c.sysErr != nil {
-			// The error is the OS's and may run long: it shortens itself
-			// rather than push the figures off the strip.
-			why := newThemedText(c.sysErr.Error(), colorTextMuted, theme.SizeNameCaptionText, fyne.TextStyle{}).truncating()
-			warn.Add(container.NewCenter(container.New(fixedWidth(min(why.naturalWidth(), sysErrMaxW)), why)))
-		}
-		figures.Add(padded(0, 0, 0, 10, warn))
-	}
-	figures.Add(kpiRow(r.selected, r.estimate))
+	figures := hbox(0, r.noSystem, kpiRow(r.selected, r.estimate))
 
 	// The control bar: protocols on the left, the filter and bulk actions
 	// on the right.
@@ -289,8 +285,25 @@ func newResolversView(u *ui, c *catalog) *resolversView {
 
 	r.strip = newSummaryStrip("Resolvers", "Switch protocols on or off, then choose the resolvers the next run tests.", figures)
 	r.root = newFlushBorder(flushVBox(r.strip, r.controls), foot, nil, nil, body)
-	r.refresh()
+	r.showSystem()
 	return r
+}
+
+// showSystem lists the system's resolvers, or warns that they were not
+// found.
+func (r *resolversView) showSystem() {
+	r.noSystem.Objects = nil
+	if len(r.c.system) == 0 {
+		warn := hbox(8, container.NewCenter(newPill("Your DNS not detected", toneWarn)))
+		if r.c.sysErr != nil {
+			// The error is the OS's and may run long: it shortens itself
+			// rather than push the figures off the strip.
+			why := newThemedText(r.c.sysErr.Error(), colorTextMuted, theme.SizeNameCaptionText, fyne.TextStyle{}).truncating()
+			warn.Add(container.NewCenter(container.New(fixedWidth(min(why.naturalWidth(), sysErrMaxW)), why)))
+		}
+		r.noSystem.Objects = []fyne.CanvasObject{padded(0, 0, 0, 10, warn)}
+	}
+	r.refresh()
 }
 
 // setStatuses shows each resolver's outcome in the current run.

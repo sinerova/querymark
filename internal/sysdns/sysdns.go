@@ -77,9 +77,9 @@ func clean(addrs []netip.Addr) []netip.Addr {
 		case a.Is6() && isDeprecatedSiteLocal(a):
 			// fec0:0:0:ffff::1-3 are Windows' placeholder IPv6 DNS servers.
 			continue
-		case a.Zone() != "":
-			// Link-local resolvers need a zone; the benchmark does not
-			// support them.
+		case a.Zone() != "", a.Is6() && a.IsLinkLocalUnicast():
+			// IPv6 link-local resolvers need a zone, which the benchmark
+			// does not support. Windows leaves it out of the address.
 			continue
 		}
 		if !seen[a] {

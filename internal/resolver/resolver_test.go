@@ -2,6 +2,7 @@ package resolver
 
 import (
 	"net/netip"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -103,12 +104,13 @@ func TestParseListGRCINI(t *testing.T) {
 		"\n" +
 		"not-an-ip       junk line\n" +
 		"1.1.1.1         duplicate\n" +
-		"tls://dns.quad9.net  Quad9  ; DoT\n"
+		"tls://dns.quad9.net  Quad9  ; DoT\n" +
+		"[2620:fe::zz]:53  not an address\n"
 	list, warnings, err := ParseList(strings.NewReader(ini))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(warnings) != 1 || !strings.Contains(warnings[0], "line 7") {
+	if len(warnings) != 2 || !strings.Contains(warnings[0], "line 7") || !strings.Contains(warnings[1], "line 10") {
 		t.Errorf("warnings = %q", warnings)
 	}
 	if len(list) != 3 {
@@ -116,6 +118,37 @@ func TestParseListGRCINI(t *testing.T) {
 	}
 	if list[0].Name != "one.one.one.one" || list[1].Name != "dns.google" || list[2].Name != "Quad9 ; DoT" {
 		t.Errorf("names: %q %q %q", list[0].Name, list[1].Name, list[2].Name)
+	}
+}
+
+// TestListRoundTrip checks a list keeps every kind of resolver: the app
+// saves the ones a user adds as a list.
+func TestListRoundTrip(t *testing.T) {
+	want := Builtin()
+	for _, spec := range []string{
+		"192.0.2.1:5353",
+		"[2001:db8::1]:5353",
+		"tls://dns.example@[2001:db8::1]:8853",
+		"https://[2001:db8::1]:8443/dns-query?key=1",
+		"quic://dns.example:8853",
+	} {
+		r, err := ParseSpec(spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Name = "My resolver"
+		want = append(want, r)
+	}
+	var list strings.Builder
+	for _, r := range want {
+		list.WriteString(r.Spec() + " " + r.Name + "\n")
+	}
+	got, warnings, err := ParseList(strings.NewReader(list.String()))
+	if err != nil || len(warnings) > 0 {
+		t.Fatalf("err %v, warnings %q", err, warnings)
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("got %d resolvers, want %d:\n%v\n%v", len(got), len(want), got, want)
 	}
 }
 

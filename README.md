@@ -164,7 +164,7 @@ https://[2620:fe::10]/dns-query  DNS over HTTPS by address
 quic://dns.adguard-dns.com       DNS over QUIC
 ```
 
-A list file has one spec per line, optionally followed by a display name. Blank lines and lines starting with `#`, `;` or `[` are ignored, so GRC DNS Benchmark `.INI` files load unchanged.
+A list file has one spec per line, optionally followed by a display name. Blank lines, lines starting with `#` or `;`, and `[section]` headers are ignored, so GRC DNS Benchmark `.INI` files load unchanged.
 
 ### Exit codes
 
