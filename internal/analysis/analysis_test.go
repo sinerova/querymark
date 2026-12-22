@@ -1,6 +1,7 @@
 package analysis
 
 import (
+	"fmt"
 	"math/rand/v2"
 	"net/netip"
 	"slices"
@@ -80,6 +81,36 @@ func TestAnalyzeSystemIsFastest(t *testing.T) {
 	}
 	if f := find(a.Findings, "as fast as any resolver tested"); f == nil || f.Severity != Good {
 		t.Errorf("findings = %+v", a.Findings)
+	}
+}
+
+// TestManyResolvers checks that a run of many resolvers just as fast as the
+// user's own rarely calls any of them faster or slower, though a few always
+// look it, and that one among them that is faster is still found.
+func TestManyResolvers(t *testing.T) {
+	const runs, twins = 400, 40
+	run := func(seed uint64, more ...bench.ResolverResult) *Analysis {
+		res := &bench.Result{Results: append(more, measured("192.168.1.1", "", true, 20, seed))}
+		for i := range uint64(twins) {
+			res.Results = append(res.Results, measured(fmt.Sprintf("10.0.0.%d", i), "", false, 20, seed+i+1))
+		}
+		return Analyze(res)
+	}
+	faster, slower := 0, 0
+	for i := range uint64(runs) {
+		a := run(100 * i)
+		if len(a.Faster) > 0 {
+			faster++
+		}
+		if slices.ContainsFunc(a.Comparisons, func(c Comparison) bool { return c.Saving < 0 && c.Significant() }) {
+			slower++
+		}
+	}
+	if faster > runs/20 || slower > runs/20 {
+		t.Errorf("of %d runs without a difference, %d found a faster resolver and %d a slower one; want at most %d", runs, faster, slower, runs/20)
+	}
+	if a := run(1, measured("1.1.1.1", "Cloudflare", false, 18, 99)); len(a.Faster) != 1 || a.Faster[0].Index != 0 {
+		t.Errorf("faster = %+v, want only Cloudflare", a.Faster)
 	}
 }
 

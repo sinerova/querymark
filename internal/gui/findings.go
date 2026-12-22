@@ -85,7 +85,7 @@ func (f *findingsView) set(v *view) {
 		f.content.Add(spacer(28))
 		f.content.Add(container.NewBorder(nil, nil,
 			sectionLabel("Faster than your DNS"),
-			newThemedText("Welch's t-test · 95% confidence", colorTextMuted, theme.SizeNameCaptionText, fyne.TextStyle{})))
+			newThemedText("Welch's t-test, Benjamini–Hochberg · 95% confidence", colorTextMuted, theme.SizeNameCaptionText, fyne.TextStyle{})))
 		f.content.Add(spacer(8))
 		f.content.Add(f.fasterTable(v, faster))
 	}

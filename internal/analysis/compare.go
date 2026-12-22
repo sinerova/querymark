@@ -81,9 +81,8 @@ func Compare(a, b *bench.Result) []Delta {
 			d.Change = d.B - d.A
 			// Either run may be the faster, so each test gets half of the
 			// chance of a false claim that Alpha allows.
-			fasterB, _ := stats.WelchFaster(e.rb.Cached.Summary, e.ra.Cached.Summary, Alpha/2)
-			fasterA, _ := stats.WelchFaster(e.ra.Cached.Summary, e.rb.Cached.Summary, Alpha/2)
-			d.Significant = fasterA || fasterB
+			d.Significant = min(stats.WelchFaster(e.ra.Cached.Summary, e.rb.Cached.Summary),
+				stats.WelchFaster(e.rb.Cached.Summary, e.ra.Cached.Summary)) < Alpha/2
 		}
 		deltas = append(deltas, d)
 	}

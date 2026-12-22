@@ -45,10 +45,15 @@ type Finding struct {
 type Comparison struct {
 	Index int `json:"index"`
 	// Saving is how much faster, in ms, the resolver's mean cached lookup
-	// is than the baseline's.
+	// is than the baseline's, or how much slower when negative.
 	Saving float64 `json:"saving_ms"`
-	P      float64 `json:"p"`
+	// P is the p-value of that difference, adjusted for the number of
+	// resolvers compared.
+	P float64 `json:"p"`
 }
+
+// Significant reports whether the difference holds with 95% confidence.
+func (c Comparison) Significant() bool { return c.P < Alpha }
 
 // Analysis is the interpretation of a Result.
 type Analysis struct {
@@ -57,6 +62,9 @@ type Analysis struct {
 	Ranking []int `json:"ranking"`
 	// Baseline is the fastest system resolver that kept answering, or -1.
 	Baseline int `json:"baseline"`
+	// Comparisons holds every resolver compared with the baseline, fastest
+	// first.
+	Comparisons []Comparison `json:"-"`
 	// Faster lists resolvers significantly faster than the baseline at
 	// cached lookups, fastest first.
 	Faster   []Comparison `json:"faster,omitempty"`
@@ -115,14 +123,10 @@ func Analyze(res *bench.Result) *Analysis {
 	}
 	a.Findings = append(a.Findings, overview(res, a))
 	if a.Baseline >= 0 {
-		base := &res.Results[a.Baseline]
-		for _, i := range compared {
-			if i == a.Baseline {
-				continue
-			}
-			r := &res.Results[i]
-			if faster, p := stats.WelchFaster(r.Cached.Summary, base.Cached.Summary, Alpha); faster {
-				a.Faster = append(a.Faster, Comparison{Index: i, Saving: base.Cached.Mean - r.Cached.Mean, P: p})
+		a.Comparisons = compareToBaseline(res, a.Baseline, compared)
+		for _, c := range a.Comparisons {
+			if c.Saving > 0 && c.Significant() {
+				a.Faster = append(a.Faster, c)
 			}
 		}
 		a.Findings = append(a.Findings, baselineFindings(res, a)...)
@@ -138,6 +142,32 @@ func Analyze(res *bench.Result) *Analysis {
 	}
 	a.Findings = append(a.Findings, problemFindings(res, a)...)
 	return a
+}
+
+// compareToBaseline compares resolvers with the baseline by Welch's t-test.
+// A run has dozens of them, so a few would pass it by luck: the p-values are
+// adjusted for how many there are.
+func compareToBaseline(res *bench.Result, baseline int, resolvers []int) []Comparison {
+	base := &res.Results[baseline].Cached
+	var out []Comparison
+	var faster, slower []float64
+	for _, i := range resolvers {
+		if i == baseline {
+			continue
+		}
+		r := &res.Results[i].Cached
+		out = append(out, Comparison{Index: i, Saving: base.Mean - r.Mean})
+		faster = append(faster, stats.WelchFaster(r.Summary, base.Summary))
+		slower = append(slower, stats.WelchFaster(base.Summary, r.Summary))
+	}
+	faster, slower = stats.BenjaminiHochberg(faster), stats.BenjaminiHochberg(slower)
+	for i := range out {
+		out[i].P = faster[i]
+		if out[i].Saving < 0 {
+			out[i].P = slower[i]
+		}
+	}
+	return out
 }
 
 func overview(res *bench.Result, a *Analysis) Finding {

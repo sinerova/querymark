@@ -11,7 +11,6 @@ import (
 	"github.com/sinerova/querymark/internal/analysis"
 	"github.com/sinerova/querymark/internal/bench"
 	"github.com/sinerova/querymark/internal/report"
-	"github.com/sinerova/querymark/internal/stats"
 )
 
 // view is one run prepared for display: either a finished or saved run, or
@@ -142,34 +141,22 @@ func (v *view) unusable() int {
 // resolver's.
 type baselineDelta struct {
 	ms     float64 // mean difference; negative when the resolver is faster
-	faster bool    // faster with 95% confidence (Welch's t-test)
+	faster bool    // faster with 95% confidence
 	slower bool    // slower with 95% confidence
-	p      float64 // one-sided p-value for the direction of ms
+	p      float64 // the p-value of ms, adjusted for the resolvers compared
 }
 
-// deltaVsBaseline compares r with the user's own resolver. ok is false
-// when there is no baseline, r is the baseline, or r has no cached timings
-// or was sidelined, which the analysis does not compare. Faster resolvers
-// are those of the analysis, so the two always agree.
+// deltaVsBaseline compares r with the user's own resolver, as the analysis
+// did. ok is false when it did not: there is no baseline, or r is the
+// baseline, was not measured, or was sidelined.
 func (v *view) deltaVsBaseline(r *resolverRow) (d baselineDelta, ok bool) {
-	base := v.baseline()
-	if base == nil || r == nil || r.index == base.index || r.res.Cached.N == 0 ||
-		analysis.SidelinedLast(r.res, base.res) > 0 {
-		return d, false
-	}
-	d.ms = r.res.Cached.Mean - base.res.Cached.Mean
-	for _, f := range v.doc.Analysis.Faster {
-		if f.Index == r.index {
-			d.faster, d.p = true, f.P
-			return d, true
+	for _, c := range v.doc.Analysis.Comparisons {
+		if c.Index == r.index {
+			sure := c.Significant()
+			return baselineDelta{ms: -c.Saving, faster: sure && c.Saving > 0, slower: sure && c.Saving < 0, p: c.P}, true
 		}
 	}
-	if d.ms > 0 {
-		d.slower, d.p = stats.WelchFaster(base.res.Cached.Summary, r.res.Cached.Summary, analysis.Alpha)
-	} else {
-		_, d.p = stats.WelchFaster(r.res.Cached.Summary, base.res.Cached.Summary, analysis.Alpha)
-	}
-	return d, true
+	return d, false
 }
 
 // verdictSummary is the run's outcome in one line, and how good the news
