@@ -573,8 +573,8 @@ type resolverItemRenderer struct {
 	title, proto, spec, status *canvas.Text
 	sysText                    *canvas.Text
 	objects                    []fyne.CanvasObject
-	fitTitle, fitSpec          fitKey
-	fitStatus                  fitKey
+	fitTitle, fitSpec          textFit
+	fitStatus                  textFit
 }
 
 func (r *resolverItemRenderer) MinSize() fyne.Size           { return fyne.NewSize(0, resolverRowH) }
@@ -622,8 +622,7 @@ func (r *resolverItemRenderer) Layout(size fyne.Size) {
 	if t != toneNeutral {
 		r.status.Color = themeColor(th, t.ink())
 	}
-	fit(r.status, &r.fitStatus, text, rowStatusW)
-	sh := r.status.MinSize().Height
+	sh := r.fitStatus.fit(r.status, text, rowStatusW).Height
 	r.status.Move(fyne.NewPos(statusX1-rowStatusW, cy-sh/2))
 	r.status.Resize(fyne.NewSize(rowStatusW, sh))
 
@@ -649,8 +648,7 @@ func (r *resolverItemRenderer) Layout(size fyne.Size) {
 		stylePill(th, r.sysBg, r.sysText, toneAccent)
 		pill = pillSize(r.sysText).Width + 8
 	}
-	fit(r.title, &r.fitTitle, title, max(textW-pill, 0))
-	ts := r.title.MinSize()
+	ts := r.fitTitle.fit(r.title, title, max(textW-pill, 0))
 	r.title.Move(fyne.NewPos(x, top))
 	r.title.Resize(ts)
 	if res.System {
@@ -666,7 +664,6 @@ func (r *resolverItemRenderer) Layout(size fyne.Size) {
 	r.proto.Move(fyne.NewPos(x, sub+(subH-ps.Height)/2))
 	r.proto.Resize(ps)
 	r.spec.Hidden = addr == ""
-	fit(r.spec, &r.fitSpec, addr, max(textW-ps.Width, 0))
 	r.spec.Move(fyne.NewPos(x+ps.Width, sub))
-	r.spec.Resize(r.spec.MinSize())
+	r.spec.Resize(r.fitSpec.fit(r.spec, addr, max(textW-ps.Width, 0)))
 }

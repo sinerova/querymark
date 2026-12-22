@@ -713,26 +713,7 @@ type rowObjects struct {
 	// The stub at the end of the plot that stands for marks past the scale.
 	stub *canvas.Rectangle
 
-	// How the texts were last laid out, to skip re-measuring unchanged ones.
 	titleFit, protoFit, addrFit textFit
-}
-
-// textFit is how a row's text was last laid out: from what raw text, at
-// what size and to what width, and the size of the text shown.
-type textFit struct {
-	raw        string
-	size, maxW float32
-	shown      fyne.Size
-}
-
-// fit shows raw on t at size, ellipsized to maxW, and returns the size of
-// the text shown. Unchanged, it measures nothing.
-func (f *textFit) fit(t *canvas.Text, raw string, size, maxW float32) fyne.Size {
-	if raw != f.raw || size != f.size || maxW != f.maxW {
-		t.Text, t.TextSize = ellipsize(raw, size, t.TextStyle, maxW), size
-		*f = textFit{raw: raw, size: size, maxW: maxW, shown: t.MinSize()}
-	}
-	return f.shown
 }
 
 func newRowObjects() *rowObjects {
@@ -1056,8 +1037,8 @@ func (r *chartBodyRenderer) layoutRow(i int, o *rowObjects, size fyne.Size, g *c
 		stylePill(th, o.sysBg, o.sysText, toneAccent)
 		pill = pillSize(o.sysText).Width + 6
 	}
-	o.title.Color = p.ink
-	ts := o.titleFit.fit(o.title, row.title, p.textSize, labelW-pill)
+	o.title.TextSize, o.title.Color = p.textSize, p.ink
+	ts := o.titleFit.fit(o.title, row.title, labelW-pill)
 	o.title.Move(fyne.NewPos(g.labelX0, top))
 	o.title.Resize(ts)
 	if row.system {
@@ -1066,12 +1047,13 @@ func (r *chartBodyRenderer) layoutRow(i int, o *rowObjects, size fyne.Size, g *c
 		placePill(o.sysBg, o.sysText, g.labelX0+ts.Width+6, top+p.titleH/2)
 	}
 
+	o.proto.TextSize, o.address.TextSize = p.smallSize, p.smallSize
 	o.proto.Color, o.address.Color = p.muted, p.muted
-	ps := o.protoFit.fit(o.proto, row.proto, p.smallSize, math.MaxFloat32) // never cut short
+	ps := o.protoFit.fit(o.proto, row.proto, math.MaxFloat32) // never cut short
 	o.proto.Move(fyne.NewPos(g.labelX0, sub+(p.addrH-ps.Height)/2))
 	o.proto.Resize(ps)
 	o.address.Move(fyne.NewPos(g.labelX0+ps.Width, sub))
-	o.address.Resize(o.addrFit.fit(o.address, row.address, p.smallSize, labelW-ps.Width))
+	o.address.Resize(o.addrFit.fit(o.address, row.address, labelW-ps.Width))
 
 	o.hideMarks()
 	if len(d.kinds) == 1 {

@@ -671,8 +671,7 @@ type tableCellRenderer struct {
 	bg, top, rule *canvas.Rectangle // top and rule outline a focused row
 	text          *canvas.Text
 	objects       []fyne.CanvasObject
-	fitted        fitKey  // what text.Text was last fitted for
-	textH         float32 // text's height, measured when fitted
+	fitted        textFit
 }
 
 func (r *tableCellRenderer) MinSize() fyne.Size {
@@ -711,11 +710,9 @@ func (r *tableCellRenderer) Layout(size fyne.Size) {
 		r.text.Alignment = fyne.TextAlignTrailing
 	}
 	w := size.Width - 2*cellPadX
-	if fit(r.text, &r.fitted, text, w) {
-		r.textH = r.text.MinSize().Height
-	}
-	r.text.Move(fyne.NewPos(cellPadX, (size.Height-r.textH)/2))
-	r.text.Resize(fyne.NewSize(w, r.textH))
+	h := r.fitted.fit(r.text, text, w).Height
+	r.text.Move(fyne.NewPos(cellPadX, (size.Height-h)/2))
+	r.text.Resize(fyne.NewSize(w, h))
 }
 
 // styleHeader styles the cell as col's heading, and returns its text: the
