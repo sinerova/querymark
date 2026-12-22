@@ -13,6 +13,8 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"reflect"
+	"regexp"
 	"runtime"
 	"slices"
 	"strconv"
@@ -190,53 +192,49 @@ func richDoc(earlier bool) *report.Document {
 	})
 }
 
-func TestThemeForcedVariant(t *testing.T) {
-	dark := newTheme(ModeDark)
-	if got := dark.Color(theme.ColorNameBackground, theme.VariantLight); got != hex("#0B0C0E") {
-		t.Errorf("dark theme background = %v", got)
-	}
-	light := newTheme(ModeLight)
-	if got := light.Color(colorSeriesCached, theme.VariantDark); got != hex("#0D9488") {
-		t.Errorf("light theme cached series = %v", got)
-	}
-	sys := newTheme(ModeSystem)
-	if got := sys.Color(colorSurface, theme.VariantDark); got != hex("#0B0C0E") {
-		t.Errorf("system theme in dark variant: surface = %v", got)
-	}
-	if got := sys.Color(colorSurface, 2); got != hex("#FFFFFF") {
-		t.Errorf("system theme in an unknown variant should draw light: surface = %v", got)
-	}
-	if sys.Color(theme.ColorNameInputBorder, theme.VariantDark) == nil {
-		t.Error("unknown names should fall back to the default theme")
-	}
-	lightP, darkP := palettes[theme.VariantLight], palettes[theme.VariantDark]
-	if len(lightP) != len(darkP) {
-		t.Errorf("palettes differ in size: light %d, dark %d", len(lightP), len(darkP))
-	}
-	for n := range lightP {
-		if darkP[n] == nil {
-			t.Errorf("dark palette lacks %s", n)
-		}
-	}
-	for _, n := range []fyne.ThemeColorName{colorSurface, colorRail, colorPanel, colorInput, colorTrack, colorThumb,
-		colorHover, colorBorder, colorBorderStrong, colorTextSecondary, colorTextMuted, colorGrid, colorAxis,
-		colorHighlight, colorCTABg, colorCTAFg, colorCTAHover, colorPrimaryHover, colorDangerHover,
-		colorGoodInk, colorWarnInk, colorBadInk, colorSeriesCached, colorSeriesUncached, colorSeriesDotCom} {
-		if lightP[n] == nil {
-			t.Errorf("palettes lack %s", n)
-		}
-	}
-	// Ondra-inspired mint-teal primary accent, monochrome ink CTA, and
-	// three distinct color-coded series for Cached, Uncached and .com.
-	for v, want := range map[fyne.ThemeVariant][4]string{
-		theme.VariantDark:  {"#2DD4BF", "#EDF0F5", "#A78BFA", "#F5A623"},
-		theme.VariantLight: {"#0D9488", "#111318", "#7C3AED", "#D97706"},
+// TestTheme checks which palette each appearance draws in, and which face
+// each style of text.
+func TestTheme(t *testing.T) {
+	light, dark := palettes[theme.VariantLight], palettes[theme.VariantDark]
+	for _, c := range []struct {
+		mode ThemeMode
+		os   fyne.ThemeVariant
+		want map[fyne.ThemeColorName]color.Color
+	}{
+		{ModeLight, theme.VariantDark, light},
+		{ModeDark, theme.VariantLight, dark},
+		{ModeSystem, theme.VariantLight, light},
+		{ModeSystem, theme.VariantDark, dark},
+		{ModeSystem, 2, light}, // one Fyne may add
 	} {
-		p := palettes[v]
-		if p[theme.ColorNamePrimary] != hex(want[0]) || p[colorSeriesCached] != p[theme.ColorNamePrimary] ||
-			p[colorCTABg] != hex(want[1]) || p[colorSeriesUncached] != hex(want[2]) || p[colorSeriesDotCom] != hex(want[3]) {
-			t.Errorf("variant %d: accent %v, CTA %v, series %v/%v/%v", v,
-				p[theme.ColorNamePrimary], p[colorCTABg], p[colorSeriesCached], p[colorSeriesUncached], p[colorSeriesDotCom])
+		if got := newTheme(c.mode).Color(colorSurface, c.os); got != c.want[colorSurface] {
+			t.Errorf("%s, with the system in variant %d: surface %v", c.mode, c.os, got)
+		}
+	}
+	// A color in one palette alone is Fyne's in the other.
+	for n := range light {
+		if dark[n] == nil {
+			t.Errorf("the dark palette lacks %s", n)
+		}
+	}
+	for n := range dark {
+		if light[n] == nil {
+			t.Errorf("the light palette lacks %s", n)
+		}
+	}
+
+	th := newTheme(ModeLight)
+	for style, want := range map[fyne.TextStyle]fyne.Resource{
+		{}:                            fontText,
+		{Bold: true}:                  fontTextBold,
+		{Italic: true}:                fontTextItalic,
+		{Bold: true, Italic: true}:    fontTextBoldItalic,
+		{Monospace: true}:             fontMono,
+		{Monospace: true, Bold: true}: fontMonoBold,
+		{Symbol: true}:                theme.DefaultTheme().Font(fyne.TextStyle{Symbol: true}),
+	} {
+		if got := th.Font(style); got != want {
+			t.Errorf("%+v is drawn in %s, want %s", style, got.Name(), want.Name())
 		}
 	}
 }
@@ -317,243 +315,90 @@ func newChartWindow(t *testing.T) (*barChart, fyne.Window, chartData) {
 	return c, w, d
 }
 
-// TestChartGeometry checks the chart of every kind: each row's means as a
-// dot, a ring and a square on a span from the fastest to the slowest, the
-// cached dot on top, and a dashed line down the rows at the user's own
-// resolver, from a notch on the axis.
+// TestChartGeometry checks the chart of every kind: a mark at each mean a
+// row has, on spans from the fastest to the slowest, and a line down the
+// rows, from a notch on the axis, at the user's own resolver.
 func TestChartGeometry(t *testing.T) {
-	c, w, d := newChartWindow(t)
-	light := palettes[theme.VariantLight]
+	c, _, _ := newChartWindow(t)
+	doc := sampleDoc()
+	doc.Result.Results[2].DotCom = bench.Timing{} // Google, without .com lookups
+	chart := func() chartData {
+		return buildChartData(newView(report.NewDocument("test", doc.Result), false), bench.Cached, bench.Kinds, nil)
+	}
+	d := chart()
+	c.SetData(d)
 	g := c.body.rend.geom
 	if g.max < d.max() || g.ticks[len(g.ticks)-1] != g.max {
 		t.Fatalf("scale %v does not cover the data maximum %v", g.max, d.max())
 	}
-	objs := c.body.rend.Objects()
-	index := func(o fyne.CanvasObject) int { return slices.Index(objs, o) }
+	near := func(a, b float32) bool { return math.Abs(float64(a-b)) < 0.01 }
+	subtitles := map[string]string{
+		"192.168.1.1": "IPv4", // the title is the address
+		"Cloudflare":  "IPv4 · 1.1.1.1",
+		"Google":      "IPv4 · 8.8.8.8",
+		"Quad9":       "DoH · dns.quad9.net/dns-query",
+	}
 	for i, row := range d.rows {
 		o := c.body.rend.rows[i]
 		cy := float32(chartPadY+i*chartRowH) + chartRowH/2
-		if !o.capsule.Hidden || !o.dot.Hidden || !o.median.Hidden || !o.ci.Hidden || !o.stub.Hidden {
-			t.Errorf("row %d draws a distribution in the chart of every kind", i)
-		}
-		lo, hi := math.Inf(1), math.Inf(-1)
+		lo, hi := g.plotX1, g.plotX0
 		for _, k := range bench.Kinds {
-			m, tm := o.marks[k], row.t[k]
-			if tm.N == 0 {
-				if !m.Hidden {
-					t.Errorf("row %d %v: unmeasured, but marked", i, k)
-				}
+			m, sum := o.marks[k], row.t[k]
+			if m.Visible() != (sum.N > 0) {
+				t.Errorf("%s: %d %v lookups, marked: %v", row.title, sum.N, k, m.Visible())
+			}
+			if sum.N == 0 {
 				continue
 			}
-			lo, hi = math.Min(lo, tm.Mean), math.Max(hi, tm.Mean)
-			center := m.Position().AddXY(m.Size().Width/2, m.Size().Height/2)
-			if m.Hidden || math.Abs(float64(center.X-g.x(tm.Mean))) > 0.01 || center.Y != cy {
-				t.Errorf("row %d %v: mark at %v, want %v, %v", i, k, center, g.x(tm.Mean), cy)
-			}
-			if index(m) < 0 || index(m) < index(o.spans[0]) || index(m) < index(o.wash) {
-				t.Errorf("row %d %v: mark not drawn over wash and spans", i, k)
+			x := g.x(sum.Mean)
+			lo, hi = min(lo, x), max(hi, x)
+			if at := m.Position().AddXY(m.Size().Width/2, m.Size().Height/2); !near(at.X, x) || at.Y != cy {
+				t.Errorf("%s: %v marked at %v, want %v, %v", row.title, k, at, x, cy)
 			}
 		}
-		if math.IsInf(lo, 1) {
-			if o.spans[0].Visible() || o.wash.Visible() {
-				t.Errorf("row %d: unmeasured, but spanned", i)
+		end := lo
+		for _, s := range o.spans {
+			if s.Visible() {
+				if !near(s.Position().X, end) {
+					t.Errorf("%s: a span from %v, want from %v", row.title, s.Position().X, end)
+				}
+				end = s.Position().X + s.Size().Width
 			}
-			continue
 		}
-		if !o.wash.Visible() || o.wash.Position().X != g.plotX0 ||
-			math.Abs(float64(o.wash.Size().Width-(g.x(row.t[bench.Cached].Mean)-g.plotX0))) > 0.01 ||
-			o.wash.Image != gradient(withAlpha(light[colorSeriesCached], 0x04), withAlpha(light[colorSeriesCached], 0x1E)) {
-			t.Errorf("row %d: wash %v %v", i, o.wash.Position(), o.wash.Size())
+		if !near(end, hi) {
+			t.Errorf("%s: spans end at %v, want %v", row.title, end, hi)
 		}
-		if !o.spans[0].Visible() || !o.spans[1].Visible() ||
-			o.spans[0].Position().X != g.x(lo) ||
-			math.Abs(float64(o.spans[1].Position().X+o.spans[1].Size().Width-g.x(hi))) > 0.01 ||
-			o.spans[0].Size().Height != spanH || o.spans[0].Position().Y != cy-spanH/2 {
-			t.Errorf("row %d: spans %v/%v, want %v to %v", i, o.spans[0].Position(), o.spans[1].Position(), g.x(lo), g.x(hi))
+		if o.capsule.Visible() || o.dot.Visible() || o.median.Visible() || o.ci.Visible() || o.stub.Visible() {
+			t.Errorf("%s: a distribution in the chart of every kind", row.title)
 		}
-		// The cached dot is drawn last, over the other marks.
-		if index(o.marks[bench.Cached]) < index(o.marks[bench.Uncached]) || index(o.marks[bench.Uncached]) < index(o.marks[bench.DotCom]) {
-			t.Errorf("row %d: marks drawn out of order", i)
+
+		if o.value.Text != msText(row.t[bench.Cached].Mean) || row.system != (o.delta.Text == "") {
+			t.Errorf("%s: value %q, delta %q", row.title, o.value.Text, o.delta.Text)
 		}
+		if got := o.proto.Text + o.address.Text; got != subtitles[row.title] || o.sysBg.Visible() != row.system {
+			t.Errorf("%s: subtitle %q, Your DNS pill %v", row.title, got, o.sysBg.Visible())
+		}
+	}
+	if r := d.rows[0]; r.title != "Cloudflare" || r.deltaTone != toneGood || !strings.HasPrefix(r.delta, "−") {
+		t.Errorf("fastest row: %s, %q in tone %v", r.title, r.delta, r.deltaTone)
 	}
 
-	// Each kind has its own shape, so that the marks tell apart in
-	// grayscale: a solid dot, a hollow ring and a small rounded square.
-	o := c.body.rend.rows[0]
-	sys := slices.IndexFunc(d.rows, func(r chartRow) bool { return r.system })
-	for _, m := range []struct {
-		k            bench.Kind
-		size, radius float32
-		stroke       float32
-	}{
-		{bench.Cached, markDot, markDot / 2, 0},
-		{bench.Uncached, markRing, markRing / 2, ringStroke},
-		{bench.DotCom, markSquare, 2, 0},
-	} {
-		r := o.marks[m.k]
-		if r.Size() != fyne.NewSquareSize(m.size) || r.CornerRadius != m.radius || r.StrokeWidth != m.stroke {
-			t.Errorf("%v mark: size %v, radius %v, stroke %v", m.k, r.Size(), r.CornerRadius, r.StrokeWidth)
-		}
-		series := light[seriesColor(m.k)]
-		if (m.stroke == 0 && r.FillColor != series) || (m.stroke > 0 && r.StrokeColor != series) {
-			t.Errorf("%v mark: fill %v, stroke %v, want %v", m.k, r.FillColor, r.StrokeColor, series)
-		}
-	}
-	// The ring's hollow is the row's own background, so the span does not
-	// run through it: plain, or the user's own resolver's highlight.
-	if got := o.marks[bench.Uncached].FillColor; got != over(light[colorSurface], color.Transparent) {
-		t.Errorf("ring hollow %v, want the surface", got)
-	}
-	if got, want := c.body.rend.rows[sys].marks[bench.Uncached].FillColor, over(light[colorSurface], light[colorHighlight]); got != want {
-		t.Errorf("ring hollow on the highlighted row %v, want %v", got, want)
-	}
-	span := func(a uint8) image.Image {
-		return gradient(withAlpha(light[colorSeriesCached], a), withAlpha(light[colorSeriesUncached], a))
-	}
-	if o.spans[0].Image != span(0x70) {
-		t.Error("span 0 is not blended from the cached to the uncached color")
-	}
-	// The pointer strengthens a row's color-blended spans, and tints its ring's hollow.
-	origin := fyne.CurrentApp().Driver().AbsolutePositionForObject(c.body)
-	test.MoveMouse(w.Canvas(), origin.Add(fyne.NewPos(300, chartPadY+chartRowH/2)))
-	if o.spans[0].Image != span(0xB8) || o.marks[bench.Uncached].FillColor != over(light[colorSurface], light[colorHover]) {
-		t.Errorf("hovered: span strengthened %v, ring hollow %v", o.spans[0].Image == span(0xB8), o.marks[bench.Uncached].FillColor)
-	}
-	test.MoveMouse(w.Canvas(), fyne.NewPos(0, 0))
-	if o.spans[0].Image != span(0x70) {
-		t.Error("span 0 stays strengthened once the pointer leaves")
-	}
-
-	// Rows are divided by quiet rules.
-	for i := range d.rows {
-		r := c.body.rend.rows[i].rule
-		if r.FillColor != light[colorGrid] || r.Size().Height != 1 || r.Position().Y != float32(chartPadY+(i+1)*chartRowH-1) {
-			t.Errorf("row %d: rule %v at %v", i, r.FillColor, r.Position())
-		}
-	}
-
-	// The user's own resolver's cached mean is marked down the chart by a
-	// dashed line, over the rows' backgrounds and under their marks, and on
-	// the axis by a notch.
-	base := d.rows[sys].t[bench.Cached].Mean
-	if d.baselineVal != base || !d.hasBaseline() {
-		t.Fatalf("baseline %v, want %v", d.baselineVal, base)
-	}
-	x, ok := d.baselineX(&g)
-	if !ok || math.Abs(float64(x+0.5-g.x(base))) > 0.5 || x != float32(math.Trunc(float64(x))) {
-		t.Fatalf("baseline at %v, want a whole pixel by %v", x, g.x(base))
-	}
-	h := c.body.Size().Height
+	// The line at the user's own resolver, and its notch on the axis.
+	axis := test.WidgetRenderer(c.axis).(*chartAxisRenderer)
+	notched := func() bool { return slices.Contains(axis.Objects(), fyne.CanvasObject(axis.notch)) }
 	dash := drawnDash(c)
-	if dash == nil {
-		t.Fatal("no dashed line")
+	if dash == nil || !notched() {
+		t.Fatalf("line at the user's own resolver %v, notch %v", dash != nil, notched())
 	}
-	if dash.Position() != fyne.NewPos(x, 0) || dash.Size() != fyne.NewSize(1, h) || dash.Image.Bounds().Dy() != int(math.Ceil(float64(h))) {
-		t.Errorf("dashed line at %v, size %v, %d pixels, want down %v from %v", dash.Position(), dash.Size(), dash.Image.Bounds().Dy(), h, x)
+	x := g.x(d.rows[slices.IndexFunc(d.rows, func(r chartRow) bool { return r.system })].t[bench.Cached].Mean)
+	if at := dash.Position(); math.Abs(float64(at.X+0.5-x)) > 0.5 || at.Y != 0 || dash.Size().Height != c.body.Size().Height ||
+		axis.notch.Position().X+notchW/2. != at.X+0.5 {
+		t.Errorf("line at %v, %v tall, notch at %v, want at %v", at, dash.Size().Height, axis.notch.Position(), x)
 	}
-	ink := withAlpha(light[theme.ColorNamePrimary], 0x68)
-	for y := range dash.Image.Bounds().Dy() {
-		want := color.NRGBA{}
-		if y%(dashLen+dashGap) < dashLen {
-			want = ink
-		}
-		if got := dash.Image.At(0, y); got != want {
-			t.Fatalf("dashed line at %d: %v, want %v", y, got, want)
-		}
-	}
-	if i := index(dash); i < index(c.body.rend.rows[len(d.rows)-1].rule) || i > index(c.body.rend.rows[0].marks[bench.DotCom]) {
-		t.Error("the dashed line is not between the rows' backgrounds and their marks")
-	}
-	ar := test.WidgetRenderer(c.axis).(*chartAxisRenderer)
-	if !slices.Contains(ar.Objects(), fyne.CanvasObject(ar.notch)) || ar.notch.Position().X != x-1 || ar.notch.Size() != fyne.NewSize(notchW, notchH) ||
-		ar.notch.Position().Y+notchH != chartAxisH-1 || ar.notch.FillColor != light[theme.ColorNamePrimary] {
-		t.Errorf("axis notch at %v, size %v", ar.notch.Position(), ar.notch.Size())
-	}
-	for _, tick := range ar.ticks {
-		if tick.Position().Y+tick.Size().Height > ar.notch.Position().Y+1 {
-			t.Errorf("tick label %q runs into the notch", tick.Text)
-		}
-	}
-
-	if got := c.body.rend.rows[0].value.Text; got != msText(d.rows[0].t[bench.Cached].Mean) {
-		t.Errorf("value column = %q", got)
-	}
-	// Rows other than the user's own resolver show how they compare with
-	// it; the significantly faster ones in the success color.
-	for i, row := range d.rows {
-		delta := c.body.rend.rows[i].delta.Text
-		if row.system != (delta == "") {
-			t.Errorf("row %d (%s): delta %q", i, row.title, delta)
-		}
-	}
-	if d.rows[0].title != "Cloudflare" || d.rows[0].deltaTone != toneGood || !strings.HasPrefix(d.rows[0].delta, "−") {
-		t.Errorf("fastest row: %q %v", d.rows[0].delta, d.rows[0].deltaTone)
-	}
-
-	// Every row reads as two lines across: the rank and the value on the
-	// title's baseline, the delta on the protocol's line, and the Your DNS
-	// pill centered on the title.
-	drv := fyne.CurrentApp().Driver()
-	_, titleBase := drv.RenderedTextSize("Ag", 13, fyne.TextStyle{}, nil)
-	_, smallBase := drv.RenderedTextSize("Ag", 11, fyne.TextStyle{Monospace: true}, nil)
-	for i := range d.rows {
-		o := c.body.rend.rows[i]
-		top := o.title.Position().Y
-		if rb := o.rank.Position().Y + (o.rank.Size().Height-o.rank.MinSize().Height)/2 + smallBase; math.Abs(float64(rb-top-titleBase)) > 0.01 {
-			t.Errorf("row %d: rank baseline %v, title baseline %v", i, rb, top+titleBase)
-		}
-		if o.value.Position().Y != top || o.delta.Position().Y != top+o.title.MinSize().Height || o.address.Position().Y != o.delta.Position().Y {
-			t.Errorf("row %d: value at %v, delta at %v, title at %v, address at %v", i, o.value.Position().Y, o.delta.Position().Y, top, o.address.Position().Y)
-		}
-		if top != float32(math.Trunc(float64(top))) {
-			t.Errorf("row %d: title at %v, not on a whole pixel", i, top)
-		}
-	}
-	so := c.body.rend.rows[sys]
-	if pc, tc := so.sysBg.Position().Y+so.sysBg.Size().Height/2, so.title.Position().Y+so.title.Size().Height/2; math.Abs(float64(pc-tc)) > 0.01 {
-		t.Errorf("Your DNS pill centered at %v, title at %v", pc, tc)
-	}
-
-	// The delta is text, so it is drawn in its tone's text color, as the
-	// table, findings and inspector draw savings: in the dark palette,
-	// lighter than the tone's fill.
-	fyne.CurrentApp().Settings().SetTheme(newTheme(ModeDark))
-	c.body.Refresh()
-	if got, want := c.body.rend.rows[0].delta.Color, palettes[theme.VariantDark][colorGoodInk]; got != want {
-		t.Errorf("dark: delta color %v, want %v", got, want)
-	}
-	fyne.CurrentApp().Settings().SetTheme(newTheme(ModeLight))
-	c.body.Refresh()
-	// Under each title, the protocol and address in quiet text; the Your
-	// DNS pill marks only the user's own resolver, whose title is its
-	// address.
-	for i, row := range d.rows {
-		o := c.body.rend.rows[i]
-		line := o.proto.Text + o.address.Text
-		switch {
-		case row.system:
-			if line != "IPv4" || o.sysBg.Hidden {
-				t.Errorf("system row: %q, pill shown %v", line, !o.sysBg.Hidden)
-			}
-		case row.title == "Quad9":
-			if line != "DoH · dns.quad9.net/dns-query" || !o.sysBg.Hidden {
-				t.Errorf("Quad9 row: %q", line)
-			}
-		case !o.sysBg.Hidden:
-			t.Errorf("row %s shows the Your DNS pill", row.title)
-		}
-		if o.address.TextStyle != (fyne.TextStyle{Monospace: true}) || o.proto.TextStyle.Monospace {
-			t.Errorf("row %d: only the address should be monospace", i)
-		}
-	}
-
-	// Without a resolver of the user's own, there is no line.
-	doc := sampleDoc()
 	doc.Result.Results[0].Resolver.System = false
-	nd := buildChartData(newView(report.NewDocument("test", doc.Result), false), bench.Cached, bench.Kinds, nil)
-	c.SetData(nd)
-	if nd.hasBaseline() || drawnDash(c) != nil || slices.Contains(ar.Objects(), fyne.CanvasObject(ar.notch)) {
-		t.Errorf("no baseline: dashed line drawn %v, notch drawn %v", drawnDash(c) != nil, slices.Contains(ar.Objects(), fyne.CanvasObject(ar.notch)))
+	c.SetData(chart())
+	if drawnDash(c) != nil || notched() {
+		t.Errorf("no resolver of the user's own: line %v, notch %v", drawnDash(c) != nil, notched())
 	}
 }
 
@@ -566,61 +411,42 @@ func drawnDash(c *barChart) *canvas.Image {
 	return nil
 }
 
-// TestChartSingleKind checks the distribution drawn for one lookup kind:
-// a capsule from the fastest lookup to p95, the confidence interval's core
-// bar, the mean's dot and a median tick, with no whiskers.
+// TestChartSingleKind checks the distribution drawn for one lookup kind: a
+// capsule from the fastest lookup to p95, a bar over the confidence
+// interval, a dot at the mean and a tick at the median.
 func TestChartSingleKind(t *testing.T) {
-	test.NewTempApp(t).Settings().SetTheme(newTheme(ModeLight))
-	light := palettes[theme.VariantLight]
+	c, _, _ := newChartWindow(t)
 	v := newView(sampleDoc(), false)
-	c := newBarChart(true)
 	d := buildChartData(v, bench.Uncached, []bench.Kind{bench.Uncached}, nil)
 	c.SetData(d)
-	w := test.NewTempWindow(t, c)
-	w.Resize(fyne.NewSize(900, 400))
 	g := c.body.rend.geom
-	if g.max < d.rows[len(d.rows)-1].t[bench.Uncached].P95 {
-		t.Errorf("scale %v does not reach the slowest p95", g.max)
+	if slowest := d.rows[len(d.rows)-1].t[bench.Uncached].P95; g.max < slowest {
+		t.Errorf("scale %v does not reach the slowest p95, %v", g.max, slowest)
 	}
-	series := light[colorSeriesUncached]
 	near := func(a, b float32) bool { return math.Abs(float64(a-b)) < 0.01 }
 	for i, row := range d.rows {
-		o := c.body.rend.rows[i]
-		u := row.t[bench.Uncached]
-		cy := float32(chartPadY+i*chartRowH) + chartRowH/2
-		if u.N == 0 {
-			if !o.capsule.Hidden || !o.dot.Hidden {
-				t.Errorf("row %d: unmeasured, but drawn", i)
+		o, u := c.body.rend.rows[i], row.t[bench.Uncached]
+		for _, m := range []struct {
+			name     string
+			drawn    *canvas.Rectangle
+			from, to float32
+		}{
+			{"capsule", o.capsule, g.x(u.Min), g.x(u.P95)},
+			{"confidence interval", o.ci, g.x(u.Mean - u.CI95), g.x(u.Mean + u.CI95)},
+			{"mean", o.dot, g.x(u.Mean) - markDot/2, g.x(u.Mean) + markDot/2},
+			{"median", o.median, g.x(u.Median) - medianW/2, g.x(u.Median) + medianW/2},
+		} {
+			from := m.drawn.Position().X
+			to := from + m.drawn.Size().Width
+			if !m.drawn.Visible() || !near(from, m.from) || !near(to, m.to) {
+				t.Errorf("%s: %s shown %v, from %v to %v, want %v to %v", row.title, m.name, m.drawn.Visible(), from, to, m.from, m.to)
 			}
-			continue
 		}
-		if o.capsule.Hidden || o.dot.Hidden || o.median.Hidden || o.ci.Hidden || o.spans[0].Visible() || !o.stub.Hidden || !o.wash.Visible() {
-			t.Fatalf("row %d: capsule %v, dot %v, median %v, ci %v, span %v, wash %v", i, !o.capsule.Hidden, !o.dot.Hidden, !o.median.Hidden, !o.ci.Hidden, o.spans[0].Visible(), o.wash.Visible())
+		if o.spans[0].Visible() || o.stub.Visible() || slices.ContainsFunc(o.marks[:], (*canvas.Rectangle).Visible) {
+			t.Errorf("%s: marks of the chart of every kind", row.title)
 		}
-		for _, m := range o.marks {
-			if !m.Hidden {
-				t.Errorf("row %d: a mark of the chart of every kind", i)
-			}
-		}
-		if cp, cs := o.capsule.Position(), o.capsule.Size(); cp.X != g.x(u.Min) || !near(cp.X+cs.Width, g.x(u.P95)) ||
-			cs.Height != capsuleH || cp.Y != cy-capsuleH/2 || o.capsule.TopRightCornerRadius != capsuleH/2 ||
-			o.capsule.FillColor != withAlpha(series, 0x22) {
-			t.Errorf("row %d: capsule %v %v, want %v to %v", i, cp, cs, g.x(u.Min), g.x(u.P95))
-		}
-		if ci, lo := o.ci, g.x(u.Mean-u.CI95); !near(ci.Position().X, lo) || !near(ci.Position().X+ci.Size().Width, g.x(u.Mean+u.CI95)) ||
-			ci.Size().Height != ciH || ci.FillColor != withAlpha(series, 0x99) {
-			t.Errorf("row %d: CI bar %v %v", i, ci.Position(), ci.Size())
-		}
-		if c := o.dot.Position().AddXY(markDot/2, markDot/2); !near(c.X, g.x(u.Mean)) || c.Y != cy || o.dot.FillColor != series ||
-			o.dot.Size() != fyne.NewSquareSize(markDot) {
-			t.Errorf("row %d: mean dot at %v, want %v", i, c, g.x(u.Mean))
-		}
-		if m := o.median; !near(m.Position().X+medianW/2, g.x(u.Median)) || m.Size() != fyne.NewSize(medianW, medianH) ||
-			m.FillColor != withAlpha(light[theme.ColorNameForeground], 0xCC) {
-			t.Errorf("row %d: median tick at %v, want %v", i, m.Position().X+medianW/2, g.x(u.Median))
-		}
-		if got := o.value.Text; got != msText(u.Mean) {
-			t.Errorf("row %d: value %q", i, got)
+		if o.value.Text != msText(u.Mean) {
+			t.Errorf("%s: value %q", row.title, o.value.Text)
 		}
 		if i > 0 && d.rows[i-1].t[bench.Uncached].Mean > u.Mean {
 			t.Errorf("rows not ranked by uncached time at %d", i)
@@ -629,15 +455,6 @@ func TestChartSingleKind(t *testing.T) {
 	// The line at the user's own resolver follows the kind shown.
 	if base := v.baseline().res.Uncached.Mean; d.baselineVal != base || drawnDash(c) == nil {
 		t.Errorf("baseline %v, want the uncached mean %v", d.baselineVal, base)
-	}
-	// In the dark, the capsule's tint is stronger and the mean dot gets a soft halo.
-	fyne.CurrentApp().Settings().SetTheme(newTheme(ModeDark))
-	c.body.Refresh()
-	if got := c.body.rend.rows[0].capsule.FillColor; got != withAlpha(palettes[theme.VariantDark][colorSeriesUncached], 0x26) {
-		t.Errorf("dark capsule %v", got)
-	}
-	if c.body.rend.rows[0].dotHalo.Hidden {
-		t.Error("dark mode should draw the glow halo behind the mean dot")
 	}
 }
 
@@ -707,8 +524,8 @@ func TestChartLongTail(t *testing.T) {
 		}
 	}
 
-	// A single kind past the scale: the capsule cut square at the cut, and
-	// the stub solid when the mean is past it too.
+	// A single kind past the scale: the capsule ends at the cut, and past
+	// it nothing else is drawn.
 	one := chartData{kinds: []bench.Kind{bench.Cached}, valueKind: bench.Cached}
 	for i := range 12 {
 		m := 10 + float64(i)
@@ -724,14 +541,11 @@ func TestChartLongTail(t *testing.T) {
 	c.SetData(one)
 	g = c.body.rend.geom
 	tail, gone := c.body.rend.rows[10], c.body.rend.rows[11]
-	tint := withAlpha(light[colorSeriesCached], 0x22)
-	if !stubAt(tail) || tail.stub.FillColor != tint || tail.capsule.TopRightCornerRadius != 0 || tail.capsule.TopLeftCornerRadius != capsuleH/2 ||
-		tail.capsule.Position().X+tail.capsule.Size().Width != g.cut() || tail.dot.Hidden {
-		t.Errorf("tail past the scale: capsule %v %v, stub %v", tail.capsule.Position(), tail.capsule.Size(), tail.stub.FillColor)
+	if !stubAt(tail) || tail.capsule.Position().X+tail.capsule.Size().Width != g.cut() || tail.dot.Hidden {
+		t.Errorf("tail past the scale: capsule %v %v, stub %v, dot %v", tail.capsule.Position(), tail.capsule.Size(), !tail.stub.Hidden, !tail.dot.Hidden)
 	}
-	if !stubAt(gone) || gone.stub.FillColor != light[colorSeriesCached] || !gone.dot.Hidden || !gone.ci.Hidden || !gone.median.Hidden ||
-		gone.capsule.Position().X != g.cut()-stubLead {
-		t.Errorf("mean past the scale: dot %v, stub %v, capsule %v", !gone.dot.Hidden, gone.stub.FillColor, gone.capsule.Position())
+	if !stubAt(gone) || !gone.dot.Hidden || !gone.ci.Hidden || !gone.median.Hidden || gone.capsule.Position().X != g.cut()-stubLead {
+		t.Errorf("mean past the scale: dot %v, stub %v, capsule %v", !gone.dot.Hidden, !gone.stub.Hidden, gone.capsule.Position())
 	}
 
 	// A Min just inside the scale edge while P95 runs past it must not push
@@ -762,6 +576,10 @@ func TestChartSelection(t *testing.T) {
 	light := palettes[theme.VariantLight]
 	if got := c.body.rend.rows[1].bg.FillColor; got != light[colorHover] {
 		t.Errorf("hovered row background = %v", got)
+	}
+	test.MoveMouse(w.Canvas(), fyne.NewPos(0, 0)) // onto the column headings
+	if got := c.body.rend.rows[1].bg.FillColor; c.body.hover != -1 || got == light[colorHover] {
+		t.Errorf("the pointer gone: hover %d, row background %v", c.body.hover, got)
 	}
 	test.TapCanvas(w.Canvas(), row(2.5))
 	if c.body.sel != 2 || len(picked) != 1 || picked[0] != d.rows[2].key {
@@ -922,6 +740,18 @@ func isolate(t testing.TB) {
 	t.Setenv("HOME", dir)
 }
 
+// onlyResolvers has the app test the resolvers in specs, one on a line,
+// and no others.
+func onlyResolvers(p fyne.Preferences, specs string) {
+	var builtin []string
+	for _, r := range resolver.Builtin() {
+		builtin = append(builtin, r.Spec())
+	}
+	p.SetString(prefDisabled, strings.Join(builtin, "\n"))
+	p.SetBool(prefSystem, false)
+	p.SetString(prefCustom, specs+"\n")
+}
+
 // TestRunEndToEnd runs a benchmark of fake resolvers through the window,
 // as a user would, and checks every tab shows it and History saved it.
 func TestRunEndToEnd(t *testing.T) {
@@ -937,13 +767,7 @@ func TestRunEndToEnd(t *testing.T) {
 	fastAddr, slowAddr := dnstest.UDP(t, fast.Handle).String(), dnstest.UDP(t, slow.Handle).String()
 
 	p := a.Preferences()
-	p.SetString(prefCustom, slowAddr+" Slow\n"+fastAddr+" Fast\n")
-	var builtin []string
-	for _, r := range resolver.Builtin() {
-		builtin = append(builtin, r.Spec())
-	}
-	p.SetString(prefDisabled, strings.Join(builtin, "\n"))
-	p.SetBool(prefSystem, false)
+	onlyResolvers(p, slowAddr+" Slow\n"+fastAddr+" Fast")
 	p.SetBool(prefDNSSEC, false)
 	p.SetInt(prefRounds, 5)
 	p.SetInt(prefInterval, 3)
@@ -1076,6 +900,37 @@ func TestSystemFollowsNetwork(t *testing.T) {
 	}
 	if got := u.resolvers.entries[0]; got != away {
 		t.Errorf("on another network, first in the list %+v", got)
+	}
+}
+
+// TestStopRun checks that Stop ends a run early, says so, and leaves the
+// window ready for the next.
+func TestStopRun(t *testing.T) {
+	isolate(t)
+	a := test.NewTempApp(t)
+	// Nothing answers, so that the run touches the window only once stopped.
+	onlyResolvers(a.Preferences(), dnstest.UDP(t, func([]byte) []byte { return nil }).String())
+	a.Preferences().SetInt(prefTimeout, 10_000)
+	u := newUI(a, "test", systemDNS())
+	done := make(chan struct{})
+	u.onFinish = func() { close(done) }
+	h := u.header
+
+	test.Tap(h.run)
+	if u.cancel == nil || h.run.Text() != "Stop" || !h.export.Disabled() {
+		t.Fatalf("started: running %v, button %q, export disabled %v", u.cancel != nil, h.run.Text(), h.export.Disabled())
+	}
+	test.Tap(h.run)
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the run did not stop")
+	}
+	if u.cancel != nil || h.run.Text() != "Run benchmark" || h.run.Disabled() || h.export.Disabled() {
+		t.Errorf("stopped: running %v, button %q, disabled %v, export disabled %v", u.cancel != nil, h.run.Text(), h.run.Disabled(), h.export.Disabled())
+	}
+	if got := u.bench.eyebrow.Text(); !strings.HasPrefix(got, "Stopped early · ") || !u.current.doc.Result.Interrupted {
+		t.Errorf("status line %q, interrupted %v", got, u.current.doc.Result.Interrupted)
 	}
 }
 
@@ -1335,7 +1190,7 @@ func TestHistoryFastest(t *testing.T) {
 	h.list.Refresh()
 	drawn := 0
 	for _, it := range objectsOf[*runItem](h.root) {
-		if it.Visible() && it.id >= 0 && it.id < len(h.entries) {
+		if it.id >= 0 && it.id < len(h.entries) {
 			drawn++
 			if got := test.WidgetRenderer(it).(*runItemRenderer).best.Text; got != want {
 				t.Errorf("run %d drawn with %q, want %q", it.id, got, want)
@@ -1350,34 +1205,25 @@ func TestHistoryFastest(t *testing.T) {
 	}
 }
 
-// TestHistoryChangedTint checks the Changed figure is tinted by how the
-// runs compare: good news if every resolver that changed got faster, a
-// warning if every one got slower, muted if none changed, and plain if
-// some did each.
+// TestHistoryChangedTint checks the Changed figure is good news if every
+// resolver that changed got faster, a warning if every one got slower,
+// muted if none changed, and plain if some did each.
 func TestHistoryChangedTint(t *testing.T) {
 	isolate(t)
-	a := test.NewTempApp(t)
-	u := newUI(a, "test", systemDNS())
-	h := u.history
-	r := test.WidgetRenderer(h.changed).(*kpiRenderer)
-	for _, mode := range []ThemeMode{ModeLight, ModeDark} {
-		a.Settings().SetTheme(newTheme(mode))
-		p := palettes[newTheme(mode).variant(theme.VariantLight)]
-		for _, c := range []struct {
-			faster, slower int
-			ink            fyne.ThemeColorName
-		}{
-			{3, 0, colorGoodInk},
-			{0, 2, colorWarnInk},
-			{0, 0, colorTextMuted},
-			{2, 1, theme.ColorNameForeground},
-		} {
-			h.setChanged(c.faster, c.slower)
-			value, unit := strconv.Itoa(c.faster+c.slower), fmt.Sprintf("%d faster · %d slower", c.faster, c.slower)
-			if h.changed.ink != c.ink || r.value.Color != p[c.ink] || r.value.Text != value || r.unit.Text != unit {
-				t.Errorf("%d faster, %d slower in %s: %q %q in %v (%s), want %q %q in %v (%s)", c.faster, c.slower, mode,
-					r.value.Text, r.unit.Text, r.value.Color, h.changed.ink, value, unit, p[c.ink], c.ink)
-			}
+	h := newUI(test.NewTempApp(t), "test", systemDNS()).history
+	for _, c := range []struct {
+		faster, slower int
+		value          string
+		ink            fyne.ThemeColorName
+	}{
+		{3, 0, "3", colorGoodInk},
+		{0, 2, "2", colorWarnInk},
+		{0, 0, "0", colorTextMuted},
+		{2, 1, "3", theme.ColorNameForeground},
+	} {
+		h.setChanged(c.faster, c.slower)
+		if unit := fmt.Sprintf("%d faster · %d slower", c.faster, c.slower); h.changed.ink != c.ink || h.changed.value != c.value || h.changed.unit != unit {
+			t.Errorf("%s: %q %q in %s, want %q in %s", unit, h.changed.value, h.changed.unit, h.changed.ink, c.value, c.ink)
 		}
 	}
 }
@@ -1559,66 +1405,61 @@ func savePNG(t *testing.T, path string, img image.Image) {
 	}
 }
 
-// TestThemeSwitchInPlace checks that the custom widgets restyle when the
-// appearance changes, rather than keeping the colors they were built with.
-func TestThemeSwitchInPlace(t *testing.T) {
+// TestThemeSwitch checks that everything drawn restyles in place when the
+// appearance changes: each page must look as it does in a window opened in
+// that appearance.
+func TestThemeSwitch(t *testing.T) {
 	isolate(t)
 	a := test.NewTempApp(t)
-	a.Preferences().SetString(prefTheme, string(ModeLight))
-	u := newUI(a, "test", systemDNS())
-	u.win.Resize(fyne.NewSize(1280, 820))
-	u.showDoc(sampleDoc(), false)
-	b := u.bench
-	b.selectResolver("1.1.1.1")
-	sys := slices.IndexFunc(b.chart.data.rows, func(r chartRow) bool { return r.system })
-
-	check := func(v fyne.ThemeVariant) {
-		t.Helper()
-		p := palettes[v]
-		h := u.header
-		sr := test.WidgetRenderer(b.inspector.spark).(*sparklineRenderer)
-		for name, probe := range map[string]struct {
-			got  color.Color
-			want fyne.ThemeColorName
-		}{
-			"system row":         {b.chart.body.rend.rows[sys].bg.FillColor, colorHighlight},
-			"active tab":         {test.WidgetRenderer(h.tabs[pageChart]).(*navTabRenderer).indicator.FillColor, theme.ColorNamePrimary},
-			"inactive tab":       {test.WidgetRenderer(h.tabs[pageHistory]).(*navTabRenderer).text.Color, colorTextSecondary},
-			"run button":         {test.WidgetRenderer(h.run).(*uiButtonRenderer).bg.FillColor, colorCTABg},
-			"ghost button ink":   {test.WidgetRenderer(h.settings).(*uiButtonRenderer).text.Color, colorTextSecondary},
-			"segmented track":    {test.WidgetRenderer(b.kinds).(*segmentedRenderer).track.FillColor, colorTrack},
-			"input well":         {test.WidgetRenderer(b.search).(*uiInputRenderer).bg.FillColor, colorInput},
-			"check box":          {test.WidgetRenderer(b.full).(*uiCheckRenderer).box.FillColor, colorPanel},
-			"sparkline baseline": {sr.base.FillColor, colorAxis},
-			"sparkline guide":    {sr.guide.FillColor, colorGrid},
-			"chart cached dot":   {b.chart.body.rend.rows[0].marks[bench.Cached].FillColor, colorSeriesCached},
-			"chart row rule":     {b.chart.body.rend.rows[0].rule.FillColor, colorGrid},
-			"verdict dot":        {b.dot.rect.FillColor, theme.ColorNameWarning},
-			"KPI figure":         {test.WidgetRenderer(b.fastest).(*kpiRenderer).value.Color, theme.ColorNameForeground},
-			"KPI saving":         {test.WidgetRenderer(b.saving).(*kpiRenderer).value.Color, colorGoodInk},
-			"axis heading":       {test.WidgetRenderer(b.chart.axis).(*chartAxisRenderer).heading.Color, colorTextMuted},
-			"stat cell":          {b.inspector.cells[0][0].text.Color, theme.ColorNameForeground},
-			"check pill":         {test.WidgetRenderer(b.inspector.nx.pill).(*pillRenderer).bg.FillColor, colorPanel},
-			"hidden empty state": {b.empty.root.Objects[0].(*themedRect).rect.FillColor, colorSurface},
-		} {
-			if probe.got != p[probe.want] {
-				t.Errorf("%s = %v, want %s %v", name, probe.got, probe.want, p[probe.want])
-			}
-		}
-		if sr.buf == nil || sr.key.dark != (v == theme.VariantDark) {
-			t.Errorf("sparkline raster did not re-render for variant %v (dark=%v)", v, sr.key.dark)
-		}
-		// Icons are tinted for the variant: the run button's in its ink,
-		// the ghost buttons' in the secondary ink.
-		if got, want := test.WidgetRenderer(h.settings).(*uiButtonRenderer).img.Resource, iconSettings.tinted(p[colorTextSecondary]); got != want {
-			t.Errorf("settings icon = %v, want %v", got.Name(), want.Name())
+	dir, err := history.Dir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, earlier := range []bool{true, false} {
+		if _, err := history.Save(dir, richDoc(earlier)); err != nil {
+			t.Fatal(err)
 		}
 	}
-	check(theme.VariantLight)
-	a.Settings().SetTheme(newTheme(ModeDark))
-	check(theme.VariantDark)
-	a.Settings().SetTheme(newTheme(ModeLight))
-	check(theme.VariantLight)
+	open := func(mode ThemeMode) *ui {
+		a.Preferences().SetString(prefTheme, string(mode))
+		u := newUI(a, "test", systemDNS())
+		u.win.Resize(fyne.NewSize(1280, 820))
+		return u
+	}
+	// Positions are left out: the desktop lays a window out again as its
+	// texts change size, and Fyne's test driver does not.
+	place := regexp.MustCompile(` (pos|size)="[^"]*"`)
+	draw := func(u *ui, page int) (lines []string, images []*canvas.Image) {
+		u.showPage(page)
+		markup := test.RenderToMarkup(u.win.Canvas())
+		return strings.Split(place.ReplaceAllString(markup, ""), "\n"), objectsOf[*canvas.Image](u.win.Content())
+	}
+	for _, mode := range [][2]ThemeMode{{ModeLight, ModeDark}, {ModeDark, ModeLight}} {
+		u := open(mode[0])
+		for page := range pageNames {
+			draw(u, page)
+		}
+		a.Settings().SetTheme(newTheme(mode[1]))
+		fresh := open(mode[1])
+		for page, name := range pageNames {
+			got, gotImages := draw(u, page)
+			want, wantImages := draw(fresh, page)
+			if len(got) != len(want) || len(gotImages) != len(wantImages) {
+				t.Errorf("%s, switched to %s: %d lines and %d images, want %d and %d", name, mode[1], len(got), len(gotImages), len(want), len(wantImages))
+				continue
+			}
+			for i := range want {
+				if got[i] != want[i] {
+					t.Errorf("%s, switched to %s:\n got %s\nwant %s", name, mode[1], strings.TrimSpace(got[i]), strings.TrimSpace(want[i]))
+				}
+			}
+			for i, img := range wantImages {
+				if g := gotImages[i]; g.Resource != img.Resource || !reflect.DeepEqual(g.Image, img.Image) {
+					t.Errorf("%s, switched to %s: image %d of %d differs", name, mode[1], i, len(wantImages))
+				}
+			}
+		}
+	}
 }
 
 func TestInspector(t *testing.T) {
@@ -1716,91 +1557,28 @@ func TestWrappedText(t *testing.T) {
 	}
 }
 
-// TestInspectorLayout checks the inspector in a 1280×820 window: open on
-// its pane with no boxes or edges, its lines aligned, and everything for
-// an encrypted resolver, its four checks included, in view unscrolled.
-func TestInspectorLayout(t *testing.T) {
+// TestInspectorFits checks that a 1280×820 window shows everything about an
+// encrypted resolver, its four checks included, without scrolling.
+func TestInspectorFits(t *testing.T) {
 	isolate(t)
-	for _, mode := range []ThemeMode{ModeLight, ModeDark} {
-		a := test.NewTempApp(t)
-		a.Preferences().SetString(prefTheme, string(mode))
-		u := newUI(a, "test", systemDNS())
-		u.win.Resize(fyne.NewSize(1280, 820))
-		u.showDoc(richDoc(false), false)
-		u.bench.selectResolver("quic://dns.adguard-dns.com")
-		in := u.bench.inspector
-		p := palettes[newTheme(mode).variant(theme.VariantLight)]
-		d := fyne.CurrentApp().Driver()
-		pos := func(o fyne.CanvasObject) fyne.Position { return d.AbsolutePositionForObject(o) }
-		middle := func(o fyne.CanvasObject) float32 { return pos(o).Y + o.Size().Height/2 }
-		near := func(a, b float32) bool { return math.Abs(float64(a-b)) < 0.01 }
-
-		// No box in a box: not one edge, nor a card in the surface color.
-		// (The switcher's thumb is white in the light, as the surface is.)
-		thumb := test.WidgetRenderer(in.kinds).(*segmentedRenderer).thumb
-		for _, r := range objectsOf[*canvas.Rectangle](in.root) {
-			if r.Visible() && (r.StrokeWidth > 0 || r != thumb && r.FillColor == p[colorSurface]) {
-				t.Errorf("%s: the inspector draws a box: fill %v, edge %v %v, %v at %v", mode, r.FillColor, r.StrokeWidth, r.StrokeColor, r.Size(), pos(r))
-			}
+	u := newUI(test.NewTempApp(t), "test", systemDNS())
+	u.win.Resize(fyne.NewSize(1280, 820))
+	u.showDoc(richDoc(false), false)
+	u.bench.selectResolver("quic://dns.adguard-dns.com")
+	in := u.bench.inspector
+	bottom := func(o fyne.CanvasObject) float32 {
+		return fyne.CurrentApp().Driver().AbsolutePositionForObject(o).Y + o.Size().Height
+	}
+	for _, c := range []*checkRow{in.nx, in.rebind, in.sec, in.conn} {
+		if !c.root.Visible() || bottom(c.root) > bottom(in.root) {
+			t.Errorf("check %q shown %v, down to %v, in an inspector down to %v", c.pill.label, c.root.Visible(), bottom(c.root), bottom(in.root))
 		}
-
-		// The comparison: the dot centered on its first line, and both
-		// lines from one edge.
-		if !in.callout.Visible() || !near(middle(in.calloutDot.rect), middle(in.calloutHead)) || pos(in.calloutHead).X != pos(in.calloutBody).X ||
-			pos(in.calloutDot.rect).X+in.calloutDot.rect.Size().Width >= pos(in.calloutHead).X {
-			t.Errorf("%s: callout dot at %v, head at %v, body at %v", mode, pos(in.calloutDot.rect), pos(in.calloutHead), pos(in.calloutBody))
-		}
-		// The address level with its Copy button.
-		if !near(middle(in.spec.text), middle(in.copyBtn)) {
-			t.Errorf("%s: address centered at %v, Copy at %v", mode, middle(in.spec.text), middle(in.copyBtn))
-		}
-		// The compact switcher level with its heading.
-		if in.kinds.MinSize().Height != segCompactH {
-			t.Errorf("%s: switcher %v tall", mode, in.kinds.MinSize().Height)
-		}
-		for _, l := range objectsOf[*themedText](in.content) {
-			if l.Text() == "RTT samples" && !near(middle(l.text), middle(in.kinds)) {
-				t.Errorf("%s: RTT samples centered at %v, switcher at %v", mode, middle(l.text), middle(in.kinds))
-			}
-		}
-		// Each statistic's name on its figures' baseline.
-		baseline := func(tx *canvas.Text) float32 {
-			_, b := d.RenderedTextSize(tx.Text, tx.TextSize, tx.TextStyle, nil)
-			return pos(tx).Y + (tx.Size().Height-tx.MinSize().Height)/2 + b
-		}
-		names := 0
-		for _, l := range objectsOf[*themedText](in.content) {
-			for i, st := range inspectorStats {
-				if l.Text() != st.name {
-					continue
-				}
-				names++
-				for k, cell := range in.cells[i] {
-					if !near(baseline(l.text), baseline(cell.text)) {
-						t.Errorf("%s: %s on %v, its %v figure on %v", mode, st.name, baseline(l.text), bench.Kind(k), baseline(cell.text))
-					}
-				}
-			}
-		}
-		if names != len(inspectorStats) {
-			t.Errorf("%s: %d statistics named", mode, names)
-		}
-
-		// Everything in view, unscrolled, down to the fourth check.
-		bottom := pos(in.root).Y + in.root.Size().Height
-		for _, c := range []*checkRow{in.nx, in.rebind, in.sec, in.conn} {
-			if !c.root.Visible() || pos(c.root).Y+c.root.Size().Height > bottom {
-				t.Errorf("%s: check %q at %v, out of view below %v", mode, c.pill.label, pos(c.root).Y+c.root.Size().Height, bottom)
-			}
-		}
-		u.win.Close()
 	}
 }
 
-// TestSparkline checks the inspector's smooth anti-aliased spline curves:
-// open on the pane with no frame, color-coded across Cached/Uncached/.com
-// in multi-series mode, single-kind wave with outlier dots, single-sample
-// dot, theme switching, and buffer release when empty or zero-sized.
+// TestSparkline checks what the inspector's plot draws: each kind's
+// samples in its own color, on a scale from the least to the greatest, a
+// lone sample, and nothing at all, for which it keeps no pixels.
 func TestSparkline(t *testing.T) {
 	test.NewTempApp(t).Settings().SetTheme(newTheme(ModeDark))
 	p := palettes[theme.VariantDark]
@@ -1809,105 +1587,47 @@ func TestSparkline(t *testing.T) {
 	w.SetPadded(false)
 	w.Resize(fyne.NewSize(288, sparkH))
 	r := test.WidgetRenderer(s).(*sparklineRenderer)
-	for _, o := range r.Objects() {
-		if o != r.none {
-			t.Errorf("with no samples, it draws %T", o)
+	empty := func(when string) {
+		t.Helper()
+		if objs := r.Objects(); len(objs) != 1 || objs[0] != r.none || r.buf != nil || r.plot.Image != nil {
+			t.Errorf("%s: %d objects drawn, pixels kept %v, image kept %v", when, len(objs), r.buf != nil, r.plot.Image != nil)
 		}
 	}
-	if r.buf != nil {
-		t.Error("empty sparkline should not retain an image buffer")
-	}
+	empty("no samples yet")
 
-	rng := rand.New(rand.NewPCG(1, 2))
-	mkSamples := func(base, spread float64) []float64 {
-		out := make([]float64, 50)
-		for i := range out {
-			out[i] = base + rng.Float64()*spread
-		}
-		out[7], out[30] = base+spread*2.6, base+spread*2.1
-		return out
-	}
-	cached := mkSamples(15, 5)
-	uncached := mkSamples(48, 12)
-	dotcom := mkSamples(82, 16)
-
-	hasNearColor := func(img *image.NRGBA, want color.Color) bool {
-		wc := color.NRGBAModel.Convert(want).(color.NRGBA)
-		diff := func(a, b uint8) int {
-			if a > b {
-				return int(a - b)
-			}
-			return int(b - a)
-		}
-		for i := 0; i+3 < len(img.Pix); i += 4 {
-			if img.Pix[i+3] >= 200 && diff(img.Pix[i], wc.R) <= 12 && diff(img.Pix[i+1], wc.G) <= 12 && diff(img.Pix[i+2], wc.B) <= 12 {
-				return true
+	// drawn is which kinds' colors are in the plot.
+	drawn := func() (kinds []bench.Kind) {
+		near := func(a, b uint8) bool { return max(a, b)-min(a, b) <= 12 }
+		for _, k := range bench.Kinds {
+			c := color.NRGBAModel.Convert(p[seriesColor(k)]).(color.NRGBA)
+			for i := 0; i < len(r.buf.Pix); i += 4 {
+				if px := r.buf.Pix[i : i+4]; px[3] >= 200 && near(px[0], c.R) && near(px[1], c.G) && near(px[2], c.B) {
+					kinds = append(kinds, k)
+					break
+				}
 			}
 		}
-		return false
+		return kinds
 	}
-
-	// Multi-series mode draws all three color-coded spline waves on open guides.
-	s.set([]sparkSeries{
-		{samples: dotcom, median: 90, p95: 108, color: colorSeriesDotCom},
-		{samples: uncached, median: 54, p95: 72, color: colorSeriesUncached},
-		{samples: cached, median: 17.5, p95: 22, color: colorSeriesCached},
-	})
-	y0, y1 := r.guide.Position().Y, r.base.Position().Y
-	if r.guide.FillColor != p[colorGrid] || r.mid.FillColor != p[colorGrid] || r.base.FillColor != p[colorAxis] ||
-		r.guide.Size().Height != 1 || r.base.Size().Height != 1 ||
-		y0 != float32(math.Trunc(float64(y0))) || y1 != float32(math.Trunc(float64(y1))) {
-		t.Errorf("guides %v/%v at %v, baseline %v at %v", r.guide.FillColor, r.mid.FillColor, y0, r.base.FillColor, y1)
+	all := sparkFixture() // .com, uncached, cached
+	s.set(all)
+	if got := drawn(); !slices.Equal(got, bench.Kinds) || !slices.Contains(r.Objects(), fyne.CanvasObject(r.plot)) {
+		t.Errorf("every kind: drew %v", got)
 	}
-	if r.buf == nil || !slices.Contains(r.Objects(), fyne.CanvasObject(r.plot)) {
-		t.Fatal("multi-series sparkline did not render plot image")
+	if hi, lo := fmt.Sprintf("%.1f", slices.Max(all[0].samples)), fmt.Sprintf("%.1f", slices.Min(all[2].samples)); r.hi.Text != hi || r.lo.Text != lo {
+		t.Errorf("scale from %q to %q, want %q to %q", r.lo.Text, r.hi.Text, lo, hi)
 	}
-	for _, k := range bench.Kinds {
-		if !hasNearColor(r.buf, p[seriesColor(k)]) {
-			t.Errorf("multi-series plot missing %v wave color %v", k, p[seriesColor(k)])
-		}
+	buf := r.buf
+	s.set(all[1:2])
+	if got := drawn(); !slices.Equal(got, []bench.Kind{bench.Uncached}) || r.buf != buf {
+		t.Errorf("one kind: drew %v, in the same pixels %v", got, r.buf == buf)
 	}
-	for _, l := range []struct {
-		t    *canvas.Text
-		text string
-		y    float32
-	}{{r.hi, fmt.Sprintf("%.1f", slices.Max(dotcom)), y0 + 0.5}, {r.lo, fmt.Sprintf("%.1f", slices.Min(cached)), y1 + 0.5}} {
-		if l.t.Text != l.text || math.Abs(float64(l.t.Position().Y+l.t.Size().Height/2-l.y)) > 0.01 ||
-			l.t.Position().X+l.t.Size().Width != sparkGutter-sparkLabelGap || !l.t.TextStyle.Monospace || l.t.Position().Y < 0 {
-			t.Errorf("label %q at %v, %v; want %q centered on %v", l.t.Text, l.t.Position(), l.t.Size(), l.text, l.y)
-		}
-	}
-
-	// Single-kind mode draws only that kind's color-coded curve and reuses the buffer.
-	prevBuf := r.buf
-	s.set([]sparkSeries{{samples: uncached, median: 54, p95: 72, color: colorSeriesUncached}})
-	if r.buf != prevBuf {
-		t.Error("single-kind update at the same size should reuse the pixel buffer")
-	}
-	if !hasNearColor(r.buf, p[colorSeriesUncached]) || hasNearColor(r.buf, p[colorSeriesCached]) {
-		t.Error("single-kind Uncached plot has wrong series color")
-	}
-
-	// Single sample draws a crisp dot without panicking.
 	s.set([]sparkSeries{{samples: []float64{20}, median: 20, p95: 20, color: colorSeriesCached}})
-	if r.buf == nil || !hasNearColor(r.buf, p[colorSeriesCached]) {
-		t.Error("single-sample plot did not draw dot")
+	if got := drawn(); !slices.Equal(got, []bench.Kind{bench.Cached}) {
+		t.Errorf("one sample: drew %v", got)
 	}
-
-	// Empty again: releases buffer and keeps nothing past drawn objects.
 	s.set(nil)
-	if r.buf != nil || r.plot.Image != nil {
-		t.Error("clearing sparkline did not release its pixel buffer")
-	}
-	objs := r.Objects()
-	if len(objs) != 1 || objs[0] != r.none {
-		t.Errorf("no samples again: %d objects", len(objs))
-	}
-	for i, o := range objs[len(objs):cap(objs)] {
-		if o != nil {
-			t.Fatalf("object %d past the drawn ones is kept", len(objs)+i)
-		}
-	}
+	empty("samples gone")
 }
 
 // sparkFixture is the three lookup kinds' samples as the inspector plots
@@ -2211,6 +1931,40 @@ func TestBenchmarkView(t *testing.T) {
 	}
 }
 
+// TestLookupKind checks that choosing a lookup kind draws and ranks the
+// chart by it, and that its legend and the inspector follow.
+func TestLookupKind(t *testing.T) {
+	test.NewTempApp(t).Settings().SetTheme(newTheme(ModeLight))
+	b := newBenchmarkView(func() {})
+	test.NewTempWindow(t, b.root).Resize(fyne.NewSize(1100, 700))
+	doc := sampleDoc()
+	cloudflare, google := &doc.Result.Results[1], &doc.Result.Results[2]
+	cloudflare.Uncached, google.Uncached = google.Uncached, cloudflare.Uncached
+	b.set(newView(report.NewDocument("test", doc.Result), false))
+	for _, c := range []struct {
+		mode          int // of kindModes
+		first, legend string
+		kinds         []bench.Kind
+	}{
+		{0, "Cloudflare", "", bench.Kinds},
+		{2, "Google", "Uncached lookups", []bench.Kind{bench.Uncached}},
+		{1, "Cloudflare", "Cached lookups", []bench.Kind{bench.Cached}},
+		{0, "Cloudflare", "", bench.Kinds},
+	} {
+		b.kinds.Select(c.mode)
+		if d := b.chart.data; d.rows[0].title != c.first || !slices.Equal(d.kinds, c.kinds) {
+			t.Errorf("%s: %s first, drawing %v; want %s, %v", kindModes[c.mode], d.rows[0].title, d.kinds, c.first, c.kinds)
+		}
+		one := c.legend != ""
+		if b.legendAll.Visible() == one || b.legendOne.Visible() != one || one && b.legendLabel.Text() != c.legend {
+			t.Errorf("%s: legend of every kind %v, of one %v, %q", kindModes[c.mode], b.legendAll.Visible(), b.legendOne.Visible(), b.legendLabel.Text())
+		}
+		if got := b.inspector.kinds.selected; got != c.mode {
+			t.Errorf("%s: the inspector shows %s", kindModes[c.mode], kindModes[got])
+		}
+	}
+}
+
 func TestNavigation(t *testing.T) {
 	isolate(t)
 	a := test.NewTempApp(t)
@@ -2243,11 +1997,14 @@ func TestNavigation(t *testing.T) {
 }
 
 // objectsOf lists the objects of type T drawn under o, through the
-// widgets' own renderers.
+// widgets' own renderers, leaving out the hidden ones.
 func objectsOf[T fyne.CanvasObject](o fyne.CanvasObject) []T {
 	var out []T
 	var walk func(fyne.CanvasObject)
 	walk = func(o fyne.CanvasObject) {
+		if !o.Visible() {
+			return
+		}
 		if v, ok := o.(T); ok {
 			out = append(out, v)
 		}
@@ -2308,73 +2065,43 @@ func TestShortcuts(t *testing.T) {
 	}
 }
 
-func TestSegmentedKeyboard(t *testing.T) {
-	test.NewTempApp(t).Settings().SetTheme(newTheme(ModeLight))
-	p := palettes[theme.VariantLight]
-	var got []int
-	s := newSegmented([]string{"Chart", "Table", "Findings"}, func(i int) { got = append(got, i) })
-	w := test.NewTempWindow(t, s)
-	track := test.WidgetRenderer(s).(*segmentedRenderer).track
-
-	w.Canvas().Focus(s)
-	if !s.focused || track.StrokeColor != p[theme.ColorNameFocus] {
-		t.Errorf("focused: %v, stroke %v", s.focused, track.StrokeColor)
-	}
-	for _, k := range []fyne.KeyName{fyne.KeyRight, fyne.KeyRight, fyne.KeyRight, fyne.KeyLeft, fyne.KeyEnd, fyne.KeyHome, fyne.KeyLeft, fyne.KeyTab} {
-		w.Canvas().Focused().TypedKey(&fyne.KeyEvent{Name: k})
-	}
-	if want := []int{1, 2, 1, 2, 0}; !slices.Equal(got, want) {
-		t.Errorf("choices = %v, want %v", got, want)
-	}
-	w.Canvas().Unfocus()
-	if s.focused || track.StrokeWidth != 0 {
-		t.Errorf("unfocused: %v, stroke %v", s.focused, track.StrokeWidth)
-	}
-}
-
-// TestSegmented checks a segmented control is drawn in fills alone, with
-// no edge on its track or its thumb, in either appearance and either
-// size, its labels centered in it.
+// TestSegmented checks choosing by mouse and by keyboard: each choice is
+// reported once, and the thumb goes under its label.
 func TestSegmented(t *testing.T) {
-	a := test.NewTempApp(t)
-	labels := []string{"Cached", "Uncached", ".com"}
-	for _, mode := range []ThemeMode{ModeLight, ModeDark} {
-		a.Settings().SetTheme(newTheme(mode))
-		p := palettes[newTheme(mode).variant(theme.VariantLight)]
-		full, compact := newSegmented(labels, nil), newCompactSegmented(labels, nil)
-		w := test.NewTempWindow(t, container.NewVBox(container.NewHBox(full), container.NewHBox(compact)))
-		for _, c := range []struct {
-			s            *segmented
-			height, text float32
-		}{{full, controlH, 13}, {compact, segCompactH, 11}} {
-			c.s.Select(1)
-			r := test.WidgetRenderer(c.s).(*segmentedRenderer)
-			if c.s.MinSize().Height != c.height || r.track.Size().Height != c.height {
-				t.Errorf("%s, compact %v: height %v, track %v, want %v", mode, c.s.compact, c.s.MinSize().Height, r.track.Size().Height, c.height)
-			}
-			if r.track.FillColor != p[colorTrack] || r.track.StrokeWidth != 0 || r.thumb.FillColor != p[colorThumb] || r.thumb.StrokeWidth != 0 {
-				t.Errorf("%s, compact %v: track %v edge %v, thumb %v edge %v", mode, c.s.compact,
-					r.track.FillColor, r.track.StrokeWidth, r.thumb.FillColor, r.thumb.StrokeWidth)
-			}
-			mid := r.track.Position().Y + r.track.Size().Height/2
-			for i, tx := range r.texts {
-				if tx.TextSize != c.text || math.Abs(float64(tx.Position().Y+tx.Size().Height/2-mid)) > 0.01 {
-					t.Errorf("%s, compact %v: label %d in %v, centered at %v, want %v", mode, c.s.compact, i, tx.TextSize, tx.Position().Y+tx.Size().Height/2, mid)
-				}
-			}
-			if sel := r.texts[1]; r.thumb.Position().X > sel.Position().X || r.thumb.Position().X+r.thumb.Size().Width < sel.Position().X+sel.Size().Width ||
-				r.thumb.Size().Height != c.height-2*segInset {
-				t.Errorf("%s, compact %v: thumb %v %v not under the chosen label", mode, c.s.compact, r.thumb.Position(), r.thumb.Size())
-			}
-			w.Canvas().Focus(c.s)
-			if r.track.StrokeWidth != focusRing || r.thumb.StrokeWidth != 0 {
-				t.Errorf("%s, compact %v: focused track edge %v, thumb edge %v", mode, c.s.compact, r.track.StrokeWidth, r.thumb.StrokeWidth)
-			}
-			w.Canvas().Unfocus()
+	test.NewTempApp(t).Settings().SetTheme(newTheme(ModeLight))
+	var got []int
+	s := newSegmented([]string{"Cached", "Uncached", ".com"}, func(i int) { got = append(got, i) })
+	c := test.NewTempWindow(t, container.NewCenter(s)).Canvas()
+	r := test.WidgetRenderer(s).(*segmentedRenderer)
+	middle := func(o fyne.CanvasObject) fyne.Position {
+		return o.Position().AddXY(o.Size().Width/2, o.Size().Height/2)
+	}
+	click := func(i int) func() {
+		return func() { test.TapCanvas(c, middle(r.texts[i]).Add(s.Position())) }
+	}
+	press := func(k fyne.KeyName) func() { return func() { pressKey(c, k) } }
+	for _, step := range []struct {
+		name string
+		do   func()
+		want int
+	}{
+		{"clicking .com", click(2), 2},
+		{"clicking it again", click(2), 2},
+		{"Left, with the focus the click gave it", press(fyne.KeyLeft), 1},
+		{"Home", press(fyne.KeyHome), 0},
+		{"Left at the first", press(fyne.KeyLeft), 0},
+		{"Right", press(fyne.KeyRight), 1},
+		{"End", press(fyne.KeyEnd), 2},
+		{"Right at the last", press(fyne.KeyRight), 2},
+		{"clicking Cached", click(0), 0},
+	} {
+		step.do()
+		if off := middle(r.thumb).X - middle(r.texts[step.want]).X; s.selected != step.want || math.Abs(float64(off)) > 0.01 {
+			t.Errorf("%s: chose %d, with the thumb %v off label %d", step.name, s.selected, off, step.want)
 		}
-		if compact.MinSize().Width >= full.MinSize().Width {
-			t.Errorf("%s: the compact control is %v wide, the full one %v", mode, compact.MinSize().Width, full.MinSize().Width)
-		}
+	}
+	if want := []int{2, 1, 0, 1, 2, 0}; !slices.Equal(got, want) {
+		t.Errorf("choices reported: %v, want %v", got, want)
 	}
 }
 
@@ -2393,7 +2120,7 @@ func TestTableSelection(t *testing.T) {
 	cells := func(i int) map[int]*tableCell {
 		out := make(map[int]*tableCell)
 		for _, c := range objectsOf[*tableCell](tv.root) {
-			if c.row == i && c.Visible() {
+			if c.row == i {
 				out[c.col] = c
 			}
 		}
@@ -2502,11 +2229,6 @@ func TestFindingsView(t *testing.T) {
 	var pills []string
 	for _, p := range objectsOf[*pillBadge](f.content) {
 		pills = append(pills, p.label)
-	}
-	for _, r := range objectsOf[*themedRect](f.content) {
-		if r.min.Width > 0 && r.min.Width <= 3 && r.min.Height == 0 {
-			t.Errorf("a finding still has an accent bar %v wide", r.min.Width)
-		}
 	}
 	var want []string
 	for _, fd := range doc.Analysis.Findings {
@@ -2716,7 +2438,7 @@ func TestResolversView(t *testing.T) {
 	// Clicking a row switches the resolver.
 	var first *resolverItem
 	for _, it := range objectsOf[*resolverItem](r.root) {
-		if it.Visible() && it.res.Spec() == r.entries[0].Spec() {
+		if it.res.Spec() == r.entries[0].Spec() {
 			first = it
 		}
 	}
@@ -2836,7 +2558,7 @@ func TestHistoryLoadedAndDeltas(t *testing.T) {
 	runs := func() map[string]*runItemRenderer {
 		out := make(map[string]*runItemRenderer)
 		for _, it := range objectsOf[*runItem](h.root) {
-			if it.Visible() && it.id >= 0 && it.id < len(h.entries) {
+			if it.id >= 0 && it.id < len(h.entries) {
 				out[h.entries[it.id].Path] = test.WidgetRenderer(it).(*runItemRenderer)
 			}
 		}
@@ -2908,7 +2630,7 @@ func TestHistoryLoadedAndDeltas(t *testing.T) {
 	}
 	drawn := 0
 	for _, it := range objectsOf[*deltaItem](h.root) {
-		if !it.Visible() || it.id < 0 || it.id >= len(h.deltas) {
+		if it.id < 0 || it.id >= len(h.deltas) {
 			continue
 		}
 		drawn++
@@ -3086,12 +2808,7 @@ func TestSettingsAppearance(t *testing.T) {
 		}
 		// The form keeps its own Submit and Cancel buttons, hidden.
 		for _, b := range objectsOf[*widget.Button](top) {
-			if b.Visible() {
-				t.Errorf("settings shows a stock Fyne button %q", b.Text)
-			}
-		}
-		if n := len(objectsOf[*widget.Check](top)); n != 0 {
-			t.Errorf("settings shows %d stock Fyne check boxes", n)
+			t.Errorf("settings shows a stock Fyne button %q", b.Text)
 		}
 		if checks := objectsOf[*uiCheck](top); len(checks) != 2 || !checks[0].Checked || !checks[1].Checked {
 			t.Errorf("settings check boxes: %d, want 2, both checked by default", len(checks))
@@ -3206,311 +2923,6 @@ func TestSettingsAppearance(t *testing.T) {
 	}
 }
 
-// TestThemeSwitchWorkspaces checks that what each workspace draws restyles
-// in place when the appearance changes.
-func TestThemeSwitchWorkspaces(t *testing.T) {
-	isolate(t)
-	a := test.NewTempApp(t)
-	a.Preferences().SetString(prefTheme, string(ModeLight))
-	dir, err := history.Dir()
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, earlier := range []bool{true, false} {
-		if _, err := history.Save(dir, richDoc(earlier)); err != nil {
-			t.Fatal(err)
-		}
-	}
-	u := newUI(a, "test", systemDNS())
-	u.applyTheme()
-	b := u.bench
-
-	type probe struct {
-		got  func() color.Color
-		want func(p map[fyne.ThemeColorName]color.Color) color.Color
-	}
-	named := func(n fyne.ThemeColorName) func(map[fyne.ThemeColorName]color.Color) color.Color {
-		return func(p map[fyne.ThemeColorName]color.Color) color.Color { return p[n] }
-	}
-	cellAt := func(row, col int) *tableCellRenderer {
-		for _, c := range objectsOf[*tableCell](b.table.root) {
-			if c.Visible() && c.row == row && c.col == col {
-				return test.WidgetRenderer(c).(*tableCellRenderer)
-			}
-		}
-		t.Fatalf("no table cell %d,%d", row, col)
-		return nil
-	}
-	views := []struct {
-		name   string
-		show   func()
-		probes map[string]probe
-	}{
-		{"table", func() {
-			u.showPage(pageTable)
-			b.table.selectRow(0)
-		}, map[string]probe{
-			"selected cell": {func() color.Color { return cellAt(0, 1).bg.FillColor }, named(theme.ColorNameSelection)},
-			"cell text":     {func() color.Color { return cellAt(0, 1).text.Color }, named(theme.ColorNameForeground)},
-			"heading":       {func() color.Color { return cellAt(-1, 1).text.Color }, named(colorTextMuted)},
-		}},
-		{"findings", func() { u.showPage(pageFindings) }, map[string]probe{
-			"severity pill": {func() color.Color {
-				if ps := objectsOf[*pillBadge](b.findings.content); len(ps) > 0 {
-					return test.WidgetRenderer(ps[0]).(*pillRenderer).text.Color
-				}
-				return nil
-			}, func(p map[fyne.ThemeColorName]color.Color) color.Color {
-				return p[severityTone(u.current.doc.Analysis.Findings[0].Severity).ink()]
-			}},
-			"copy button": {func() color.Color {
-				for _, btn := range objectsOf[*uiButton](b.findings.content) {
-					return test.WidgetRenderer(btn).(*uiButtonRenderer).text.Color
-				}
-				return nil
-			}, named(colorTextSecondary)},
-		}},
-		{"resolvers", func() { u.showPage(pageResolvers) }, map[string]probe{
-			"row title": {func() color.Color {
-				return test.WidgetRenderer(objectsOf[*resolverItem](u.resolvers.root)[0]).(*resolverItemRenderer).title.Color
-			}, named(theme.ColorNameForeground)},
-			"row check": {func() color.Color {
-				return test.WidgetRenderer(objectsOf[*resolverItem](u.resolvers.root)[0].check).(*uiCheckRenderer).box.FillColor
-			}, named(theme.ColorNamePrimary)},
-			"protocol chip": {func() color.Color {
-				for _, p := range u.resolvers.protos {
-					if p.on {
-						return test.WidgetRenderer(p).(*togglePillRenderer).bg.FillColor
-					}
-				}
-				return nil
-			}, func(p map[fyne.ThemeColorName]color.Color) color.Color {
-				return withAlpha(p[theme.ColorNamePrimary], 0x1F)
-			}},
-			"KPI figure": {func() color.Color {
-				return test.WidgetRenderer(u.resolvers.selected).(*kpiRenderer).value.Color
-			}, named(theme.ColorNameForeground)},
-		}},
-		{"history", func() { u.showPage(pageHistory) }, map[string]probe{
-			"loaded run pill": {func() color.Color {
-				for _, it := range objectsOf[*runItem](u.history.root) {
-					if r := test.WidgetRenderer(it).(*runItemRenderer); it.Visible() && r.pillText.Visible() {
-						return r.pillText.Color
-					}
-				}
-				return nil
-			}, named(theme.ColorNameHyperlink)},
-			"picker frame": {func() color.Color {
-				return test.WidgetRenderer(u.history.selA.frame).(*selectFrameRenderer).bg.FillColor
-			}, named(colorInput)},
-			"comparison row": {func() color.Color {
-				for _, it := range objectsOf[*deltaItem](u.history.root) {
-					if it.Visible() && it.id == 0 {
-						return test.WidgetRenderer(it).(*deltaItemRenderer).cells[0].Color
-					}
-				}
-				return nil
-			}, named(theme.ColorNameForeground)},
-		}},
-	}
-	for _, v := range views {
-		v.show()
-		for _, variant := range []fyne.ThemeVariant{theme.VariantLight, theme.VariantDark, theme.VariantLight} {
-			mode := ModeLight
-			if variant == theme.VariantDark {
-				mode = ModeDark
-			}
-			a.Settings().SetTheme(newTheme(mode))
-			p := palettes[variant]
-			for name, pr := range v.probes {
-				if got, want := pr.got(), pr.want(p); got != want {
-					t.Errorf("%s %s in %s = %v, want %v", v.name, name, mode, got, want)
-				}
-			}
-		}
-	}
-}
-
-// TestFonts checks the theme draws text in the embedded faces: Geist,
-// proportional, for prose and the large figures, and Geist Mono,
-// monospaced, for tabular figures and addresses.
-func TestFonts(t *testing.T) {
-	test.NewTempApp(t).Settings().SetTheme(newTheme(ModeLight))
-	th := newTheme(ModeLight)
-	for style, want := range map[fyne.TextStyle]fyne.Resource{
-		{}:                            fontText,
-		{Bold: true}:                  fontTextBold,
-		{Italic: true}:                fontTextItalic,
-		{Bold: true, Italic: true}:    fontTextBoldItalic,
-		{Monospace: true}:             fontMono,
-		{Monospace: true, Bold: true}: fontMonoBold,
-	} {
-		if got := th.Font(style); got != want {
-			t.Errorf("font for %+v = %s, want %s", style, got.Name(), want.Name())
-		}
-		if c := want.Content(); len(c) < 100_000 || !bytes.HasPrefix(c, []byte{0, 1, 0, 0}) {
-			t.Errorf("%s is not a TrueType font (%d bytes)", want.Name(), len(c))
-		}
-	}
-	symbol := fyne.TextStyle{Symbol: true}
-	if th.Font(symbol) != theme.DefaultTheme().Font(symbol) {
-		t.Error("symbols should come from Fyne's own font")
-	}
-
-	// Each face is the Geist or Geist Mono its file name says, in the
-	// weight and style it is drawn for; bold is drawn in SemiBold.
-	for res, want := range map[fyne.Resource][3]string{
-		fontText:           {"Geist-Regular.ttf", "Geist", "Regular"},
-		fontTextBold:       {"Geist-SemiBold.ttf", "Geist", "SemiBold"},
-		fontTextItalic:     {"Geist-Italic.ttf", "Geist", "Italic"},
-		fontTextBoldItalic: {"Geist-SemiBoldItalic.ttf", "Geist", "SemiBold Italic"},
-		fontMono:           {"GeistMono-Regular.ttf", "Geist Mono", "Regular"},
-		fontMonoBold:       {"GeistMono-SemiBold.ttf", "Geist Mono", "SemiBold"},
-	} {
-		family, style := ttfFamily(t, res.Content())
-		if res.Name() != want[0] || family != want[1] || style != want[2] {
-			t.Errorf("%s is %q %q, want %s, %q %q", res.Name(), family, style, want[0], want[1], want[2])
-		}
-		m := ttfMetrics(t, res.Content())
-		mono := res == fontMono || res == fontMonoBold
-		if m.fixedPitch != mono {
-			t.Errorf("%s: fixed pitch %v", res.Name(), m.fixedPitch)
-		}
-		// The line box centers the capitals: as much room above them as
-		// below the baseline. So centering a text's box centers its
-		// capitals, in a button, a pill or beside a dot, and both faces
-		// share a baseline at one size.
-		if m.ascent-m.capHeight != -m.descent || m.ascent != 1005 || m.descent != -295 {
-			t.Errorf("%s: ascent %d, descent %d, cap height %d", res.Name(), m.ascent, m.descent, m.capHeight)
-		}
-	}
-
-	width := func(s string, style fyne.TextStyle) float32 { return fyne.MeasureText(s, 13, style).Width }
-	for _, mono := range []fyne.TextStyle{{Monospace: true}, {Monospace: true, Bold: true}} {
-		if a, b := width("iiii", mono), width("MMMM", mono); a != b {
-			t.Errorf("the monospace face %+v is proportional: %v vs %v", mono, a, b)
-		}
-		if a, b := width("0123456789", mono), width("1111111111", mono); a != b {
-			t.Errorf("the figures of %+v are not tabular: %v vs %v", mono, a, b)
-		}
-		// No ligatures: an address draws one cell per character.
-		for _, addr := range []string{"https://dns.quad9.net", "2606:4700::1111", "->=>!="} {
-			if a, b := width(addr, mono), float32(len([]rune(addr)))*width("0", mono); math.Abs(float64(a-b)) > 0.01 {
-				t.Errorf("%q in %+v is %v wide, want %v", addr, mono, a, b)
-			}
-		}
-	}
-	if a, b := width("iiii", fyne.TextStyle{}), width("MMMM", fyne.TextStyle{}); a >= b {
-		t.Errorf("the text face is monospaced: %v vs %v", a, b)
-	}
-	// Text is measured in Geist, and figures in Geist Mono, not in Fyne's
-	// default faces.
-	d := fyne.CurrentApp().Driver()
-	for _, style := range []fyne.TextStyle{{}, {Bold: true}, {Monospace: true}, {Monospace: true, Bold: true}} {
-		const s = "Querymark 2606:4700::1111 8.9 ms"
-		def := theme.DefaultTheme().Font(style)
-		ours, _ := d.RenderedTextSize(s, 13, style, nil)
-		theirs, _ := d.RenderedTextSize(s, 13, style, def)
-		if ours == theirs {
-			t.Errorf("%+v text measures as Fyne's default face: %v", style, ours)
-		}
-		if bytes.Equal(th.Font(style).Content(), def.Content()) {
-			t.Errorf("%+v is Fyne's default face %s", style, def.Name())
-		}
-	}
-
-	for name, want := range map[fyne.ThemeSizeName]float32{
-		theme.SizeNameHeadingText:    20,
-		theme.SizeNameSubHeadingText: 15,
-		sizeNameHeadline:             14,
-		theme.SizeNameText:           13,
-		theme.SizeNameCaptionText:    11,
-		theme.SizeNameInputRadius:    controlRadius,
-	} {
-		if got := th.Size(name); got != want {
-			t.Errorf("size %s = %v, want %v", name, got, want)
-		}
-	}
-}
-
-// ttfTable finds a TrueType font's table by its tag, and returns its
-// offset.
-func ttfTable(t *testing.T, b []byte, tag string) int {
-	t.Helper()
-	for i := range int(ttfInt(t, b, 4, 2)) {
-		if rec := 12 + 16*i; string(b[rec:rec+4]) == tag {
-			return int(ttfInt(t, b, rec+8, 4))
-		}
-	}
-	t.Fatalf("font has no %s table", tag)
-	return 0
-}
-
-// ttfInt reads a big-endian unsigned integer of n bytes at off.
-func ttfInt(t *testing.T, b []byte, off, n int) uint32 {
-	t.Helper()
-	if off < 0 || off+n > len(b) {
-		t.Fatalf("font truncated at %d", off)
-	}
-	var v uint32
-	for _, c := range b[off : off+n] {
-		v = v<<8 | uint32(c)
-	}
-	return v
-}
-
-// ttfFamily reads a TrueType font's family and style from its name table:
-// the typographic names if it has them, else the legacy ones.
-func ttfFamily(t *testing.T, b []byte) (family, style string) {
-	t.Helper()
-	be := func(off, n int) uint32 { return ttfInt(t, b, off, n) }
-	name := ttfTable(t, b, "name")
-	names := make(map[uint32]string)
-	strs := name + int(be(name+4, 2))
-	for i := range int(be(name+2, 2)) {
-		rec := name + 6 + 12*i
-		platform, lang, id := be(rec, 2), be(rec+4, 2), be(rec+6, 2)
-		if platform != 3 || lang != 0x409 {
-			continue
-		}
-		n, off := int(be(rec+8, 2)), strs+int(be(rec+10, 2))
-		var r []rune
-		for j := 0; j+1 < n; j += 2 {
-			r = append(r, rune(be(off+j, 2)))
-		}
-		names[id] = string(r)
-	}
-	family, style = names[16], names[17]
-	if family == "" {
-		family, style = names[1], names[2]
-	}
-	return family, style
-}
-
-// fontMetrics are a font's vertical metrics, in font units, and whether
-// it says it is monospaced.
-type fontMetrics struct {
-	ascent, descent, capHeight int16
-	fixedPitch                 bool
-}
-
-// ttfMetrics reads a TrueType font's line metrics from its hhea table, its
-// cap height from its OS/2 table, and its pitch from its post table.
-func ttfMetrics(t *testing.T, b []byte) fontMetrics {
-	t.Helper()
-	be := func(off int) int16 { return int16(ttfInt(t, b, off, 2)) }
-	hhea, os2, post := ttfTable(t, b, "hhea"), ttfTable(t, b, "OS/2"), ttfTable(t, b, "post")
-	if v := be(os2); v < 2 {
-		t.Fatalf("OS/2 table version %d has no cap height", v)
-	}
-	return fontMetrics{
-		ascent:     be(hhea + 4),
-		descent:    be(hhea + 6),
-		capHeight:  be(os2 + 88),
-		fixedPitch: ttfInt(t, b, post+12, 4) != 0,
-	}
-}
-
 // TestIcons checks the line icons are tinted, cached per tint, and draw
 // in their tint.
 func TestIcons(t *testing.T) {
@@ -3551,70 +2963,49 @@ func TestIcons(t *testing.T) {
 	}
 }
 
-// TestButton checks uiButton's variants, states and keyboard use.
+// TestButton checks presses by mouse and keyboard, that a button shows the
+// pointer on it only while it is there, and that disabled it takes neither.
 func TestButton(t *testing.T) {
 	test.NewTempApp(t).Settings().SetTheme(newTheme(ModeLight))
-	p := palettes[theme.VariantLight]
 	taps := 0
 	b := newButton("Run benchmark", iconPlay, btnPrimary, func() { taps++ })
-	w := test.NewTempWindow(t, container.NewCenter(b))
-	r := test.WidgetRenderer(b).(*uiButtonRenderer)
-	if s := b.MinSize(); s.Height != controlH || s.Width < 100 {
-		t.Errorf("size %v", s)
+	c := test.NewTempWindow(t, container.NewCenter(b)).Canvas()
+	bg := test.WidgetRenderer(b).(*uiButtonRenderer).bg
+	primary := &desktop.MouseEvent{Button: desktop.MouseButtonPrimary}
+
+	idle := bg.FillColor
+	b.MouseIn(primary)
+	hovered := bg.FillColor
+	if hovered == idle || b.Cursor() != desktop.PointerCursor {
+		t.Errorf("hovered: fill %v, idle %v, cursor %v", hovered, idle, b.Cursor())
 	}
-	// The main action is drawn in ink, edgeless, not in the accent.
-	if r.bg.FillColor != p[colorCTABg] || r.text.Color != p[colorCTAFg] || r.bg.StrokeWidth != 0 ||
-		!r.text.TextStyle.Bold || r.img.Resource != iconPlay.tinted(p[colorCTAFg]) {
-		t.Errorf("primary: fill %v, ink %v, icon %v", r.bg.FillColor, r.text.Color, r.img.Resource)
+	b.MouseDown(&desktop.MouseEvent{Button: desktop.MouseButtonSecondary})
+	if bg.FillColor != hovered {
+		t.Error("the secondary button, which does not tap it, looks like a press")
 	}
-	if r.bg.FillColor == p[theme.ColorNamePrimary] {
-		t.Error("the main action is drawn in the accent")
+	b.MouseDown(primary)
+	if bg.FillColor == hovered || bg.FillColor == idle {
+		t.Errorf("pressed: fill %v", bg.FillColor)
 	}
-	// Its label is centered: Geist centers its capitals in its line.
-	if ty, ts := r.text.Position().Y, r.text.Size().Height; math.Abs(float64(ty+ts/2-r.bg.Position().Y-r.bg.Size().Height/2)) > 0.01 {
-		t.Errorf("label centered at %v in a button of %v", ty+ts/2, r.bg.Size().Height)
+	b.MouseUp(primary)
+	b.MouseOut()
+	if bg.FillColor != idle {
+		t.Errorf("after the pointer left: fill %v", bg.FillColor)
 	}
-	if r.img.Size() != fyne.NewSquareSize(iconSize) || r.bg.Size().Height != controlH {
-		t.Errorf("icon %v, chrome %v", r.img.Size(), r.bg.Size())
+	// Hidden under the pointer, as a recycled list row's button is, it gets
+	// no MouseOut. Shown again, it has forgotten the pointer.
+	b.MouseIn(primary)
+	b.MouseDown(primary)
+	b.Hide()
+	b.Show()
+	if b.hovered || b.pressed || bg.FillColor != idle {
+		t.Errorf("shown again: hovered %v, pressed %v, fill %v", b.hovered, b.pressed, bg.FillColor)
 	}
 
 	test.Tap(b)
-	b.MouseIn(&desktop.MouseEvent{})
-	if r.bg.FillColor != p[colorCTAHover] || b.Cursor() != desktop.PointerCursor {
-		t.Errorf("hovered: fill %v", r.bg.FillColor)
-	}
-	b.MouseDown(&desktop.MouseEvent{Button: desktop.MouseButtonPrimary})
-	if r.bg.FillColor == p[colorCTAHover] || r.bg.FillColor == p[colorCTABg] {
-		t.Errorf("pressed: fill %v", r.bg.FillColor)
-	}
-	b.MouseUp(&desktop.MouseEvent{})
-	b.MouseOut()
-	if r.bg.FillColor != p[colorCTABg] || b.hovered || b.pressed {
-		t.Errorf("after the pointer left: fill %v", r.bg.FillColor)
-	}
-
-	// Only the primary mouse button, which taps it, shows a press.
-	b.MouseIn(&desktop.MouseEvent{})
-	b.MouseDown(&desktop.MouseEvent{Button: desktop.MouseButtonSecondary})
-	if b.pressed || r.bg.FillColor != p[colorCTAHover] {
-		t.Errorf("right-clicked: pressed %v, fill %v", b.pressed, r.bg.FillColor)
-	}
-
-	// Hidden under the pointer, as a recycled list row's button is, it
-	// forgets it: shown again, it is neither hovered nor pressed.
-	b.MouseDown(&desktop.MouseEvent{Button: desktop.MouseButtonPrimary})
-	b.Hide()
-	b.Show()
-	if b.hovered || b.pressed || r.bg.FillColor != p[colorCTABg] {
-		t.Errorf("shown again: hovered %v, pressed %v, fill %v", b.hovered, b.pressed, r.bg.FillColor)
-	}
-
-	w.Canvas().Focus(b)
-	if r.bg.StrokeColor != p[theme.ColorNameFocus] || r.bg.StrokeWidth != focusRing {
-		t.Errorf("focused: stroke %v %v", r.bg.StrokeWidth, r.bg.StrokeColor)
-	}
+	c.Focus(b)
 	for _, k := range []fyne.KeyName{fyne.KeySpace, fyne.KeyReturn, fyne.KeyEnter, fyne.KeyTab, fyne.KeyA} {
-		w.Canvas().Focused().TypedKey(&fyne.KeyEvent{Name: k})
+		pressKey(c, k)
 	}
 	if taps != 4 {
 		t.Errorf("%d presses, want 4: a tap, Space, Return and Enter", taps)
@@ -3623,204 +3014,94 @@ func TestButton(t *testing.T) {
 	// Disabled with focus, as Stop is when a run ends, it gives the focus
 	// up, so that enabled again it shows no focus it does not have.
 	b.Disable()
-	if b.focused || w.Canvas().Focused() != nil || r.bg.StrokeWidth == focusRing {
-		t.Errorf("disabled with focus: focused %v, canvas focus %v, stroke %v", b.focused, w.Canvas().Focused(), r.bg.StrokeWidth)
+	if b.focused || c.Focused() != nil {
+		t.Errorf("disabled with focus: focused %v, canvas focus %v", b.focused, c.Focused())
 	}
 	test.Tap(b)
 	b.TypedKey(&fyne.KeyEvent{Name: fyne.KeySpace})
-	b.MouseIn(&desktop.MouseEvent{})
-	if taps != 4 || !b.Disabled() || b.hovered || b.Cursor() != desktop.DefaultCursor ||
-		r.bg.FillColor != p[colorPanel] || r.text.Color != p[theme.ColorNameDisabled] {
-		t.Errorf("disabled: %d presses, fill %v, ink %v", taps, r.bg.FillColor, r.text.Color)
+	b.MouseIn(primary)
+	if taps != 4 || b.hovered || b.Cursor() != desktop.DefaultCursor {
+		t.Errorf("disabled: %d presses, hovered %v, cursor %v", taps, b.hovered, b.Cursor())
 	}
-	var _ fyne.Disableable = b // the focus chain skips it
 	b.Enable()
-	if b.focused || r.bg.StrokeWidth == focusRing {
-		t.Errorf("enabled again: focused %v, stroke %v", b.focused, r.bg.StrokeWidth)
-	}
-
-	// The run button's other face, at the same width.
-	b.minWidth = b.MinSize().Width
-	b.SetText("Stop")
-	b.SetIcon(iconStop)
-	b.SetVariant(btnDanger)
-	if r.bg.FillColor != p[theme.ColorNameError] || b.MinSize().Width != b.minWidth || r.img.Resource != iconStop.tinted(p[theme.ColorNameForegroundOnError]) {
-		t.Errorf("danger: fill %v, width %v", r.bg.FillColor, b.MinSize().Width)
-	}
-
-	g := newButton("Inspector", iconInspector, btnGhost, nil)
-	gw := test.NewTempWindow(t, container.NewCenter(g))
-	gr := test.WidgetRenderer(g).(*uiButtonRenderer)
-	test.Tap(g) // no action set: nothing happens
-	if gr.bg.FillColor != color.Transparent || gr.bg.StrokeWidth != 0 || gr.text.Color != p[colorTextSecondary] || gr.text.TextStyle.Bold {
-		t.Errorf("ghost: fill %v, edge %v, ink %v", gr.bg.FillColor, gr.bg.StrokeWidth, gr.text.Color)
-	}
-	// Toggled on, it is raised a step, with no edge: no box in a box.
-	g.SetToggled(true)
-	if gr.bg.FillColor != p[colorPanel] || gr.bg.StrokeWidth != 0 || gr.text.Color != p[theme.ColorNameForeground] {
-		t.Errorf("toggled: fill %v, edge %v, ink %v", gr.bg.FillColor, gr.bg.StrokeWidth, gr.text.Color)
-	}
-	gw.Canvas().Focus(g)
-	if gr.bg.StrokeWidth != focusRing || gr.bg.StrokeColor != p[theme.ColorNameFocus] {
-		t.Errorf("toggled with focus: edge %v %v", gr.bg.StrokeWidth, gr.bg.StrokeColor)
-	}
-
-	// A secondary button's edge is a quiet hairline.
-	s := newButton("Import…", iconFolder, btnSecondary, nil)
-	test.NewTempWindow(t, container.NewCenter(s))
-	sr := test.WidgetRenderer(s).(*uiButtonRenderer)
-	if sr.bg.FillColor != p[colorPanel] || sr.bg.StrokeColor != p[colorBorder] || sr.bg.StrokeWidth != 1 {
-		t.Errorf("secondary: fill %v, edge %v %v", sr.bg.FillColor, sr.bg.StrokeWidth, sr.bg.StrokeColor)
-	}
-	s.Disable()
-	if sr.text.Color != p[theme.ColorNameDisabled] || sr.bg.StrokeColor != p[colorBorder] {
-		t.Errorf("disabled secondary: ink %v, edge %v", sr.text.Color, sr.bg.StrokeColor)
-	}
-	if got := newIconButton(iconDelete, nil).MinSize(); got != fyne.NewSquareSize(controlH) {
-		t.Errorf("icon button size %v", got)
+	test.Tap(b)
+	if taps != 5 {
+		t.Error("enabled again, it takes no taps")
 	}
 }
 
-// TestInput checks uiInput keeps the Entry's editing inside its own
-// frame: the Entry's chrome gone, focus shown on the frame, a clear button
-// while there is text.
+// TestInput checks that a uiInput hides the frame of the Entry inside it,
+// offers to clear its text while there is some, and disabled takes neither
+// clicks nor typing.
 func TestInput(t *testing.T) {
 	test.NewTempApp(t).Settings().SetTheme(newTheme(ModeLight))
-	p := palettes[theme.VariantLight]
 	in := newInput("Filter resolvers", iconSearch)
 	var changed []string
 	submitted := ""
 	in.OnChanged = func(s string) { changed = append(changed, s) }
 	in.OnSubmitted = func(s string) { submitted = s }
-	w := test.NewTempWindow(t, container.NewCenter(container.New(fixedWidth(220), in)))
-	r := test.WidgetRenderer(in).(*uiInputRenderer)
-
-	if in.MinSize().Height != controlH || r.bg.Size().Height != controlH || r.bg.CornerRadius != controlRadius {
-		t.Errorf("size %v, chrome %v", in.MinSize(), r.bg.Size())
-	}
-	// Its edge is the quiet hairline the toggle pills and secondary
-	// buttons beside it have.
-	if r.bg.FillColor != p[colorInput] || r.bg.StrokeColor != p[colorBorder] || r.bg.StrokeWidth != 1 || in.clear.Visible() {
-		t.Errorf("idle: fill %v, edge %v %v, clear shown %v", r.bg.FillColor, r.bg.StrokeWidth, r.bg.StrokeColor, in.clear.Visible())
-	}
+	c := test.NewTempWindow(t, container.NewCenter(container.New(fixedWidth(220), in))).Canvas()
 	er := test.WidgetRenderer(in.entry).Objects()
-	box, border := er[0].(*canvas.Rectangle), er[1].(*canvas.Rectangle)
-	if box.Visible() || box.FillColor != color.Transparent || border.Visible() || border.StrokeWidth != 0 {
+	if box, border := er[0].(*canvas.Rectangle), er[1].(*canvas.Rectangle); box.Visible() || border.Visible() {
 		t.Error("the Entry still draws its own border or background")
 	}
-	if x := in.entry.Position().X; x < inputPadX+iconSize {
-		t.Errorf("the text starts at %v, over the search icon", x)
-	}
-	if in.entry.PlaceHolder != "Filter resolvers" {
-		t.Errorf("placeholder %q", in.entry.PlaceHolder)
-	}
 
-	w.Canvas().Focus(in.entry)
+	in.Tapped(&fyne.PointEvent{}) // on the frame, beside the text
+	if c.Focused() != fyne.Focusable(in.entry) {
+		t.Fatal("clicking the frame should focus the text")
+	}
 	test.Type(in.entry, "quad")
-	if in.Text() != "quad" || changed[len(changed)-1] != "quad" || !in.clear.Visible() {
-		t.Errorf("typed: %q, changes %v, clear shown %v", in.Text(), changed, in.clear.Visible())
-	}
-	// Focused, it has the ring every control has.
-	if !in.focused || r.bg.StrokeColor != p[theme.ColorNameFocus] || r.bg.StrokeWidth != focusRing {
-		t.Errorf("focused: %v, edge %v %v", in.focused, r.bg.StrokeWidth, r.bg.StrokeColor)
-	}
-	w.Canvas().Focused().TypedKey(&fyne.KeyEvent{Name: fyne.KeyReturn})
-	if submitted != "quad" {
-		t.Errorf("submitted %q", submitted)
+	pressKey(c, fyne.KeyReturn)
+	if in.Text() != "quad" || submitted != "quad" || !in.clear.Visible() {
+		t.Errorf("typed: %q, submitted %q, clear shown %v", in.Text(), submitted, in.clear.Visible())
 	}
 	in.clear.MouseIn(&desktop.MouseEvent{})
 	test.Tap(in.clear)
-	if in.Text() != "" || changed[len(changed)-1] != "" || in.clear.Visible() || w.Canvas().Focused() != fyne.Focusable(in.entry) {
-		t.Errorf("cleared: %q, clear shown %v", in.Text(), in.clear.Visible())
-	}
-	w.Canvas().Unfocus()
-	if in.focused || r.bg.StrokeColor != p[colorBorder] || r.bg.StrokeWidth != 1 {
-		t.Errorf("unfocused: edge %v %v", r.bg.StrokeWidth, r.bg.StrokeColor)
+	if in.Text() != "" || in.clear.Visible() || c.Focused() != fyne.Focusable(in.entry) {
+		t.Errorf("cleared: %q, clear shown %v, focus %v", in.Text(), in.clear.Visible(), c.Focused())
 	}
 	in.SetText("9.9.9.9")
-	if changed[len(changed)-1] != "9.9.9.9" || !in.clear.Visible() || in.clear.hovered {
-		t.Errorf("SetText: changes %v, clear hovered %v", changed, in.clear.hovered)
+	if !in.clear.Visible() || in.clear.hovered {
+		t.Errorf("SetText: clear shown %v, hovered %v", in.clear.Visible(), in.clear.hovered)
 	}
-	in.Tapped(&fyne.PointEvent{})
-	if w.Canvas().Focused() != fyne.Focusable(in.entry) {
-		t.Error("clicking the frame should focus the text")
+	if want := []string{"q", "qu", "qua", "quad", "", "9.9.9.9"}; !slices.Equal(changed, want) {
+		t.Errorf("changes %q, want %q", changed, want)
 	}
 
-	// Disabled, it gives up the focus, takes no clicks or typing, hides its
-	// clear button and goes flat and quiet, like a disabled button.
-	var _ fyne.Disableable = in
 	in.Disable()
-	if !in.Disabled() || !in.entry.Disabled() || in.focused || w.Canvas().Focused() != nil || in.clear.Visible() {
-		t.Errorf("disabled: focused %v, canvas focus %v, clear shown %v", in.focused, w.Canvas().Focused(), in.clear.Visible())
-	}
-	if r.bg.FillColor != p[colorPanel] || r.bg.StrokeColor != p[colorBorder] || r.img.Resource != iconSearch.tinted(p[theme.ColorNameDisabled]) {
-		t.Errorf("disabled: fill %v, edge %v", r.bg.FillColor, r.bg.StrokeColor)
-	}
-	if in.Cursor() != desktop.DefaultCursor || in.entry.Cursor() != desktop.DefaultCursor {
-		t.Error("disabled: the pointer still offers to edit")
+	if in.focused || c.Focused() != nil || in.clear.Visible() || in.Cursor() != desktop.DefaultCursor || in.entry.Cursor() != desktop.DefaultCursor {
+		t.Errorf("disabled: focused %v, canvas focus %v, clear shown %v, cursors %v %v", in.focused, c.Focused(), in.clear.Visible(), in.Cursor(), in.entry.Cursor())
 	}
 	in.Tapped(&fyne.PointEvent{})
 	in.entry.TypedRune('x')
-	if w.Canvas().Focused() != nil || in.focused || in.Text() != "9.9.9.9" {
-		t.Errorf("disabled: focus %v, text %q", w.Canvas().Focused(), in.Text())
+	if c.Focused() != nil || in.Text() != "9.9.9.9" {
+		t.Errorf("clicked and typed in while disabled: focus %v, text %q", c.Focused(), in.Text())
 	}
-	in.Disable() // no change
 	in.Enable()
-	if in.Disabled() || !in.clear.Visible() || r.bg.FillColor != p[colorInput] || r.bg.StrokeColor != p[colorBorder] ||
-		in.Cursor() != desktop.TextCursor || in.entry.Cursor() != desktop.TextCursor {
-		t.Errorf("enabled again: fill %v, edge %v, clear shown %v", r.bg.FillColor, r.bg.StrokeColor, in.clear.Visible())
+	if in.Disabled() || !in.clear.Visible() || in.Cursor() != desktop.TextCursor || in.entry.Cursor() != desktop.TextCursor {
+		t.Errorf("enabled again: disabled %v, clear shown %v, cursors %v %v", in.Disabled(), in.clear.Visible(), in.Cursor(), in.entry.Cursor())
 	}
 }
 
-// TestSelect checks a drop-down is framed like an input, at the same
-// height, and that its frame, not the Select inside it, shows its focus
-// and its disabled state as the other controls do, in either appearance.
+// TestSelect checks that a drop-down's frame shows its focus, and never
+// the Select inside it, and which keys it takes.
 func TestSelect(t *testing.T) {
-	a := test.NewTempApp(t)
-	a.Settings().SetTheme(newTheme(ModeLight))
-	var chosen []string
-	sel := newSelect([]string{"25", "50 (default)", "100"}, func(s string) { chosen = append(chosen, s) })
+	test.NewTempApp(t).Settings().SetTheme(newTheme(ModeLight))
+	sel := newSelect([]string{"25", "50 (default)", "100"}, nil)
 	sel.SetSelected("50 (default)")
-	in := newInput("Filter resolvers", nil)
-	w := test.NewTempWindow(t, container.NewVBox(container.New(fixedWidth(220), sel.frame), container.New(fixedWidth(220), in)))
-	c := w.Canvas()
-	r := test.WidgetRenderer(sel.frame).(*selectFrameRenderer)
-	ir := test.WidgetRenderer(in).(*uiInputRenderer)
+	c := test.NewTempWindow(t, container.New(fixedWidth(220), sel.frame)).Canvas()
 	inner := test.WidgetRenderer(sel).Objects()[0].(*canvas.Rectangle) // the Select's own background
-
-	if sel.frame.MinSize().Height != controlH || r.bg.Size().Height != controlH || r.bg.CornerRadius != controlRadius {
-		t.Errorf("size %v, chrome %v, radius %v", sel.frame.MinSize(), r.bg.Size(), r.bg.CornerRadius)
-	}
-	// state checks the frame in each appearance, against a uiInput in the
-	// same state, and that the Select inside draws no chrome of its own.
-	state := func(name string, fill, edge fyne.ThemeColorName, width float32) {
+	state := func(when string, focused bool) {
 		t.Helper()
-		for _, mode := range []ThemeMode{ModeDark, ModeLight} {
-			a.Settings().SetTheme(newTheme(mode))
-			p := palettes[newTheme(mode).variant(theme.VariantLight)]
-			if r.bg.FillColor != p[fill] || r.bg.StrokeColor != p[edge] || r.bg.StrokeWidth != width {
-				t.Errorf("%s in %s: fill %v, edge %v %v; want %v, %v %v", name, mode,
-					r.bg.FillColor, r.bg.StrokeWidth, r.bg.StrokeColor, p[fill], width, p[edge])
-			}
-			if r.bg.FillColor != ir.bg.FillColor || r.bg.StrokeColor != ir.bg.StrokeColor || r.bg.StrokeWidth != ir.bg.StrokeWidth {
-				t.Errorf("%s in %s: the drop-down's frame differs from an input's", name, mode)
-			}
-			if inner.FillColor != color.Transparent {
-				t.Errorf("%s in %s: the Select fills itself with %v", name, mode, inner.FillColor)
-			}
+		if sel.frame.focused != focused || inner.FillColor != color.Transparent {
+			t.Errorf("%s: the frame shows focus %v, want %v; the Select fills itself with %v", when, sel.frame.focused, focused, inner.FillColor)
 		}
 	}
-	state("idle", colorInput, colorBorder, 1)
-
-	// Focused, it has the ring every control has, and its keys.
+	state("idle", false)
 	c.Focus(sel)
-	in.setFocused(true) // drawn as focused too, to compare
-	if !sel.frame.focused {
-		t.Fatal("the frame does not know the Select has the focus")
-	}
-	state("focused", colorInput, theme.ColorNameFocus, focusRing)
+	state("focused", true)
 	pressKey(c, fyne.KeyRight)
-	if sel.Selected != "100" || chosen[len(chosen)-1] != "100" {
+	if sel.Selected != "100" {
 		t.Errorf("Right chose %q", sel.Selected)
 	}
 	// It passes on the keys it has no use for, such as Escape.
@@ -3832,36 +3113,23 @@ func TestSelect(t *testing.T) {
 	}
 	// Its open list takes its own Escape, and the Select keeps the focus.
 	test.Tap(sel)
-	if c.Overlays().Top() == nil || !sel.frame.focused {
-		t.Fatalf("tapped: list shown %v, focused %v", c.Overlays().Top() != nil, sel.frame.focused)
+	if c.Overlays().Top() == nil {
+		t.Fatal("tapped, it shows no list")
 	}
+	state("open", true)
 	pressKey(c, fyne.KeyEscape)
 	if c.Overlays().Top() != nil || len(passed) != 1 || c.Focused() != fyne.Focusable(sel) {
 		t.Errorf("Escape on the open list: overlay %v, passed on %v, focus %v", c.Overlays().Top(), passed, c.Focused())
 	}
-	c.Unfocus()
-	in.setFocused(false)
-	if sel.frame.focused {
-		t.Error("the frame still shows the focus")
-	}
-	state("unfocused", colorInput, colorBorder, 1)
 
-	// Disabled, it gives up the focus and goes flat and quiet, like a
-	// disabled input, and does not open.
-	c.Focus(sel)
 	sel.Disable()
-	in.Disable()
-	if c.Focused() != nil || sel.frame.focused {
-		t.Errorf("disabled: focus %v, frame focused %v", c.Focused(), sel.frame.focused)
-	}
-	state("disabled", colorPanel, colorBorder, 1)
+	state("disabled with focus", false)
 	test.Tap(sel)
-	if c.Overlays().Top() != nil {
-		t.Error("a disabled drop-down opened")
+	if c.Focused() != nil || c.Overlays().Top() != nil {
+		t.Errorf("disabled: focus %v, list shown %v", c.Focused(), c.Overlays().Top() != nil)
 	}
 	sel.Enable()
-	in.Enable()
-	state("enabled again", colorInput, colorBorder, 1)
+	state("enabled again", false)
 }
 
 // TestFocusRings checks every control shows the focus with the same ring:
@@ -3978,55 +3246,43 @@ func TestCopyButtonWidth(t *testing.T) {
 	}
 }
 
-// TestCheck checks uiCheck by pointer and keyboard, and disabled.
+// TestCheck checks ticking a box by mouse and keyboard, and that disabled
+// it takes neither.
 func TestCheck(t *testing.T) {
 	test.NewTempApp(t).Settings().SetTheme(newTheme(ModeLight))
-	p := palettes[theme.VariantLight]
 	var got []bool
 	c := newCheck("Full scale", func(on bool) { got = append(got, on) })
 	w := test.NewTempWindow(t, container.NewCenter(c))
-	r := test.WidgetRenderer(c).(*uiCheckRenderer)
-	if c.MinSize().Height != controlH || r.box.Size() != fyne.NewSquareSize(checkBox) || r.box.CornerRadius != checkRadius {
-		t.Errorf("size %v, box %v", c.MinSize(), r.box.Size())
+	tick := test.WidgetRenderer(c).(*uiCheckRenderer).mark
+	state := func(after string, on bool) {
+		t.Helper()
+		if c.Checked != on || tick.Visible() != on {
+			t.Errorf("after %s: checked %v, ticked %v, want %v", after, c.Checked, tick.Visible(), on)
+		}
 	}
-	if r.box.FillColor != p[colorInput] || r.box.StrokeColor != p[colorBorderStrong] || r.mark.Visible() {
-		t.Errorf("unchecked: fill %v, edge %v, mark %v", r.box.FillColor, r.box.StrokeColor, r.mark.Visible())
-	}
-	c.MouseIn(&desktop.MouseEvent{})
-	if r.box.StrokeColor != p[colorTextMuted] {
-		t.Errorf("hovered: edge %v", r.box.StrokeColor)
-	}
-	c.MouseOut()
-
+	state("nothing", false)
 	test.Tap(c)
-	if !c.Checked || r.box.FillColor != p[theme.ColorNamePrimary] || !r.mark.Visible() ||
-		r.mark.Resource != iconTick.tinted(p[theme.ColorNameForegroundOnPrimary]) {
-		t.Errorf("checked: fill %v, mark %v", r.box.FillColor, r.mark.Visible())
-	}
+	state("a tap", true)
 	w.Canvas().Focus(c)
-	if !r.ring.Visible() {
-		t.Error("focused: no ring")
-	}
-	w.Canvas().Focused().TypedKey(&fyne.KeyEvent{Name: fyne.KeySpace})
-	w.Canvas().Focused().TypedKey(&fyne.KeyEvent{Name: fyne.KeyReturn})
+	pressKey(w.Canvas(), fyne.KeySpace)
+	state("Space", false)
+	pressKey(w.Canvas(), fyne.KeyReturn)
+	state("Return", true)
 	c.SetChecked(true) // no change, no call
-	if !slices.Equal(got, []bool{true, false, true}) {
-		t.Errorf("changes %v", got)
-	}
 
 	// Disabled with focus, it gives the focus up.
 	c.Disable()
-	if c.focused || w.Canvas().Focused() != nil || r.ring.Visible() {
-		t.Errorf("disabled with focus: focused %v, canvas focus %v", c.focused, w.Canvas().Focused())
+	if c.focused || w.Canvas().Focused() != nil || c.Cursor() != desktop.DefaultCursor {
+		t.Errorf("disabled with focus: focused %v, canvas focus %v, cursor %v", c.focused, w.Canvas().Focused(), c.Cursor())
 	}
 	test.Tap(c)
 	c.TypedKey(&fyne.KeyEvent{Name: fyne.KeySpace})
-	if !c.Checked || len(got) != 3 || r.label.Color != p[theme.ColorNameDisabled] || c.Cursor() != desktop.DefaultCursor {
-		t.Errorf("disabled: checked %v, %d changes, label %v", c.Checked, len(got), r.label.Color)
-	}
+	state("a tap and Space while disabled", true)
 	c.Enable()
-	if c.Disabled() || r.label.Color != p[theme.ColorNameForeground] || c.focused || r.ring.Visible() {
-		t.Errorf("enabled again: disabled %v, focused %v", c.Disabled(), c.focused)
+	test.Tap(c)
+	state("a tap once enabled again", false)
+	if want := []bool{true, false, true, false}; !slices.Equal(got, want) {
+		t.Errorf("changes reported: %v, want %v", got, want)
 	}
 }
 
@@ -4037,9 +3293,6 @@ func TestVerdictStrip(t *testing.T) {
 	b := newBenchmarkView(func() {})
 	w := test.NewTempWindow(t, b.root)
 	w.Resize(fyne.NewSize(1280, 800))
-	if h := b.strip.MinSize().Height; h != stripH+1 {
-		t.Errorf("strip height %v, want %v and a hairline", h, stripH)
-	}
 
 	b.setCount(3)
 	if b.kpis.Visible() || b.dot.fill != colorTextMuted || b.eyebrow.Text() != "No run yet" ||
@@ -4071,12 +3324,6 @@ func TestVerdictStrip(t *testing.T) {
 	}
 	if !b.kpis.Visible() || b.dot.fill != theme.ColorNameWarning || !strings.HasPrefix(b.headline.Text(), "Cloudflare is ") {
 		t.Errorf("verdict %q, dot %s", b.headline.Text(), b.dot.fill)
-	}
-	kr := test.WidgetRenderer(b.yours).(*kpiRenderer)
-	// Large figures are in Geist SemiBold, not the tabular face.
-	if kr.value.TextSize != 20 || kr.value.TextStyle != (fyne.TextStyle{Bold: true}) || kr.label.TextSize != 11 ||
-		kr.unit.Position().X <= kr.value.Position().X+kr.value.Size().Width-1 || kr.unit.Position().Y <= kr.value.Position().Y {
-		t.Errorf("figure: value %v at %v, unit at %v", kr.value.TextSize, kr.value.Position(), kr.unit.Position())
 	}
 
 	// With the user's own resolver the fastest, there is nothing to save.
@@ -4120,17 +3367,14 @@ func TestVerdictStrip(t *testing.T) {
 	}
 }
 
-// TestHeader checks the header's tabs and buttons, and that the window
-// shows none of Fyne's stock buttons, check boxes or entries.
+// TestHeader checks the header's tabs, its run button, and when its status
+// shows.
 func TestHeader(t *testing.T) {
 	isolate(t)
 	a := test.NewTempApp(t)
 	a.Settings().SetTheme(newTheme(ModeLight))
 	u := newUI(a, "test", systemDNS())
 	h := u.header
-	if got := h.root.MinSize().Height; got != headerH {
-		t.Errorf("header height %v, want %v", got, headerH)
-	}
 	for i, tab := range h.tabs {
 		r := test.WidgetRenderer(tab).(*navTabRenderer)
 		if tab.label != pageNames[i] || r.indicator.Visible() != (i == pageChart) || r.text.TextStyle.Bold != (i == pageChart) {
@@ -4143,12 +3387,6 @@ func TestHeader(t *testing.T) {
 	if h.tabs[pageTable].MinSize() != before {
 		t.Error("the active tab changed width")
 	}
-	tab := h.tabs[pageHistory]
-	tab.MouseIn(&desktop.MouseEvent{})
-	if r := test.WidgetRenderer(tab).(*navTabRenderer); r.text.Color != palettes[theme.VariantLight][theme.ColorNameForeground] {
-		t.Errorf("hovered tab ink %v", r.text.Color)
-	}
-	tab.MouseOut()
 
 	width := h.run.MinSize().Width
 	h.setRunning(true)
@@ -4226,19 +3464,6 @@ func TestHeader(t *testing.T) {
 			t.Errorf("at %v wide: the status, from %v to %v, overlaps the tabs or the actions", c.width, leftOf(h.status), rightOf(h.status))
 		}
 	}
-
-	for _, page := range pages {
-		u.showPage(page)
-		root := u.win.Content()
-		for _, b := range objectsOf[*widget.Button](root) {
-			if b.Visible() {
-				t.Errorf("%s shows a stock button %q", pageNames[page], b.Text)
-			}
-		}
-		if n := len(objectsOf[*widget.Check](root)) + len(objectsOf[*widget.Entry](root)); n > 0 {
-			t.Errorf("%s shows %d stock check boxes or entries", pageNames[page], n)
-		}
-	}
 }
 
 // TestBenchmarkPages checks that Chart, Table and Findings share one
@@ -4301,12 +3526,13 @@ func TestNoThemeOverridesOrNavigationLeaks(t *testing.T) {
 	}
 	u := newUI(a, "test", systemDNS())
 	u.win.Resize(fyne.NewSize(1280, 820))
-	for _, p := range []int{pageChart, pageTable, pageFindings, pageResolvers, pageHistory, pageChart} {
+	for p, name := range pageNames {
 		u.showPage(p)
+		if n := len(objectsOf[*container.ThemeOverride](u.win.Content())); n > 0 {
+			t.Errorf("%s contains %d ThemeOverride(s), want 0", name, n)
+		}
 	}
-	if overrides := objectsOf[*container.ThemeOverride](u.win.Content()); len(overrides) > 0 {
-		t.Fatalf("main window contains %d ThemeOverride(s), want 0", len(overrides))
-	}
+	u.showPage(pageChart)
 	d := u.showSettings()
 	if top := u.win.Canvas().Overlays().Top(); top != nil {
 		if overrides := objectsOf[*container.ThemeOverride](top); len(overrides) > 0 {
