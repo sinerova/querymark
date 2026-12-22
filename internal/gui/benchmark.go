@@ -577,7 +577,7 @@ func (e *emptyState) set(v *view) {
 	e.run.Show()
 	if v != nil {
 		e.title.SetText("No resolver could be measured")
-		e.body.SetText("None of the resolvers answered. Check the Internet connection, or the Table for each resolver's error, then run the benchmark again.")
+		e.body.SetText("None of the resolvers gave a usable answer. Check the Internet connection, or the Table for what went wrong with each, then run the benchmark again.")
 		return
 	}
 	e.title.SetText("Find the fastest DNS for this computer")

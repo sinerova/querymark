@@ -66,7 +66,10 @@ func CSV(w io.Writer, res *bench.Result) error {
 				optNum(t.P95, t.N > 0), optNum(t.P99, t.N > 0), optNum(t.Max, t.N > 0),
 				optNum(t.StdDev, t.N > 1), optNum(t.CI95, t.N > 1))
 		}
-		redirectTo := ""
+		bad, com, www, redirectTo := "", "", "", ""
+		if st.Redirects.Tested {
+			bad, com, www = boolean(st.Redirects.BadDomains), boolean(st.Redirects.DotCom), boolean(st.Redirects.WWW)
+		}
 		if st.Redirects.To.IsValid() {
 			redirectTo = st.Redirects.To.String()
 		}
@@ -84,7 +87,7 @@ func CSV(w io.Writer, res *bench.Result) error {
 		}
 		row = append(row,
 			strconv.Itoa(r.Conn.Connects), optNum(r.Conn.Handshake.Mean, r.Conn.Handshake.N > 0), r.Conn.TLSVersion, r.Conn.ALPN,
-			boolean(st.Redirects.BadDomains), boolean(st.Redirects.DotCom), boolean(st.Redirects.WWW), redirectTo,
+			bad, com, www, redirectTo,
 			rebindBlocked, rebindTested, rejects, ad)
 		if err := cw.Write(row); err != nil {
 			return err

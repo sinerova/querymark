@@ -176,7 +176,7 @@ Codes 0 to 8 match GRC's DNS Benchmark, so existing scripts keep working.
 | 1 | a list or domain file does not exist |
 | 2 | a list file holds no resolvers |
 | 4 | no resolvers to test |
-| 5 | no resolver answered (no Internet connection?) |
+| 5 | no resolver gave a usable answer (no Internet connection?) |
 | 6 | connectivity was lost during the run |
 | 7 | the output file could not be created |
 | 8 | the output could not be written |
