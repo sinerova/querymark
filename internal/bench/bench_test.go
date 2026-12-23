@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -446,8 +447,8 @@ func TestRebindName(t *testing.T) {
 }
 
 // checkRebindingOn runs the rebinding check against a resolver serving h,
-// with the query timeout given, and times it.
-func checkRebindingOn(t *testing.T, h func([]byte) []byte, timeout time.Duration) (Rebinding, time.Duration) {
+// with the query timeout given.
+func checkRebindingOn(t *testing.T, h func([]byte) []byte, timeout time.Duration) Rebinding {
 	t.Helper()
 	cfg := testConfig(plain(dnstest.UDP(t, h), "r"))
 	cfg.Timeout = timeout
@@ -458,22 +459,36 @@ func checkRebindingOn(t *testing.T, h func([]byte) []byte, timeout time.Duration
 	}
 	defer tr.Close()
 	b.transports[0] = tr
-	start := time.Now()
-	r := b.checkRebinding(context.Background(), 0)
-	return r, time.Since(start)
+	return b.checkRebinding(context.Background(), 0)
 }
 
 // TestRebindingTakesOneRoundTrip checks that the control lookup goes out
-// together with the others rather than before them.
+// together with the others rather than before them: the resolver answers
+// none until it has them all.
 func TestRebindingTakesOneRoundTrip(t *testing.T) {
-	const latency = 300 * time.Millisecond
-	fake := &dnstest.Resolver{Latency: latency}
-	r, elapsed := checkRebindingOn(t, fake.Handle, time.Second)
+	fake := &dnstest.Resolver{}
+	var mu sync.Mutex
+	asked := make(map[string]bool) // by name: a lost lookup is sent again
+	all := make(chan struct{})
+	r := checkRebindingOn(t, func(q []byte) []byte {
+		name, _, _ := dnswire.QuestionName(q)
+		mu.Lock()
+		if !asked[name] {
+			asked[name] = true
+			if len(asked) == 1+len(rebindTargets) {
+				close(all)
+			}
+		}
+		mu.Unlock()
+		select {
+		case <-all:
+			return fake.Handle(q)
+		case <-t.Context().Done():
+			return nil
+		}
+	}, time.Second)
 	if r.Unknown || len(r.Results) != len(rebindTargets) || r.Blocked() != 0 {
 		t.Errorf("rebinding = %+v, want every address returned", r)
-	}
-	if elapsed >= 2*latency {
-		t.Errorf("took %v; want one round trip of %v, not two", elapsed, latency)
 	}
 }
 
@@ -482,8 +497,11 @@ func TestRebindingTakesOneRoundTrip(t *testing.T) {
 // lookups of the other names stop rather than wait out their deadline.
 func TestRebindingControlFails(t *testing.T) {
 	control := rebindName(rebindControl, dnstest.RebindZone) + "."
-	timeout := time.Second // the other lookups would take twice this
-	r, elapsed := checkRebindingOn(t, func(q []byte) []byte {
+	// The other lookups would take two of these. The control's takes one if
+	// its first packet is lost.
+	timeout := time.Second
+	start := time.Now()
+	r := checkRebindingOn(t, func(q []byte) []byte {
 		// Refuse the control name; never answer the others.
 		if name, _, _ := dnswire.QuestionName(q); name != control {
 			return nil
@@ -494,7 +512,7 @@ func TestRebindingControlFails(t *testing.T) {
 	if !r.Tested || !r.Unknown || r.Results != nil {
 		t.Errorf("rebinding = %+v, want tested but unknown", r)
 	}
-	if elapsed >= timeout {
+	if elapsed := time.Since(start); elapsed >= timeout*3/2 {
 		t.Errorf("took %v; the other lookups should stop when the control fails", elapsed)
 	}
 }

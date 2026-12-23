@@ -81,7 +81,7 @@ var columns = []column{
 	timingCol(".com ms", bench.DotCom),
 	statCol("Median", 66, func(r *resolverRow) (float64, int) { return r.res.Cached.Median, r.res.Cached.N }),
 	statCol("p95", 58, func(r *resolverRow) (float64, int) { return r.res.Cached.P95, r.res.Cached.N }),
-	{title: "Answered", width: 78, numeric: true,
+	{title: "Answered", width: 82, numeric: true,
 		text: func(r *resolverRow) string {
 			if r.rank == 0 {
 				return "—"

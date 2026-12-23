@@ -36,8 +36,8 @@ func requestFocus(o fyne.Focusable) {
 	}
 }
 
-// unfocus takes the focus from o, if it has it, as when o is disabled, so
-// that keys stop going to a control that shows no focus.
+// unfocus takes the focus from o, if it has it, as when o is disabled or
+// hidden, so that keys stop going to a control that shows no focus.
 func unfocus(o fyne.Focusable) {
 	if c := fyne.CurrentApp().Driver().CanvasForObject(o.(fyne.CanvasObject)); c != nil && c.Focused() == o {
 		c.Unfocus()
@@ -460,7 +460,8 @@ func (r *uiButtonRenderer) Refresh() {
 // duplicate Fyne's font caches).
 type inputEntry struct {
 	widget.Entry
-	onFocus func(bool)
+	onFocus    func(bool)
+	onShortcut func(fyne.Shortcut)
 }
 
 func (e *inputEntry) CreateRenderer() fyne.WidgetRenderer {
@@ -522,6 +523,14 @@ func (e *inputEntry) TypedKey(k *fyne.KeyEvent) {
 	e.Entry.TypedKey(k)
 }
 
+// TypedShortcut runs the text's own shortcuts, such as copying, and passes
+// every one on: Fyne gives them to the control with the focus alone, if it
+// takes any, and the window has some that text has no use for.
+func (e *inputEntry) TypedShortcut(s fyne.Shortcut) {
+	e.Entry.TypedShortcut(s)
+	e.onShortcut(s)
+}
+
 func (e *inputEntry) Cursor() desktop.Cursor {
 	if e.Disabled() {
 		return desktop.DefaultCursor
@@ -549,6 +558,7 @@ type uiInput struct {
 
 	OnChanged   func(string)
 	OnSubmitted func(string)
+	OnShortcut  func(fyne.Shortcut) // gets every shortcut typed in the text
 }
 
 var (
@@ -573,6 +583,11 @@ func newInput(placeholder string, ic *icon) *uiInput {
 	e.OnSubmitted = func(s string) {
 		if in.OnSubmitted != nil {
 			in.OnSubmitted(s)
+		}
+	}
+	e.onShortcut = func(s fyne.Shortcut) {
+		if in.OnShortcut != nil {
+			in.OnShortcut(s)
 		}
 	}
 	in.entry = e

@@ -134,7 +134,7 @@ func (f *findingsView) fasterTable(v *view, faster []analysis.Comparison) fyne.C
 			return t
 		}
 		table.Add(padded(3, 3, 0, 0, container.New(cols,
-			newThemedText(row.title, theme.ColorNameForeground, theme.SizeNameText, fyne.TextStyle{}).truncating(),
+			newThemedText(row.res.Resolver.String(), theme.ColorNameForeground, theme.SizeNameText, fyne.TextStyle{}).truncating(),
 			newThemedText(row.res.Resolver.Protocol.Label(), colorTextSecondary, theme.SizeNameText, fyne.TextStyle{}),
 			num(msText(row.res.Cached.Mean), theme.ColorNameForeground),
 			num(msText(c.Saving), toneGood.ink()),
