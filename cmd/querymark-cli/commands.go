@@ -15,14 +15,17 @@ import (
 	"github.com/sinerova/querymark/internal/sysdns"
 )
 
-// parseFlags parses a subcommand's flags, mapping -h to errHelp and other
-// problems to a usage error.
-func parseFlags(fs *flag.FlagSet, args []string) error {
+// parseFlags parses a subcommand's flags, which at most maxArgs arguments
+// may follow. It maps -h to errHelp and other problems to a usage error.
+func parseFlags(fs *flag.FlagSet, args []string, maxArgs int) error {
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return errHelp
 		}
 		return exitf(exitUsage, "%v", err)
+	}
+	if fs.NArg() > maxArgs {
+		return exitf(exitUsage, "unexpected argument %q", fs.Arg(maxArgs))
 	}
 	return nil
 }
@@ -36,7 +39,7 @@ func cmdList(args []string, stdout, stderr io.Writer) error {
 		fmt.Fprintf(stderr, "Usage: querymark-cli list [flags]\n\nShows the resolvers \"run\" would test with the same flags.\n\nFlags:\n")
 		fs.PrintDefaults()
 	}
-	if err := parseFlags(fs, args); err != nil {
+	if err := parseFlags(fs, args, 0); err != nil {
 		return err
 	}
 	list, err := sel.resolvers(stderr)
@@ -70,7 +73,7 @@ func cmdList(args []string, stdout, stderr io.Writer) error {
 func cmdSysDNS(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("sysdns", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	if err := parseFlags(fs, args); err != nil {
+	if err := parseFlags(fs, args, 0); err != nil {
 		return err
 	}
 	addrs, err := sysdns.Servers()
@@ -89,7 +92,7 @@ func cmdSysDNS(args []string, stdout, stderr io.Writer) error {
 func cmdHistory(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("history", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	if err := parseFlags(fs, args); err != nil {
+	if err := parseFlags(fs, args, 0); err != nil {
 		return err
 	}
 	dir, err := history.Dir()
@@ -132,18 +135,15 @@ Flags:
 `)
 		fs.PrintDefaults()
 	}
-	if err := parseFlags(fs, args); err != nil {
+	if err := parseFlags(fs, args, 2); err != nil {
 		return err
 	}
 	refA, refB := "latest~1", "latest"
 	switch fs.NArg() {
-	case 0:
 	case 1:
 		refA = fs.Arg(0)
 	case 2:
 		refA, refB = fs.Arg(0), fs.Arg(1)
-	default:
-		return exitf(exitUsage, "too many arguments")
 	}
 	if *format != "table" && *format != "json" {
 		return exitf(exitUsage, "unknown format %q", *format)

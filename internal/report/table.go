@@ -40,20 +40,9 @@ func Table(w io.Writer, doc *Document) error {
 		fmt.Fprintln(ew, "No resolver could be measured.")
 	}
 
-	var unusable []int
-	for i := range res.Results {
-		if !res.Results[i].Measured() {
-			unusable = append(unusable, i)
-		}
-	}
-	if len(unusable) > 0 {
-		fmt.Fprintln(ew, "\nNot measured:")
-		tw := tabwriter.NewWriter(ew, 0, 0, 2, ' ', 0)
-		for _, i := range unusable {
-			r := &res.Results[i]
-			fmt.Fprintf(tw, "  %s\t%s\n", trim(displayName(r), 60), r.Status.Describe())
-		}
-		if err := tw.Flush(); err != nil {
+	if len(an.Ranking) < len(res.Results) {
+		fmt.Fprintln(ew)
+		if err := Unmeasured(ew, res); err != nil {
 			return err
 		}
 	}
@@ -68,6 +57,18 @@ func Table(w io.Writer, doc *Document) error {
 		}
 	}
 	return ew.err
+}
+
+// Unmeasured lists the resolvers that could not be measured, and why.
+func Unmeasured(w io.Writer, res *bench.Result) error {
+	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(tw, "Not measured:")
+	for i := range res.Results {
+		if r := &res.Results[i]; !r.Measured() {
+			fmt.Fprintf(tw, "  %s\t%s\n", trim(displayName(r), 60), r.Status.Describe())
+		}
+	}
+	return tw.Flush()
 }
 
 func displayName(r *bench.ResolverResult) string {

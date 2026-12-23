@@ -451,8 +451,8 @@ func (u *ui) finishRun(doc *report.Document, path string, err, saveErr error) {
 	case err == nil, errors.Is(err, context.Canceled):
 		// The verdict strip says how it went, partial or not.
 	case errors.Is(err, bench.ErrNoConnectivity):
-		dialog.ShowInformation("No resolver answered",
-			"None of the resolvers answered. Check the Internet connection, and whether a firewall or VPN blocks DNS traffic, then try again.", u.win)
+		dialog.ShowInformation("No resolver could be used",
+			"None of the resolvers gave a usable answer. Check the Internet connection, and whether a firewall or VPN blocks DNS traffic, then try again. The Table says what went wrong with each.", u.win)
 	case errors.Is(err, bench.ErrConnectivityLost):
 		dialog.ShowInformation("Connection lost",
 			"Every resolver stopped answering partway through, so the Internet connection probably dropped. The results so far are shown but were not saved.", u.win)

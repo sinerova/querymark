@@ -12,14 +12,15 @@ import (
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/app"
 
+	"github.com/sinerova/querymark/internal/buildinfo"
 	"github.com/sinerova/querymark/internal/gui"
 )
 
 // appID identifies the app to the OS and names its preferences store.
 const appID = "io.github.sinerova.querymark"
 
-// version is set at build time with -ldflags "-X main.version=v1.2.3".
-var version = "dev"
+// version is set by release builds with -ldflags "-X main.version=v1.2.3".
+var version string
 
 //go:generate go run ../../internal/winres -windows-only
 
@@ -44,19 +45,5 @@ func main() {
 
 	a := app.NewWithID(appID)
 	a.SetIcon(fyne.NewStaticResource("Icon.png", icon))
-	gui.Run(a, versionString(), gui.Options{RunOnStart: *autorun})
-}
-
-func versionString() string {
-	if version != "dev" {
-		return version
-	}
-	if info, ok := debug.ReadBuildInfo(); ok {
-		for _, s := range info.Settings {
-			if s.Key == "vcs.revision" && len(s.Value) >= 7 {
-				return "dev-" + s.Value[:7]
-			}
-		}
-	}
-	return version
+	gui.Run(a, buildinfo.Version(version), gui.Options{RunOnStart: *autorun})
 }

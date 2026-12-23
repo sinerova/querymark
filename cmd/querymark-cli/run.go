@@ -9,11 +9,13 @@ import (
 	"io/fs"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/sinerova/querymark/data"
 	"github.com/sinerova/querymark/internal/bench"
+	"github.com/sinerova/querymark/internal/buildinfo"
 	"github.com/sinerova/querymark/internal/history"
 	"github.com/sinerova/querymark/internal/report"
 )
@@ -39,14 +41,8 @@ func cmdRun(args []string, stdout, stderr io.Writer) error {
 		fmt.Fprintf(stderr, "Usage: querymark-cli run [flags]\n\nBenchmarks this system's resolvers and the built-in list.\n\nFlags:\n")
 		flags.PrintDefaults()
 	}
-	if err := flags.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return errHelp
-		}
-		return exitf(exitUsage, "%v", err)
-	}
-	if flags.NArg() > 0 {
-		return exitf(exitUsage, "unexpected argument %q", flags.Arg(0))
+	if err := parseFlags(flags, args, 0); err != nil {
+		return err
 	}
 	f, err := report.ParseFormat(*format)
 	if err != nil {
@@ -84,11 +80,12 @@ func cmdRun(args []string, stdout, stderr io.Writer) error {
 		}
 	}
 
-	// Open the output file before spending minutes on the benchmark.
+	// Open the output file before spending minutes on the benchmark, but
+	// leave what it holds alone until there is a report to replace it.
 	var w io.Writer = stdout
 	var outFile *os.File
 	if *out != "" {
-		outFile, err = os.Create(*out)
+		outFile, err = os.OpenFile(*out, os.O_WRONLY|os.O_CREATE, 0o666)
 		if err != nil {
 			return exitf(exitOutputCreate, "%v", err)
 		}
@@ -109,18 +106,22 @@ func cmdRun(args []string, stdout, stderr io.Writer) error {
 	prog.finish()
 	res, runErr := run.Wait()
 
-	doc := report.NewDocument(version, res)
+	doc := report.NewDocument(buildinfo.Version(version), res)
 	if runErr == nil && !*noSave {
-		if dir, err := history.Dir(); err == nil {
-			if path, err := history.Save(dir, doc); err == nil && !*quiet {
-				fmt.Fprintf(stderr, "Saved to history as %s\n", strings.TrimSuffix(filepathBase(path), ".json"))
-			} else if err != nil {
-				fmt.Fprintf(stderr, "warning: could not save the run: %v\n", err)
-			}
+		path, err := saveRun(doc)
+		if err != nil {
+			fmt.Fprintf(stderr, "warning: could not save the run: %v\n", err)
+		} else if !*quiet {
+			fmt.Fprintf(stderr, "Saved to history as %s\n", strings.TrimSuffix(filepath.Base(path), ".json"))
 		}
 	}
 	// Report even a partial run: what was measured is still useful.
 	if runErr == nil || len(doc.Analysis.Ranking) > 0 {
+		if outFile != nil {
+			if err := empty(outFile); err != nil {
+				return exitf(exitOutputWrite, "%v", err)
+			}
+		}
 		if err := report.Write(w, f, doc); err != nil {
 			return exitf(exitOutputWrite, "%v", err)
 		}
@@ -139,6 +140,8 @@ func cmdRun(args []string, stdout, stderr io.Writer) error {
 	case errors.Is(runErr, context.Canceled):
 		return exitf(exitInterrupted, "interrupted; results are partial")
 	case errors.Is(runErr, bench.ErrNoConnectivity):
+		report.Unmeasured(stderr, res) // there is nothing to report but why
+		fmt.Fprintln(stderr)
 		return exitf(exitNoConnectivity, "%v", runErr)
 	case errors.Is(runErr, bench.ErrConnectivityLost):
 		return exitf(exitConnectivityLost, "%v; results are partial", runErr)
@@ -146,11 +149,23 @@ func cmdRun(args []string, stdout, stderr io.Writer) error {
 	return runErr
 }
 
-func filepathBase(p string) string {
-	if i := strings.LastIndexAny(p, `/\`); i >= 0 {
-		return p[i+1:]
+// saveRun adds a run to the history, returning its path.
+func saveRun(doc *report.Document) (string, error) {
+	dir, err := history.Dir()
+	if err != nil {
+		return "", err
 	}
-	return p
+	return history.Save(dir, doc)
+}
+
+// empty discards what f holds, if it is a regular file: a pipe or a device
+// has nothing to discard.
+func empty(f *os.File) error {
+	fi, err := f.Stat()
+	if err != nil || !fi.Mode().IsRegular() {
+		return err
+	}
+	return f.Truncate(0)
 }
 
 func isTerminal(w io.Writer) bool {

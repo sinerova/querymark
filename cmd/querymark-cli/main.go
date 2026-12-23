@@ -13,11 +13,12 @@ import (
 	"io"
 	"os"
 	"runtime"
-	"runtime/debug"
+
+	"github.com/sinerova/querymark/internal/buildinfo"
 )
 
-// version is set at build time with -ldflags "-X main.version=v1.2.3".
-var version = "dev"
+// version is set by release builds with -ldflags "-X main.version=v1.2.3".
+var version string
 
 // Exit codes. 0 to 8 match GRC's DNS Benchmark so scripts written for it
 // keep working.
@@ -26,7 +27,7 @@ const (
 	exitFileNotFound     = 1 // a resolver list or domain file does not exist
 	exitEmptyFile        = 2 // a list file holds no resolvers
 	exitNoResolvers      = 4 // nothing left to test
-	exitNoConnectivity   = 5 // no resolver answered at the start
+	exitNoConnectivity   = 5 // no resolver gave a usable answer at the start
 	exitConnectivityLost = 6 // connectivity was lost during the run
 	exitOutputCreate     = 7 // the output file could not be created
 	exitOutputWrite      = 8 // the output could not be written
@@ -89,7 +90,8 @@ func runMain(args []string, stdout, stderr io.Writer) int {
 	case "compare":
 		err = cmdCompare(rest, stdout, stderr)
 	case "version", "-version", "--version":
-		fmt.Fprintln(stdout, versionString())
+		fmt.Fprintf(stdout, "querymark-cli %s (%s, %s/%s)\n",
+			buildinfo.Version(version), runtime.Version(), runtime.GOOS, runtime.GOARCH)
 	case "help", "-h", "-help", "--help":
 		fmt.Fprint(stdout, usage)
 	default:
@@ -108,16 +110,4 @@ func runMain(args []string, stdout, stderr io.Writer) int {
 		return ee.code
 	}
 	return exitFailure
-}
-
-func versionString() string {
-	v := version
-	if info, ok := debug.ReadBuildInfo(); ok && v == "dev" {
-		for _, s := range info.Settings {
-			if s.Key == "vcs.revision" && len(s.Value) >= 7 {
-				v += "+" + s.Value[:7]
-			}
-		}
-	}
-	return fmt.Sprintf("querymark-cli %s (%s, %s/%s)", v, runtime.Version(), runtime.GOOS, runtime.GOARCH)
 }

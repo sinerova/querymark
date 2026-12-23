@@ -79,7 +79,7 @@ type Config struct {
 // Errors that end a run early.
 var (
 	ErrNoResolvers      = errors.New("no resolvers to benchmark")
-	ErrNoConnectivity   = errors.New("no resolver answered: check the Internet connection")
+	ErrNoConnectivity   = errors.New("no resolver gave a usable answer: check the Internet connection")
 	ErrConnectivityLost = errors.New("lost Internet connectivity during the benchmark")
 )
 

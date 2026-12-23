@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -40,6 +41,11 @@ func TestExitCodes(t *testing.T) {
 		{[]string{"run", "-list", empty}, exitEmptyFile},
 		{[]string{"run", "-no-builtin", "-no-system"}, exitNoResolvers},
 		{[]string{"list", "-no-builtin", "-no-system", "-add", "quic://dns.adguard-dns.com"}, exitOK},
+		{[]string{"run", "extra"}, exitUsage},
+		{[]string{"list", "extra"}, exitUsage},
+		{[]string{"sysdns", "extra"}, exitUsage},
+		{[]string{"history", "extra"}, exitUsage},
+		{[]string{"compare", "a", "b", "extra"}, exitUsage},
 	}
 	for _, c := range cases {
 		if code, _, stderr := run(t, c.args...); code != c.code {
@@ -57,7 +63,11 @@ func TestRunOffline(t *testing.T) {
 	if err := os.WriteFile(domains, []byte("a.test\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	// The report replaces an older, longer one.
 	out := filepath.Join(t.TempDir(), "report.csv")
+	if err := os.WriteFile(out, bytes.Repeat([]byte("older,report\n"), 1000), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	slowAddr, fastAddr := dnstest.UDP(t, slow.Handle).String(), dnstest.UDP(t, fast.Handle).String()
 	code, stdout, stderr := run(t, "run",
 		"-no-builtin", "-no-system", "-no-save", "-quiet",
@@ -85,5 +95,42 @@ func TestRunOffline(t *testing.T) {
 	// The fast resolver is ranked first.
 	if rows[1][0] != "1" || rows[1][2] != fastAddr || rows[2][0] != "2" || rows[2][2] != slowAddr {
 		t.Errorf("rows = %v", rows[1:])
+	}
+}
+
+// TestNothingUsable checks a run that finds no resolver to measure says what
+// is wrong with each, and leaves an older report alone.
+func TestNothingUsable(t *testing.T) {
+	const older = "an older report\n"
+	out := filepath.Join(t.TempDir(), "report.txt")
+	if err := os.WriteFile(out, []byte(older), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	refuses := dnstest.UDP(t, (&dnstest.Resolver{Refuse: true}).Handle).String()
+	code, _, stderr := run(t, "run", "-no-builtin", "-no-system", "-no-save", "-quiet",
+		"-add", refuses, "-timeout", "300ms", "-out", out)
+	if code != exitNoConnectivity || !strings.Contains(stderr, refuses+"  DNS queries are being actively refused.") {
+		t.Errorf("exit %d, stderr:\n%s", code, stderr)
+	}
+	if b, err := os.ReadFile(out); err != nil || string(b) != older {
+		t.Errorf("the older report is now %q (%v)", b, err)
+	}
+}
+
+// TestHistoryUnavailable checks a run that cannot be saved still reports,
+// and says it was not saved.
+func TestHistoryUnavailable(t *testing.T) {
+	for _, k := range []string{"APPDATA", "HOME", "XDG_CONFIG_HOME"} {
+		t.Setenv(k, "")
+	}
+	works := &dnstest.Resolver{Known: map[string]netip.Addr{"a.test": netip.MustParseAddr("192.0.2.1")}}
+	domains := filepath.Join(t.TempDir(), "domains.txt")
+	if err := os.WriteFile(domains, []byte("a.test\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	code, stdout, stderr := run(t, "run", "-no-builtin", "-no-system", "-quiet",
+		"-add", dnstest.UDP(t, works.Handle).String(), "-domains", domains, "-rounds", "1", "-timeout", "300ms")
+	if code != exitOK || !strings.HasPrefix(stdout, "Querymark dev: ") || !strings.Contains(stderr, "warning: could not save the run") {
+		t.Errorf("exit %d\nstdout: %s\nstderr: %s", code, stdout, stderr)
 	}
 }

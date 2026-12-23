@@ -90,8 +90,11 @@ func TestCSV(t *testing.T) {
 	if rows[3][col["rank"]] != "" || rows[3][col["state"]] != "error" || rows[3][col["cached_mean"]] != "" || rows[3][col["rebinding_blocked"]] != "" {
 		t.Errorf("unmeasured row = %v", rows[3])
 	}
-	if rows[2][col["redirect_to"]] != "198.51.100.7" {
-		t.Errorf("redirect_to = %q", rows[2][col["redirect_to"]])
+	if r := rows[2]; r[col["redirects_bad"]] != "false" || r[col["redirects_com"]] != "true" || r[col["redirect_to"]] != "198.51.100.7" {
+		t.Errorf("redirecting row = %v", r)
+	}
+	if r := rows[3]; r[col["redirects_bad"]]+r[col["redirects_com"]]+r[col["redirects_www"]] != "" {
+		t.Errorf("redirection was never tested, but the row says %v", r)
 	}
 }
 
