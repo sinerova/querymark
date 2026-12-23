@@ -878,6 +878,11 @@ func TestRenderChartPNG(t *testing.T) {
 	}
 }
 
+// systemDNS stands in for the OS's resolvers: it finds rs.
+func systemDNS(rs ...resolver.Resolver) func() ([]resolver.Resolver, error) {
+	return func() ([]resolver.Resolver, error) { return rs, nil }
+}
+
 // isolate points the history at a temporary directory. Functions handed
 // to the UI goroutine and never run are dropped at the end of the test.
 func isolate(t testing.TB) {
@@ -914,7 +919,7 @@ func TestRunEndToEnd(t *testing.T) {
 	p.SetInt(prefInterval, 3)
 	p.SetInt(prefTimeout, 300)
 
-	u := newUI(a, "test", nil, nil)
+	u := newUI(a, "test", systemDNS())
 	if got := len(u.catalog.selected()); got != 2 {
 		t.Fatalf("%d resolvers selected, want 2", got)
 	}
@@ -986,6 +991,64 @@ func TestRunEndToEnd(t *testing.T) {
 	}
 }
 
+// TestSystemFollowsNetwork checks Your DNS follows the network, as when a
+// laptop moves or a VPN connects: the app finds it again when Resolvers is
+// opened and when a run starts.
+func TestSystemFollowsNetwork(t *testing.T) {
+	isolate(t)
+	a := test.NewTempApp(t)
+	p := a.Preferences()
+	var builtin []string
+	for _, r := range resolver.Builtin() {
+		builtin = append(builtin, r.Spec())
+	}
+	p.SetString(prefDisabled, strings.Join(builtin, "\n"))
+	p.SetBool(prefDNSSEC, false)
+	p.SetInt(prefRounds, 1)
+	p.SetInt(prefInterval, 1)
+	p.SetInt(prefTimeout, 100)
+
+	var sys []resolver.Resolver
+	err := errors.New("no network")
+	u := newUI(a, "test", func() ([]resolver.Resolver, error) { return sys, err })
+	warned := func() bool {
+		return slices.ContainsFunc(objectsOf[*themedText](u.resolvers.strip), func(o *themedText) bool {
+			return o.Text() == "no network"
+		})
+	}
+	u.showPage(pageResolvers)
+	if !warned() || len(u.catalog.selected()) != 0 {
+		t.Fatalf("offline: warned %v, %d selected", warned(), len(u.catalog.selected()))
+	}
+
+	home := resolver.Plain(netip.MustParseAddr("192.0.2.53"))
+	home.System = true
+	sys, err = []resolver.Resolver{home}, nil
+	u.showPage(pageChart)
+	u.showPage(pageResolvers)
+	if got := u.resolvers.entries[0]; warned() || got != home {
+		t.Errorf("online: warned %v, first in the list %+v", warned(), got)
+	}
+
+	addr := dnstest.UDP(t, new(dnstest.Resolver).Handle)
+	away := resolver.Resolver{Protocol: resolver.UDP4, IP: addr.Addr(), Port: addr.Port(), System: true}
+	sys = []resolver.Resolver{away}
+	done := make(chan struct{})
+	u.onFinish = func() { close(done) }
+	u.startRun()
+	select {
+	case <-done:
+	case <-time.After(30 * time.Second):
+		t.Fatal("run did not finish")
+	}
+	if rows := u.current.rows; len(rows) != 1 || rows[0].res.Resolver != away {
+		t.Errorf("on another network, the run tested %+v", rows[0].res.Resolver)
+	}
+	if got := u.resolvers.entries[0]; got != away {
+		t.Errorf("on another network, first in the list %+v", got)
+	}
+}
+
 func TestSettingsMigration(t *testing.T) {
 	for _, tt := range []struct {
 		name   string
@@ -1018,7 +1081,7 @@ func TestSettingsMigration(t *testing.T) {
 func TestCatalog(t *testing.T) {
 	a := test.NewTempApp(t)
 	sys := []resolver.Resolver{{Protocol: resolver.UDP4, IP: netip.MustParseAddr("1.1.1.1"), Port: 53, System: true}}
-	c := newCatalog(settings{a.Preferences()}, sys, nil)
+	c := newCatalog(settings{a.Preferences()}, systemDNS(sys...))
 	all := c.all()
 	if !all[0].System || all[0].Name == "" {
 		t.Errorf("system resolver should come first and take the built-in name: %+v", all[0])
@@ -1035,7 +1098,7 @@ func TestCatalog(t *testing.T) {
 	c.setEnabled("1.1.1.1", false)
 
 	// Everything persists.
-	c2 := newCatalog(settings{a.Preferences()}, sys, nil)
+	c2 := newCatalog(settings{a.Preferences()}, systemDNS(sys...))
 	if !c2.isCustom("quic://dns.example") || !c2.disabled["1.1.1.1"] || c2.protocols[resolver.DoQ] {
 		t.Errorf("catalog did not persist: custom %v, disabled %v, protocols %v", c2.custom, c2.disabled, c2.protocols)
 	}
@@ -1162,7 +1225,7 @@ func TestHistoryLabelsAndDelete(t *testing.T) {
 	p2 := saveDoc(base.Add(20 * time.Second)) // same minute
 	_ = saveDoc(base.Add(20 * time.Second))   // same second
 
-	u := newUI(a, "test", nil, nil)
+	u := newUI(a, "test", systemDNS())
 	if len(u.history.labels) != 3 {
 		t.Fatalf("got %d history labels, want 3", len(u.history.labels))
 	}
@@ -1228,7 +1291,7 @@ func TestHistoryFastest(t *testing.T) {
 		}
 		paths = append(paths, p)
 	}
-	u := newUI(a, "test", nil, nil)
+	u := newUI(a, "test", systemDNS())
 	h := u.history
 
 	// Delete the runs once listed, so the rows can be drawn only from the
@@ -1264,7 +1327,7 @@ func TestHistoryFastest(t *testing.T) {
 func TestHistoryChangedTint(t *testing.T) {
 	isolate(t)
 	a := test.NewTempApp(t)
-	u := newUI(a, "test", nil, nil)
+	u := newUI(a, "test", systemDNS())
 	h := u.history
 	r := test.WidgetRenderer(h.changed).(*kpiRenderer)
 	for _, mode := range []ThemeMode{ModeLight, ModeDark} {
@@ -1325,7 +1388,7 @@ func TestScreenshots(t *testing.T) {
 			a = iconApp{a, fyne.NewStaticResource("Icon.png", icon)}
 		}
 		a.Preferences().SetString(prefTheme, string(mode))
-		u := newUI(a, "1.2.0", sys, nil)
+		u := newUI(a, "1.2.0", systemDNS(sys...))
 		if raw := os.Getenv("QUERYMARK_SCREENSHOT_SCALE"); raw != "" {
 			if sc, err := strconv.ParseFloat(raw, 32); err == nil && sc > 0 {
 				if wc, ok := u.win.Canvas().(interface{ SetScale(float32) }); ok {
@@ -1473,7 +1536,7 @@ func TestThemeSwitchInPlace(t *testing.T) {
 	isolate(t)
 	a := test.NewTempApp(t)
 	a.Preferences().SetString(prefTheme, string(ModeLight))
-	u := newUI(a, "test", nil, nil)
+	u := newUI(a, "test", systemDNS())
 	u.win.Resize(fyne.NewSize(1280, 820))
 	u.showDoc(sampleDoc(), false)
 	b := u.bench
@@ -1603,7 +1666,7 @@ func TestInspectorLayout(t *testing.T) {
 	for _, mode := range []ThemeMode{ModeLight, ModeDark} {
 		a := test.NewTempApp(t)
 		a.Preferences().SetString(prefTheme, string(mode))
-		u := newUI(a, "test", nil, nil)
+		u := newUI(a, "test", systemDNS())
 		u.win.Resize(fyne.NewSize(1280, 820))
 		u.showDoc(richDoc(false), false)
 		u.bench.selectResolver("quic://dns.adguard-dns.com")
@@ -2093,7 +2156,7 @@ func TestBenchmarkView(t *testing.T) {
 func TestNavigation(t *testing.T) {
 	isolate(t)
 	a := test.NewTempApp(t)
-	u := newUI(a, "test", nil, nil)
+	u := newUI(a, "test", systemDNS())
 	h := u.header
 	if u.page != pageChart || !h.tabs[pageChart].active || !strings.HasPrefix(h.status.Text(), "Ready · ") {
 		t.Fatalf("start: page %d, status %q", u.page, h.status.Text())
@@ -2148,7 +2211,7 @@ func objectsOf[T fyne.CanvasObject](o fyne.CanvasObject) []T {
 func TestShortcuts(t *testing.T) {
 	isolate(t)
 	a := test.NewTempApp(t)
-	u := newUI(a, "test", nil, nil)
+	u := newUI(a, "test", systemDNS())
 	if len(u.shortcuts) != 6 {
 		t.Fatalf("%d shortcuts bound, want 6", len(u.shortcuts))
 	}
@@ -2438,7 +2501,7 @@ func TestStaleCopyFeedback(t *testing.T) {
 	if _, err := history.Save(dir, richDoc(false)); err != nil {
 		t.Fatal(err)
 	}
-	u := newUI(a, "test", nil, nil)
+	u := newUI(a, "test", systemDNS())
 	defer u.win.Close()
 	b := u.bench
 
@@ -2498,7 +2561,7 @@ func TestCloseStopsCopyFeedback(t *testing.T) {
 	if _, err := history.Save(dir, richDoc(false)); err != nil {
 		t.Fatal(err)
 	}
-	u := newUI(a, "test", nil, nil)
+	u := newUI(a, "test", systemDNS())
 	b := u.bench
 	if b.v == nil || b.v.live {
 		t.Fatal("the saved run should be on show")
@@ -2547,7 +2610,7 @@ func TestResolversView(t *testing.T) {
 	isolate(t)
 	a := test.NewTempApp(t)
 	a.Settings().SetTheme(newTheme(ModeLight))
-	u := newUI(a, "test", nil, nil)
+	u := newUI(a, "test", systemDNS())
 	u.showPage(pageResolvers)
 	r, c := u.resolvers, u.catalog
 
@@ -2647,7 +2710,7 @@ func TestResolversSystemError(t *testing.T) {
 		"open /etc/resolv.conf: " + strings.Repeat("a long and winding operating system error ", 20),
 		"no resolv.conf",
 	} {
-		u := newUI(a, "test", nil, errors.New(why))
+		u := newUI(a, "test", func() ([]resolver.Resolver, error) { return nil, errors.New(why) })
 		u.showPage(pageResolvers)
 		r := u.resolvers
 		var text *themedText
@@ -2690,7 +2753,7 @@ func TestHistoryLoadedAndDeltas(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	u := newUI(a, "test", nil, nil)
+	u := newUI(a, "test", systemDNS())
 	h := u.history
 	if h.loaded != late || u.current == nil || u.current.doc.Result.Started != h.entries[0].Started {
 		t.Fatalf("at start: loaded %q, want the newest run", h.loaded)
@@ -2838,7 +2901,7 @@ func TestHistoryCompareDeferred(t *testing.T) {
 
 	// At start, only the run on show is read: the earlier run waits for
 	// History.
-	u := newUI(a, "test", nil, nil)
+	u := newUI(a, "test", systemDNS())
 	h := u.history
 	if _, read := h.docCache[early]; read || h.deltas != nil || !h.compareDirty {
 		t.Fatalf("at start: earlier run read %v, %d deltas, dirty %v", read, len(h.deltas), h.compareDirty)
@@ -2893,7 +2956,7 @@ func TestSettingsAppearance(t *testing.T) {
 	isolate(t)
 	a := test.NewTempApp(t)
 	a.Preferences().SetString(prefTheme, string(ModeLight))
-	u := newUI(a, "test", nil, nil)
+	u := newUI(a, "test", systemDNS())
 	u.applyTheme()
 	mode := func() ThemeMode { return a.Settings().Theme().(*appTheme).mode }
 
@@ -3045,7 +3108,7 @@ func TestThemeSwitchWorkspaces(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	u := newUI(a, "test", nil, nil)
+	u := newUI(a, "test", systemDNS())
 	u.applyTheme()
 	b := u.bench
 
@@ -3950,7 +4013,7 @@ func TestHeader(t *testing.T) {
 	isolate(t)
 	a := test.NewTempApp(t)
 	a.Settings().SetTheme(newTheme(ModeLight))
-	u := newUI(a, "test", nil, nil)
+	u := newUI(a, "test", systemDNS())
 	h := u.header
 	if got := h.root.MinSize().Height; got != headerH {
 		t.Errorf("header height %v, want %v", got, headerH)
@@ -4070,7 +4133,7 @@ func TestHeader(t *testing.T) {
 func TestBenchmarkPages(t *testing.T) {
 	isolate(t)
 	a := test.NewTempApp(t)
-	u := newUI(a, "test", nil, nil)
+	u := newUI(a, "test", systemDNS())
 	u.win.Resize(fyne.NewSize(1280, 820))
 	u.showDoc(sampleDoc(), false)
 	b := u.bench
@@ -4123,7 +4186,7 @@ func TestNoThemeOverridesOrNavigationLeaks(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	u := newUI(a, "test", nil, nil)
+	u := newUI(a, "test", systemDNS())
 	u.win.Resize(fyne.NewSize(1280, 820))
 	for _, p := range []int{pageChart, pageTable, pageFindings, pageResolvers, pageHistory, pageChart} {
 		u.showPage(p)

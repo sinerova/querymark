@@ -11,9 +11,9 @@ import (
 )
 
 // ParseList reads a resolver list: one spec per line, optionally followed by
-// a display name. Blank lines and lines starting with '#', ';' or '[' are
-// ignored, so GRC DNS Benchmark INI files (an IP, then its reverse-DNS name)
-// load as-is.
+// a display name. Blank lines, comments ('#' or ';') and INI section headers
+// ("[name]") are ignored, so GRC DNS Benchmark INI files (an IP, then its
+// reverse-DNS name) load as-is.
 //
 // Lines that fail to parse are reported in warnings and skipped. Duplicate
 // specs are dropped, keeping the first.
@@ -27,12 +27,15 @@ func ParseList(r io.Reader) (list []Resolver, warnings []string, err error) {
 		if line == 1 {
 			text = strings.TrimPrefix(text, "\uFEFF") // UTF-8 BOM
 		}
-		if text == "" || strings.HasPrefix(text, "#") || strings.HasPrefix(text, ";") || strings.HasPrefix(text, "[") {
+		if text == "" || strings.HasPrefix(text, "#") || strings.HasPrefix(text, ";") {
 			continue
 		}
 		spec, name := text, ""
 		if i := strings.IndexAny(text, " \t"); i >= 0 {
 			spec, name = text[:i], text[i+1:]
+		}
+		if strings.HasPrefix(spec, "[") && !strings.Contains(spec, ":") {
+			continue // a section header: an IPv6 address in brackets has colons
 		}
 		res, perr := ParseSpec(spec)
 		if perr != nil {

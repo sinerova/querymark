@@ -2,13 +2,18 @@ package sysdns
 
 import (
 	"bytes"
+	"context"
 	"net/netip"
 	"os"
 	"os/exec"
+	"time"
 )
 
 func servers() ([]netip.Addr, error) {
-	out, err := exec.Command("/usr/sbin/scutil", "--dns").Output()
+	// The app asks as a run starts, so a stuck scutil must not hold it up.
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "/usr/sbin/scutil", "--dns").Output()
 	if err == nil {
 		if addrs := clean(parseScutil(bytes.NewReader(out))); len(addrs) > 0 {
 			return addrs, nil

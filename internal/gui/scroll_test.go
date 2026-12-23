@@ -312,7 +312,7 @@ func BenchmarkRowListScroll(b *testing.B) {
 	isolate(b)
 	a := test.NewTempApp(b)
 	a.Settings().SetTheme(newTheme(ModeLight))
-	u := newUI(a, "test", nil, nil)
+	u := newUI(a, "test", systemDNS())
 	b.Cleanup(u.win.Close)
 	u.showPage(pageResolvers)
 	l := u.resolvers.list

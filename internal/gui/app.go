@@ -102,8 +102,7 @@ type Options struct {
 
 // Run opens the main window and runs the app until it is closed.
 func Run(a fyne.App, version string, opts Options) {
-	sys, err := systemResolvers()
-	u := newUI(a, version, sys, err)
+	u := newUI(a, version, systemResolvers)
 	a.Lifecycle().SetOnStarted(func() {
 		if opts.RunOnStart {
 			fyne.Do(u.startRun)
@@ -132,11 +131,12 @@ func freeOSMemory() {
 	debug.FreeOSMemory()
 }
 
-func newUI(a fyne.App, version string, system []resolver.Resolver, sysErr error) *ui {
+// newUI makes the main window. detect finds the system's resolvers.
+func newUI(a fyne.App, version string, detect func() ([]resolver.Resolver, error)) *ui {
 	u := &ui{app: a, version: version, settings: settings{a.Preferences()}}
 	u.settings.migrate()
 	u.applyTheme()
-	u.catalog = newCatalog(u.settings, system, sysErr)
+	u.catalog = newCatalog(u.settings, detect)
 	u.win = a.NewWindow("Querymark")
 	u.win.SetPadded(false) // the workspaces run edge to edge
 
@@ -217,6 +217,7 @@ func (u *ui) showPage(i int) {
 			u.bench.set(u.current)
 		}
 	case wsResolvers:
+		u.detectSystem()
 		if u.resolversDirty {
 			u.resolversDirty = false
 			u.resolvers.setStatuses(u.current)
@@ -289,10 +290,17 @@ func (u *ui) toggleRun() {
 	}
 }
 
+// detectSystem brings the system's resolvers up to date.
+func (u *ui) detectSystem() {
+	u.catalog.detectSystem()
+	u.resolvers.showSystem()
+}
+
 func (u *ui) startRun() {
 	if u.cancel != nil {
 		return
 	}
+	u.detectSystem()
 	list := u.catalog.selected()
 	if len(list) == 0 {
 		dialog.ShowInformation("Nothing to test", "Select at least one resolver, and at least one protocol, in Resolvers.", u.win)
