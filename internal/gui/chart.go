@@ -263,15 +263,16 @@ func niceTicks(max float64, maxTicks int) ([]float64, float64) {
 			break
 		}
 	}
-	top := math.Ceil(max/step-1e-9) * step
-	var ticks []float64
-	for v := 0.0; v <= top+step/2; v += step {
-		ticks = append(ticks, v)
+	ticks := make([]float64, 1+int(math.Ceil(max/step-1e-9)))
+	for i := range ticks {
+		ticks[i] = float64(i) * step
 	}
-	return ticks, top
+	return ticks, ticks[len(ticks)-1]
 }
 
-func tickLabel(v float64) string { return strconv.FormatFloat(v, 'f', -1, 64) }
+// tickLabel formats a tick's value as a float32, which rounds off the error
+// in, say, 3 × 0.2.
+func tickLabel(v float64) string { return strconv.FormatFloat(v, 'f', -1, 32) }
 
 // barChart is the ranked chart of lookup times: one row per resolver with
 // its rank, name, protocol and address, its marks against a shared scale,

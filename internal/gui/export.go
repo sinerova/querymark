@@ -1,8 +1,9 @@
 package gui
 
 import (
-	"bytes"
+	"errors"
 	"fmt"
+	"image"
 	"image/png"
 	"io"
 
@@ -45,23 +46,25 @@ func (u *ui) exportName(ext string) string {
 
 func (u *ui) exportReport(f report.Format, ext string) {
 	doc := u.current.doc
-	u.saveFile(u.exportName(ext), ext, func(w io.Writer) error { return report.Write(w, f, doc) })
-}
-
-func (u *ui) exportPNG() {
-	img, err := renderChartPNG(u.current)
-	if err != nil {
-		dialog.ShowError(err, u.win)
-		return
-	}
-	u.saveFile(u.exportName(".png"), ".png", func(w io.Writer) error {
-		_, err := w.Write(img)
-		return err
+	u.chooseFile(u.exportName(ext), ext, func(wc fyne.URIWriteCloser) {
+		u.writeFile(wc, func(w io.Writer) error { return report.Write(w, f, doc) })
 	})
 }
 
-// saveFile asks where to save, then writes the file with write.
-func (u *ui) saveFile(name, ext string, write func(io.Writer) error) {
+func (u *ui) exportPNG() {
+	v := u.current
+	if v.measured == 0 {
+		dialog.ShowError(errors.New("there are no measurements to chart"), u.win)
+		return
+	}
+	u.chooseFile(u.exportName(".png"), ".png", func(wc fyne.URIWriteCloser) {
+		img := drawChart(v)
+		u.writeFile(wc, func(w io.Writer) error { return png.Encode(w, img) })
+	})
+}
+
+// chooseFile asks where to save a file, and passes it to save once chosen.
+func (u *ui) chooseFile(name, ext string, save func(fyne.URIWriteCloser)) {
 	d := dialog.NewFileSave(func(wc fyne.URIWriteCloser, err error) {
 		if err != nil {
 			dialog.ShowError(err, u.win)
@@ -70,25 +73,36 @@ func (u *ui) saveFile(name, ext string, write func(io.Writer) error) {
 		if wc == nil {
 			return // cancelled
 		}
-		err = write(wc)
-		if cerr := wc.Close(); err == nil {
-			err = cerr
-		}
-		if err != nil {
-			dialog.ShowError(fmt.Errorf("could not write %s: %w", wc.URI().Name(), err), u.win)
-		}
+		save(wc)
 	}, u.win)
 	d.SetFileName(name)
 	d.SetFilter(storage.NewExtensionFileFilter([]string{ext}))
 	d.Show()
 }
 
-// renderChartPNG renders the whole chart for v, every row, with a title
-// and legend, offscreen.
-func renderChartPNG(v *view) ([]byte, error) {
-	if v == nil || v.measured == 0 {
-		return nil, fmt.Errorf("there are no measurements to chart")
-	}
+// writeFile writes wc with write and closes it. It does so on another
+// goroutine, as compressing a large chart takes a while; Run waits for it
+// before the app exits.
+func (u *ui) writeFile(wc fyne.URIWriteCloser, write func(io.Writer) error) {
+	u.writing.Go(func() {
+		err := write(wc)
+		if cerr := wc.Close(); err == nil {
+			err = cerr
+		}
+		if err == nil {
+			return
+		}
+		fyne.Do(func() {
+			if !u.closed {
+				dialog.ShowError(fmt.Errorf("could not write %s: %w", wc.URI().Name(), err), u.win)
+			}
+		})
+	})
+}
+
+// drawChart draws the whole chart for v, every row, with a title and
+// legend, offscreen. It draws widgets, so only the UI goroutine may call it.
+func drawChart(v *view) image.Image {
 	chart := newBarChart(false)
 	data := buildChartData(v, bench.Cached, bench.Kinds, nil)
 	data.fullScale = true // an image has no pointer to show a broken mark's value
@@ -111,9 +125,5 @@ func renderChartPNG(v *view) ([]byte, error) {
 	c.SetScale(2)
 	c.SetContent(content)
 	c.Resize(fyne.NewSize(pngWidth, content.MinSize().Height))
-	var buf bytes.Buffer
-	if err := png.Encode(&buf, c.Capture()); err != nil {
-		return nil, err
-	}
-	return buf.Bytes(), nil
+	return c.Capture()
 }

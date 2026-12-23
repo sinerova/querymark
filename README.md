@@ -46,7 +46,7 @@ Download the app or the command-line tool for your system from the [latest relea
 | Desktop app | `querymark-windows-amd64.zip` | `querymark-linux-amd64.tar.gz` | `querymark-darwin-arm64.zip` |
 | Command-line tool | `querymark-cli-windows-{amd64,arm64}.zip` | `querymark-cli-linux-{amd64,arm64}.tar.gz` | `querymark-cli-darwin-{amd64,arm64}.tar.gz` |
 
-`checksums.txt` in the release lists the SHA-256 of each file. Then open the app and press **Run benchmark**, or run:
+`checksums.txt` in the release lists the SHA-256 of each file. The macOS builds need macOS 13 or later. Then open the app and press **Run benchmark**, or run:
 
 ```sh
 querymark-cli run
@@ -60,11 +60,12 @@ go install github.com/sinerova/querymark/cmd/querymark-cli@latest
 
 ## The desktop app
 
-- **Results:** headline numbers (your DNS, the fastest resolver, how many are faster than yours with 95% confidence) and a ranked bar chart that fills in live as the benchmark runs. Every resolver gets a bar for each lookup kind, with a whisker for the 95% confidence interval. Hover a row, or click it and use the arrow keys, to see every number. Switch between all lookups and a single kind. A few very slow resolvers would squeeze every other bar, so by default the scale fits most of them and draws the slow ones broken; **Full scale** shows everything whole.
-- **Table:** every resolver and statistic, sortable by any column, with a details panel: min, mean, median, p95, p99, max, standard deviation, losses, handshake times, and the redirection, rebinding and DNSSEC checks.
-- **Conclusions:** what the run means, in plain English.
+- **Chart:** the verdict and headline numbers (your DNS, the fastest resolver, the saving and how many could be measured) over a ranked chart that fills in live as the benchmark runs. Each row marks a resolver's mean cached, uncached and `.com` lookups on one scale, with a dashed line at your DNS. Switch to a single kind to see its spread: min to p95, with the mean and the median. A few very slow resolvers would squeeze every other row, so by default the scale fits most of them and draws the slow ones broken; **Full scale** shows everything whole.
+- **Table:** the same resolvers with their main statistics and checks, sortable by any column.
+- **Inspector**, beside both: click a resolver, or use the arrow keys, to see how it compares with your DNS, its round-trip times in the order they were taken, every statistic, its handshakes, and the redirection, rebinding and DNSSEC checks.
+- **Findings:** what the run means, in plain English, and every resolver that is faster than yours.
 - **Resolvers:** choose protocols and resolvers, add your own by address or URL, or import a list (GRC `.INI` files work).
-- **History:** every finished run is saved. Open an old one, or compare any two to see which resolvers got faster or slower.
+- **History:** every finished run is saved. Load an old one, or compare any two to see which resolvers got faster or slower.
 - Light and dark themes, following the OS or chosen in Settings. Export a report as CSV, JSON or text, or the chart as a PNG.
 
 Start a benchmark with **Run benchmark** or Ctrl+R (Cmd+R on macOS), or from the command line with `querymark -run`.
