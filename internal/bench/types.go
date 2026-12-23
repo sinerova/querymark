@@ -11,6 +11,7 @@ package bench
 import (
 	"fmt"
 	"net/netip"
+	"strings"
 	"time"
 
 	"github.com/sinerova/querymark/internal/resolver"
@@ -95,6 +96,16 @@ type Status struct {
 	Rebinding Rebinding `json:"rebinding"`
 	// DNSSEC is nil unless DNSSEC testing was enabled.
 	DNSSEC *DNSSEC `json:"dnssec,omitempty"`
+}
+
+// Describe returns a sentence describing the status, ending in its detail if
+// it has any.
+func (s Status) Describe() string {
+	text := s.State.Describe()
+	if s.Detail != "" {
+		text = strings.TrimSuffix(text, ".") + ": " + s.Detail + "."
+	}
+	return text
 }
 
 // Redirects records whether lookups of nonexistent names are answered with

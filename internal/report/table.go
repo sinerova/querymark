@@ -51,11 +51,7 @@ func Table(w io.Writer, doc *Document) error {
 		tw := tabwriter.NewWriter(ew, 0, 0, 2, ' ', 0)
 		for _, i := range unusable {
 			r := &res.Results[i]
-			why := r.Status.State.Describe()
-			if r.Status.Detail != "" {
-				why = strings.TrimSuffix(why, ".") + ": " + r.Status.Detail
-			}
-			fmt.Fprintf(tw, "  %s\t%s\n", trim(displayName(r), 60), why)
+			fmt.Fprintf(tw, "  %s\t%s\n", trim(displayName(r), 60), r.Status.Describe())
 		}
 		if err := tw.Flush(); err != nil {
 			return err

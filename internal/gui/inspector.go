@@ -32,13 +32,13 @@ var inspectorStats = []struct {
 	text func(t *bench.Timing) string
 }{
 	{"Mean", func(t *bench.Timing) string { return numText(t.Mean, t.N) }},
-	{"±95% CI", func(t *bench.Timing) string { return numText(t.CI95, t.N) }},
+	{"±95% CI", func(t *bench.Timing) string { return numText(t.CI95, t.N-1) }}, // takes two samples
 	{"Median", func(t *bench.Timing) string { return numText(t.Median, t.N) }},
 	{"p95", func(t *bench.Timing) string { return numText(t.P95, t.N) }},
 	{"p99", func(t *bench.Timing) string { return numText(t.P99, t.N) }},
 	{"Min", func(t *bench.Timing) string { return numText(t.Min, t.N) }},
 	{"Max", func(t *bench.Timing) string { return numText(t.Max, t.N) }},
-	{"Std dev", func(t *bench.Timing) string { return numText(t.StdDev, t.N) }},
+	{"Std dev", func(t *bench.Timing) string { return numText(t.StdDev, t.N-1) }},
 	{"Answered", func(t *bench.Timing) string {
 		if t.Sent == 0 {
 			return "—"

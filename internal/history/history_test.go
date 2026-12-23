@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sinerova/querymark/internal/analysis"
 	"github.com/sinerova/querymark/internal/bench"
 	"github.com/sinerova/querymark/internal/report"
 	"github.com/sinerova/querymark/internal/resolver"
@@ -185,6 +186,30 @@ func TestListIndex(t *testing.T) {
 	}
 	if tmp, _ := filepath.Glob(filepath.Join(dir, "*.tmp")); len(tmp) != 0 {
 		t.Errorf("temporary files left behind: %v", tmp)
+	}
+}
+
+// TestListRanksAfresh checks that a run's fastest resolver is worked out
+// from its results, as opening the run does, not taken from the ranking it
+// was saved with.
+func TestListRanksAfresh(t *testing.T) {
+	d := doc(time.Date(2026, 12, 1, 8, 0, 0, 0, time.UTC))
+	gone := d.Result.Results[0]
+	gone.Resolver, _ = resolver.ParseSpec("9.9.9.9")
+	gone.Status.Sidelined = true
+	gone.Cached.Summary = stats.Summarize([]float64{2})
+	d.Result.Results = append(d.Result.Results, gone)
+	d.Analysis = &analysis.Analysis{Ranking: []int{1, 0, 7}}
+	dir := t.TempDir()
+	if _, err := Save(dir, d); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := List(dir)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("List = %+v, %v", entries, err)
+	}
+	if e := entries[0]; e.BestName != "Cloudflare" || e.Measured != 2 || e.Tested != 2 {
+		t.Errorf("entry = %+v, want Cloudflare the fastest of 2", e)
 	}
 }
 

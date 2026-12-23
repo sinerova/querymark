@@ -91,7 +91,7 @@ type chartRow struct {
 	system    bool
 	t         [3]stats.Summary // per bench.Kind, in ms
 	value     string           // valueKind's mean, formatted
-	delta     string           // valueKind's difference from the user's DNS, or ""
+	delta     string           // valueKind's difference from the user's DNS, "Sidelined", or ""
 	deltaTone tone
 }
 
@@ -198,7 +198,9 @@ func buildChartData(v *view, kind bench.Kind, kinds []bench.Kind, arrange func([
 		}
 		if t := cr.t[kind]; t.N > 0 {
 			cr.value = msText(t.Mean)
-			if base != nil && base.index != row.index && base.res.Timing(kind).N > 0 {
+			if row.res.Status.Sidelined && (base == nil || !base.res.Status.Sidelined) {
+				cr.delta, cr.deltaTone = "Sidelined", toneWarn // why it ranks last
+			} else if base != nil && base.index != row.index && base.res.Timing(kind).N > 0 {
 				cr.delta = deltaText(t.Mean - base.res.Timing(kind).Mean)
 				if dv, ok := v.deltaVsBaseline(row); ok && kind == bench.Cached && dv.faster {
 					cr.deltaTone = toneGood

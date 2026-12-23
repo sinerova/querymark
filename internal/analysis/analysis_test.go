@@ -3,6 +3,7 @@ package analysis
 import (
 	"math/rand/v2"
 	"net/netip"
+	"slices"
 	"strings"
 	"testing"
 
@@ -50,7 +51,7 @@ func TestAnalyzeFasterThanSystem(t *testing.T) {
 		{Resolver: resolver.Plain(netip.MustParseAddr("192.0.2.1")), Status: bench.Status{State: bench.StateDead}},
 	}}
 	a := Analyze(res)
-	if want := []int{1, 2, 0, 3}; !slicesEqual(a.Ranking, want) {
+	if want := []int{1, 2, 0, 3}; !slices.Equal(a.Ranking, want) {
 		t.Fatalf("ranking = %v, want %v", a.Ranking, want)
 	}
 	if a.Baseline != 0 {
@@ -79,6 +80,94 @@ func TestAnalyzeSystemIsFastest(t *testing.T) {
 	}
 	if f := find(a.Findings, "as fast as any resolver tested"); f == nil || f.Severity != Good {
 		t.Errorf("findings = %+v", a.Findings)
+	}
+}
+
+// TestSidelinedResolvers checks that a resolver that stopped answering is
+// neither recommended nor compared with, however fast it had been, unless
+// they all stopped: then the connection went down, not the resolvers.
+func TestSidelinedResolvers(t *testing.T) {
+	const router, lucky, steady = 0, 1, 2
+	for _, tt := range []struct {
+		name      string
+		sidelined []int
+		ranking   []int
+		baseline  int
+		faster    []int
+		finding   string
+		severity  Severity
+	}{
+		{"none", nil, []int{lucky, steady, router}, router, []int{lucky, steady},
+			"2 resolvers are significantly faster", Warn},
+		{"another", []int{lucky}, []int{steady, router, lucky}, router, []int{steady},
+			"Lucky (9.9.9.9) stopped answering", Warn},
+		{"yours", []int{router}, []int{lucky, steady, router}, -1, nil,
+			"Your system's resolver Router (192.168.1.1) stopped answering", Bad},
+		{"all", []int{router, lucky, steady}, []int{lucky, steady, router}, router, []int{lucky, steady},
+			"2 resolvers are significantly faster", Warn},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			res := &bench.Result{Results: []bench.ResolverResult{
+				router: measured("192.168.1.1", "Router", true, 30, 1),
+				lucky:  measured("9.9.9.9", "Lucky", false, 5, 2),
+				steady: measured("1.1.1.1", "Steady", false, 10, 3),
+			}}
+			for _, i := range tt.sidelined {
+				res.Results[i].Status.Sidelined = true
+			}
+			a := Analyze(res)
+			var faster []int
+			for _, c := range a.Faster {
+				faster = append(faster, c.Index)
+			}
+			if !slices.Equal(a.Ranking, tt.ranking) || a.Baseline != tt.baseline || !slices.Equal(faster, tt.faster) {
+				t.Errorf("ranking %v, baseline %d, faster %v; want %v, %d, %v", a.Ranking, a.Baseline, faster, tt.ranking, tt.baseline, tt.faster)
+			}
+			if f := find(a.Findings, tt.finding); f == nil || f.Severity != tt.severity {
+				t.Errorf("no %s finding %q in %+v", tt.severity, tt.finding, a.Findings)
+			}
+		})
+	}
+}
+
+// TestInconclusive checks that a resolver with a much lower average that
+// may be down to chance does not make the user's own the best there is.
+func TestInconclusive(t *testing.T) {
+	yours := measured("192.168.1.1", "Router", true, 30, 1)
+	yours.Cached.Summary = stats.Summarize([]float64{30}) // the run was stopped at once
+	a := Analyze(&bench.Result{Results: []bench.ResolverResult{yours, measured("1.1.1.1", "Cloudflare", false, 10, 2)}})
+	if f := find(a.Findings, "Cloudflare (1.1.1.1) averaged "); f == nil || f.Severity != Info {
+		t.Errorf("no finding about Cloudflare's lower average in %+v", a.Findings)
+	}
+	if f := find(a.Findings, "as fast as any"); f != nil {
+		t.Errorf("one answer was enough to find that %s", f.Text)
+	}
+}
+
+// TestSystemNotMeasured checks what is said of a system resolver without
+// timings: that it failed, and how, or only that the run ended too soon.
+func TestSystemNotMeasured(t *testing.T) {
+	for _, tt := range []struct {
+		status bench.Status
+		want   Finding
+	}{
+		{bench.Status{State: bench.StatePending},
+			Finding{Info, "The run ended before your system's resolver 192.168.1.1 was tested."}},
+		{bench.Status{State: bench.StateDead},
+			Finding{Bad, "Your system's resolver 192.168.1.1 is not usable. DNS queries are not being answered here."}},
+		{bench.Status{State: bench.StateError, Detail: "host unreachable"},
+			Finding{Bad, "Your system's resolver 192.168.1.1 is not usable. Could not connect to this server: host unreachable."}},
+	} {
+		r, _ := resolver.ParseSpec("192.168.1.1")
+		r.System = true
+		a := Analyze(&bench.Result{Results: []bench.ResolverResult{
+			{Resolver: r, Status: tt.status}, measured("1.1.1.1", "Cloudflare", false, 10, 2)}})
+		if !slices.Contains(a.Findings, tt.want) {
+			t.Errorf("%s: findings %+v lack %+v", tt.status.State, a.Findings, tt.want)
+		}
+		if f := find(a.Findings, "not part of this run"); f != nil {
+			t.Errorf("%s: %s", tt.status.State, f.Text)
+		}
 	}
 }
 
@@ -149,14 +238,19 @@ func TestCompare(t *testing.T) {
 	}
 }
 
-func slicesEqual(a, b []int) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
+// TestCompareFalseAlarms checks that a resolver that did not change is said
+// to have in no more than the 5% of comparisons that 95% confidence allows.
+func TestCompareFalseAlarms(t *testing.T) {
+	const comparisons = 4000
+	alarms := 0
+	for i := range uint64(comparisons) {
+		a := &bench.Result{Results: []bench.ResolverResult{measured("1.1.1.1", "", false, 20, 2*i)}}
+		b := &bench.Result{Results: []bench.ResolverResult{measured("1.1.1.1", "", false, 20, 2*i+1)}}
+		if Compare(a, b)[0].Significant {
+			alarms++
 		}
 	}
-	return true
+	if rate := float64(alarms) / comparisons; rate < 0.035 || rate > 0.065 {
+		t.Errorf("%.1f%% of comparisons found a change, want about 5%%", 100*rate)
+	}
 }

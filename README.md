@@ -191,7 +191,7 @@ Codes 0 to 8 match GRC's DNS Benchmark, so existing scripts keep working.
    - Queries are paced across all resolvers, 2 ms apart by default, and no resolver gets more than about 20 a second, so the benchmark doesn't congest your own link or trip rate limits and skew its results.
    - Queries go out on schedule without waiting for earlier replies, so a slow resolver never holds up the others.
    - Interleaving means a passing network hiccup hits every resolver alike.
-   - Resolvers that stop answering for several seconds are sidelined.
+   - Resolvers that stop answering for several seconds are sidelined. They rank last, however fast they were until then.
    - If nothing answers for 20 seconds, the run stops and reports lost connectivity.
 
 Uncached lookups use random labels, which no resolver can have cached. Querymark sends **no telemetry**, and saved runs stay on your machine in `querymark/runs` under your user configuration directory.
