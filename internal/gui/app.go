@@ -114,8 +114,31 @@ func Run(a fyne.App, version string, opts Options) {
 		// return their temporary buffers to the OS.
 		time.AfterFunc(2*time.Second, releaseMemory)
 	})
+	stopped := takeStopHook(a)
 	u.win.ShowAndRun()
+	stopped()
 	u.writing.Wait()
+}
+
+// stopHook is how Fyne's lifecycle holds its own hook for when an app
+// stops, which saves the preferences.
+type stopHook interface {
+	OnStopped() func()
+	SetOnStoppedHookExecuted(func())
+}
+
+// takeStopHook takes Fyne's stop hook out of its hands, for the caller to
+// run once the app has stopped. Fyne, as of 2.8.5, sends the hook through a
+// queue it is about to close. If the queue closes first, Fyne waits for the
+// hook forever, and the app stays behind without a window.
+func takeStopHook(a fyne.App) (run func()) {
+	if l, ok := a.Lifecycle().(stopHook); ok {
+		if hook := l.OnStopped(); hook != nil {
+			l.SetOnStoppedHookExecuted(nil)
+			return hook
+		}
+	}
+	return func() {}
 }
 
 var (
