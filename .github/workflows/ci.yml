@@ -39,7 +39,7 @@ jobs:
         run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
       - name: Staticcheck
         if: runner.os == 'Linux'
-        run: go run honnef.co/go/tools/cmd/staticcheck@latest ./...
+        run: go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./... # 2026.2.2
 
   build-cli:
     name: Build CLI (${{ matrix.goos }}/${{ matrix.goarch }})

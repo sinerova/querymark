@@ -341,9 +341,9 @@ func (u *ui) startRun() {
 func (u *ui) stopRun() {
 	if u.cancel != nil && !u.stopping {
 		u.stopping = true
-		u.cancel()
 		u.header.run.Disable()
 		u.setProgress(progress{label: "Stopping…", frac: -1})
+		u.cancel()
 	}
 }
 

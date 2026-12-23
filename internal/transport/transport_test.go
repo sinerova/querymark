@@ -217,15 +217,13 @@ func TestDoTReconnect(t *testing.T) {
 
 func TestUDPTruncationFallsBackToTCP(t *testing.T) {
 	ip := netip.MustParseAddr("192.0.2.9")
-	udp := dnstest.UDP(t, func(q []byte) []byte {
+	tr := newTransport(t, resolver.UDP4, dnstest.UDPAndTCP(t, func(q []byte) []byte {
 		resp, _ := dnswire.Reply(q, dnswire.ReplyOptions{Truncated: true})
 		return resp
-	})
-	dnstest.TCP(t, udp, func(q []byte) []byte {
+	}, func(q []byte) []byte {
 		resp, _ := dnswire.Reply(q, dnswire.ReplyOptions{IPs: []netip.Addr{ip}})
 		return resp
-	})
-	tr := newTransport(t, resolver.UDP4, udp)
+	}))
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	resp, _, err := tr.Exchange(ctx, query(t, "big.example"))
@@ -300,16 +298,14 @@ func TestUDPExchangeTimeout(t *testing.T) {
 	})
 	t.Run("truncated", func(t *testing.T) {
 		t.Parallel()
-		udp := dnstest.UDP(t, truncate)
-		dnstest.TCP(t, udp, answer)
-		exchange(t, context.Background(), newTransport(t, resolver.UDP4, udp), 5*time.Second, nil, 0)
+		tr := newTransport(t, resolver.UDP4, dnstest.UDPAndTCP(t, truncate, answer))
+		exchange(t, context.Background(), tr, 5*time.Second, nil, 0)
 	})
 	t.Run("truncated, TCP silent", func(t *testing.T) {
 		t.Parallel()
 		// The timeout covers the TCP retry too.
-		udp := dnstest.UDP(t, truncate)
-		dnstest.TCP(t, udp, func([]byte) []byte { return nil })
-		exchange(t, context.Background(), newTransport(t, resolver.UDP4, udp), 100*time.Millisecond, context.DeadlineExceeded, 100*time.Millisecond)
+		tr := newTransport(t, resolver.UDP4, dnstest.UDPAndTCP(t, truncate, func([]byte) []byte { return nil }))
+		exchange(t, context.Background(), tr, 100*time.Millisecond, context.DeadlineExceeded, 100*time.Millisecond)
 	})
 }
 
