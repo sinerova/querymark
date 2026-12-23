@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/sinerova/querymark/internal/clock"
 	"github.com/sinerova/querymark/internal/dnswire"
 )
 
@@ -82,7 +83,7 @@ func (c *connTrace) clientTrace() *httptrace.ClientTrace {
 	return &httptrace.ClientTrace{
 		ConnectStart: func(string, string) {
 			c.mu.Lock()
-			c.dialStart = time.Now()
+			c.dialStart = clock.Now()
 			c.mu.Unlock()
 		},
 		TLSHandshakeDone: func(cs tls.ConnectionState, err error) {
@@ -91,12 +92,12 @@ func (c *connTrace) clientTrace() *httptrace.ClientTrace {
 			}
 			c.mu.Lock()
 			c.newConn = true
-			c.info = tlsInfo(cs, time.Since(c.dialStart))
+			c.info = tlsInfo(cs, clock.Since(c.dialStart))
 			c.mu.Unlock()
 		},
 		GotConn: func(httptrace.GotConnInfo) {
 			c.mu.Lock()
-			c.gotConn = time.Now()
+			c.gotConn = clock.Now()
 			c.mu.Unlock()
 		},
 	}
@@ -122,14 +123,14 @@ func (t *dohTransport) Exchange(ctx context.Context, query []byte) ([]byte, time
 	}
 	req.Header.Set("Content-Type", "application/dns-message")
 	req.Header.Set("Accept", "application/dns-message")
-	reqStart := time.Now()
+	reqStart := clock.Now()
 	resp, err := t.client.Do(req)
 	if err != nil {
 		return nil, 0, err
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxMessage+1))
 	resp.Body.Close()
-	end := time.Now()
+	end := clock.Now()
 	trace.mu.Lock()
 	start, newConn, info := trace.gotConn, trace.newConn, trace.info
 	trace.mu.Unlock()

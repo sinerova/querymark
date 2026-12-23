@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/sinerova/querymark/internal/clock"
 	"github.com/sinerova/querymark/internal/dnswire"
 )
 
@@ -66,7 +67,7 @@ func (t *udpTransport) readLoop(conn *net.UDPConn) {
 	failures := 0
 	for {
 		n, err := conn.Read(buf)
-		at := time.Now()
+		at := clock.Now()
 		if err != nil {
 			if errors.Is(err, net.ErrClosed) {
 				return
@@ -112,7 +113,7 @@ func (t *udpTransport) exchange(ctx context.Context, query []byte, expired <-cha
 		return nil, 0, err
 	}
 	id, p := t.pending.add(query)
-	start := time.Now()
+	start := clock.Now()
 	if _, err := conn.Write(p.query); err != nil {
 		t.pending.remove(id, p)
 		return nil, 0, err
@@ -176,7 +177,7 @@ func (t *udpTransport) Close() error {
 // time includes the TCP handshake, since that is the real cost of a
 // truncation fallback.
 func exchangeTCP(ctx context.Context, addr netip.AddrPort, query []byte) ([]byte, time.Duration, error) {
-	start := time.Now()
+	start := clock.Now()
 	var d net.Dialer
 	conn, err := d.DialContext(ctx, "tcp", addrString(addr))
 	if err != nil {
@@ -206,7 +207,7 @@ func exchangeTCP(ctx context.Context, addr netip.AddrPort, query []byte) ([]byte
 			return nil, 0, err
 		}
 		if len(msg) >= dnswire.HeaderLen && dnswire.ID(msg) == wantID && dnswire.SameQuestion(query, msg) {
-			return msg, time.Since(start), nil
+			return msg, clock.Since(start), nil
 		}
 	}
 }

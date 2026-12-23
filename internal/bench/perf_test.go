@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sinerova/querymark/internal/clock"
 	"github.com/sinerova/querymark/internal/dnstest"
 	"github.com/sinerova/querymark/internal/dnswire"
 	"github.com/sinerova/querymark/internal/resolver"
@@ -129,9 +130,9 @@ type dwellRecorder struct {
 
 func (r *dwellRecorder) wrap(h func([]byte) []byte) func([]byte) []byte {
 	return func(q []byte) []byte {
-		start := time.Now()
+		start := clock.Now()
 		resp := h(q)
-		held := time.Since(start)
+		held := clock.Since(start)
 		if resp != nil {
 			if k, ok := measureKind(q); ok {
 				r.mu.Lock()
@@ -146,9 +147,7 @@ func (r *dwellRecorder) wrap(h func([]byte) []byte) func([]byte) []byte {
 // meanLast returns the mean of the last n recorded durations for kind k.
 // Because warm-up waits for every reply before measurement begins, and
 // wrap records each duration before the reply is written back, the last
-// cfg.Rounds entries are the exact measurement rounds. Using stats.Summarize
-// matches the sorted float64 summation order of Timing.Mean, so equal
-// durations on coarse clocks (such as Windows) never round below zero.
+// cfg.Rounds entries are the exact measurement rounds.
 func (r *dwellRecorder) meanLast(k Kind, n int) (float64, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()

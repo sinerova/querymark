@@ -243,6 +243,7 @@ cmd/querymark-cli    the command-line tool
 internal/gui         the app's windows, chart and theme (Fyne)
 internal/bench       benchmark engine: characterize, warm up, measure; event stream
 internal/transport   UDP (+TCP fallback), DoT, DoH, DoQ clients with precise timing
+internal/clock       a clock precise enough for round trips under a millisecond
 internal/dnswire     DNS message codec (wraps golang.org/x/net/dns/dnsmessage)
 internal/resolver    resolver specs, list files, built-in list
 internal/sysdns      system resolver detection (Windows, Linux, macOS)

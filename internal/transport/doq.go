@@ -10,6 +10,7 @@ import (
 
 	"github.com/quic-go/quic-go"
 
+	"github.com/sinerova/querymark/internal/clock"
 	"github.com/sinerova/querymark/internal/dnswire"
 )
 
@@ -56,12 +57,12 @@ func (t *doqTransport) connection(ctx context.Context) (*quic.Conn, error) {
 	if t.conn != nil && t.conn.Context().Err() == nil {
 		return t.conn, nil
 	}
-	start := time.Now()
+	start := clock.Now()
 	conn, err := quic.DialAddr(ctx, addrString(t.addr), t.tls, quicConfig)
 	if err != nil {
 		return nil, err
 	}
-	t.record(tlsInfo(conn.ConnectionState().TLS, time.Since(start)))
+	t.record(tlsInfo(conn.ConnectionState().TLS, clock.Since(start)))
 	t.conn = conn
 	return conn, nil
 }
@@ -103,7 +104,7 @@ func (t *doqTransport) exchange(ctx context.Context, conn *quic.Conn, framed []b
 	// Always release the receive side when done, even if the server sends FIN
 	// separately from the response payload or an error occurs before ctx ends.
 	defer stream.CancelRead(doqNoError)
-	start := time.Now()
+	start := clock.Now()
 	if _, err := stream.Write(framed); err != nil {
 		stream.CancelWrite(doqRequestCancelled)
 		return nil, 0, ctxErr(ctx, err)
@@ -114,7 +115,7 @@ func (t *doqTransport) exchange(ctx context.Context, conn *quic.Conn, framed []b
 		return nil, 0, ctxErr(ctx, err)
 	}
 	resp, err := readFramed(stream)
-	at := time.Now()
+	at := clock.Now()
 	if err != nil {
 		return nil, 0, ctxErr(ctx, err)
 	}
