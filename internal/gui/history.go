@@ -11,7 +11,6 @@ import (
 	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/dialog"
-	"fyne.io/fyne/v2/driver/desktop"
 	"fyne.io/fyne/v2/layout"
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
@@ -511,16 +510,14 @@ func (l splitLayout) Layout(objs []fyne.CanvasObject, size fyne.Size) {
 // resolver and how many were measured. The run on show is marked with a
 // pill.
 type runItem struct {
-	widget.BaseWidget
-	h       *historyView
-	id      int
-	hovered bool
+	hoverable
+	h  *historyView
+	id int
 }
 
 var (
 	_ fyne.Tappable       = (*runItem)(nil)
 	_ fyne.DoubleTappable = (*runItem)(nil)
-	_ desktop.Hoverable   = (*runItem)(nil)
 )
 
 func newRunItem(h *historyView) *runItem {
@@ -540,17 +537,6 @@ func (it *runItem) Tapped(*fyne.PointEvent) { it.h.selectRun(it.id) }
 func (it *runItem) DoubleTapped(*fyne.PointEvent) {
 	it.h.selectRun(it.id)
 	it.h.openSelected()
-}
-
-func (it *runItem) MouseIn(*desktop.MouseEvent)    { it.setHovered(true) }
-func (it *runItem) MouseMoved(*desktop.MouseEvent) {}
-func (it *runItem) MouseOut()                      { it.setHovered(false) }
-
-func (it *runItem) setHovered(on bool) {
-	if it.hovered != on {
-		it.hovered = on
-		it.Refresh()
-	}
 }
 
 func (it *runItem) CreateRenderer() fyne.WidgetRenderer {
@@ -575,7 +561,7 @@ type runItemRenderer struct {
 	title, best, measured *canvas.Text
 	pillText              *canvas.Text
 	objects               []fyne.CanvasObject
-	fitTitle, fitBest     fitKey
+	fitTitle, fitBest     textFit
 }
 
 func (r *runItemRenderer) MinSize() fyne.Size           { return fyne.NewSize(0, runRowH) }
@@ -624,8 +610,7 @@ func (r *runItemRenderer) Layout(size fyne.Size) {
 	titleH := r.title.MinSize().Height
 	bestH := fyne.MeasureText("0", small, r.best.TextStyle).Height
 	top := (size.Height - titleH - bestH - 2) / 2
-	fit(r.title, &r.fitTitle, runTitle(e.Started), max(size.Width-2*padX-pillW, 0))
-	ts := r.title.MinSize()
+	ts := r.fitTitle.fit(r.title, runTitle(e.Started), max(size.Width-2*padX-pillW, 0))
 	r.title.Move(fyne.NewPos(padX, top))
 	r.title.Resize(ts)
 	if loaded {
@@ -633,9 +618,8 @@ func (r *runItemRenderer) Layout(size fyne.Size) {
 	}
 
 	r.best.TextSize, r.best.Color = small, themeColor(th, colorTextSecondary)
-	fit(r.best, &r.fitBest, fastestLabel(e), max(size.Width-2*padX-ms.Width-12, 0))
 	r.best.Move(fyne.NewPos(padX, top+titleH+2))
-	r.best.Resize(r.best.MinSize())
+	r.best.Resize(r.fitBest.fit(r.best, fastestLabel(e), max(size.Width-2*padX-ms.Width-12, 0)))
 	r.measured.Move(fyne.NewPos(size.Width-padX-ms.Width, top+titleH+2))
 	r.measured.Resize(ms)
 }
@@ -680,7 +664,7 @@ type deltaItemRenderer struct {
 	cells   [6]*canvas.Text // name, protocol, run A, run B, change, verdict
 	spec    *canvas.Text    // the address, after the name
 	objects []fyne.CanvasObject
-	fits    [3]fitKey // name, spec, protocol
+	fits    [3]textFit // name, spec, protocol
 }
 
 func (r *deltaItemRenderer) MinSize() fyne.Size           { return fyne.NewSize(0, deltaRowH) }
@@ -735,7 +719,7 @@ func (r *deltaItemRenderer) Layout(size fyne.Size) {
 		}
 		if i == 0 || i == 1 {
 			w -= 8
-			fit(c, &r.fits[i*2], texts[i], max(w, 0))
+			r.fits[i*2].fit(c, texts[i], max(w, 0))
 		} else {
 			c.Text = texts[i]
 		}
@@ -750,8 +734,7 @@ func (r *deltaItemRenderer) Layout(size fyne.Size) {
 	r.spec.TextSize, r.spec.Color = th.Size(theme.SizeNameCaptionText), muted
 	nameW := name.MinSize().Width
 	specX := edges[0] + nameW + 8
-	fit(r.spec, &r.fits[1], displayAddress(d.Spec), max(edges[1]-8-specX, 0))
-	sh := r.spec.MinSize().Height
-	r.spec.Move(fyne.NewPos(specX, (size.Height-sh)/2))
-	r.spec.Resize(r.spec.MinSize())
+	ss := r.fits[1].fit(r.spec, displayAddress(d.Spec), max(edges[1]-8-specX, 0))
+	r.spec.Move(fyne.NewPos(specX, (size.Height-ss.Height)/2))
+	r.spec.Resize(ss)
 }

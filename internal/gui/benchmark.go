@@ -226,8 +226,8 @@ func (b *benchmarkView) set(v *view) {
 
 // close stops the workspace's timers and animation, as the window closes.
 func (b *benchmarkView) close() {
-	b.inspector.close()
-	b.findings.close()
+	b.inspector.copied.end()
+	b.findings.copied.end()
 	b.empty.stop()
 }
 

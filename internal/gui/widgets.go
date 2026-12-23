@@ -532,7 +532,7 @@ type themedText struct {
 	size     fyne.ThemeSizeName
 	line     fyne.ThemeSizeName // if set, the size of the text whose baseline it sits on
 	truncate bool
-	fitted   fitKey
+	fitted   textFit
 }
 
 func newThemedText(s string, c fyne.ThemeColorName, size fyne.ThemeSizeName, style fyne.TextStyle) *themedText {
@@ -606,7 +606,7 @@ type themedTextRenderer struct{ t *themedText }
 func (r *themedTextRenderer) Layout(s fyne.Size) {
 	t := r.t
 	if t.truncate {
-		fit(t.text, &t.fitted, t.full, s.Width)
+		t.fitted.fit(t.text, t.full, s.Width)
 	}
 	if t.line == "" {
 		t.text.Move(fyne.Position{})
@@ -690,25 +690,23 @@ func columnHead(text string, align fyne.TextAlign) *themedText {
 	return t
 }
 
-// fitKey is what an ellipsized text depends on.
-type fitKey struct {
-	text  string
-	width float32
-	size  float32
-	style fyne.TextStyle
+// textFit is how a canvas text was last fitted: from what whole text, to
+// what width, in what size and style, and the size of the text it shows.
+type textFit struct {
+	text        string
+	width, size float32
+	style       fyne.TextStyle
+	shown       fyne.Size
 }
 
-// fit sets t's text to s, shortened with an ellipsis to width. k holds
-// what t was last fitted for, so unchanged text is not measured again; fit
-// reports whether it fitted t anew.
-func fit(t *canvas.Text, k *fitKey, s string, width float32) bool {
-	n := fitKey{s, width, t.TextSize, t.TextStyle}
-	if n == *k {
-		return false
+// fit has t show s, shortened with an ellipsis to width, and returns the
+// size of the text it shows. Unchanged, it measures nothing.
+func (f *textFit) fit(t *canvas.Text, s string, width float32) fyne.Size {
+	if s != f.text || width != f.width || t.TextSize != f.size || t.TextStyle != f.style {
+		t.Text = ellipsize(s, t.TextSize, t.TextStyle, width)
+		*f = textFit{s, width, t.TextSize, t.TextStyle, t.MinSize()}
 	}
-	t.Text = ellipsize(s, n.size, n.style, width)
-	*k = n
-	return true
+	return f.shown
 }
 
 // spacer is an empty gap of height h in a vertical layout.

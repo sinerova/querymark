@@ -15,7 +15,6 @@ import (
 	"fyne.io/fyne/v2/driver/desktop"
 	"fyne.io/fyne/v2/layout"
 	"fyne.io/fyne/v2/theme"
-	"fyne.io/fyne/v2/widget"
 
 	"github.com/sinerova/querymark/internal/bench"
 	"github.com/sinerova/querymark/internal/resolver"
@@ -489,17 +488,15 @@ func shortState(row *resolverRow) string {
 // current run. Clicking anywhere on the row switches it; a resolver the
 // user added has a button that removes it.
 type resolverItem struct {
-	widget.BaseWidget
-	r       *resolversView
-	res     resolver.Resolver
-	check   *uiCheck
-	remove  *uiButton
-	hovered bool
+	hoverable
+	r      *resolversView
+	res    resolver.Resolver
+	check  *uiCheck
+	remove *uiButton
 }
 
 var (
 	_ fyne.Tappable      = (*resolverItem)(nil)
-	_ desktop.Hoverable  = (*resolverItem)(nil)
 	_ desktop.Cursorable = (*resolverItem)(nil)
 )
 
@@ -531,17 +528,7 @@ func (it *resolverItem) show(id int) {
 
 func (it *resolverItem) Tapped(*fyne.PointEvent) { it.check.SetChecked(!it.check.Checked) }
 
-func (it *resolverItem) MouseIn(*desktop.MouseEvent)    { it.setHovered(true) }
-func (it *resolverItem) MouseMoved(*desktop.MouseEvent) {}
-func (it *resolverItem) MouseOut()                      { it.setHovered(false) }
-func (it *resolverItem) Cursor() desktop.Cursor         { return desktop.PointerCursor }
-
-func (it *resolverItem) setHovered(on bool) {
-	if it.hovered != on {
-		it.hovered = on
-		it.Refresh()
-	}
-}
+func (it *resolverItem) Cursor() desktop.Cursor { return desktop.PointerCursor }
 
 func (it *resolverItem) CreateRenderer() fyne.WidgetRenderer {
 	text := func(style fyne.TextStyle) *canvas.Text {
@@ -573,8 +560,8 @@ type resolverItemRenderer struct {
 	title, proto, spec, status *canvas.Text
 	sysText                    *canvas.Text
 	objects                    []fyne.CanvasObject
-	fitTitle, fitSpec          fitKey
-	fitStatus                  fitKey
+	fitTitle, fitSpec          textFit
+	fitStatus                  textFit
 }
 
 func (r *resolverItemRenderer) MinSize() fyne.Size           { return fyne.NewSize(0, resolverRowH) }
@@ -622,8 +609,7 @@ func (r *resolverItemRenderer) Layout(size fyne.Size) {
 	if t != toneNeutral {
 		r.status.Color = themeColor(th, t.ink())
 	}
-	fit(r.status, &r.fitStatus, text, rowStatusW)
-	sh := r.status.MinSize().Height
+	sh := r.fitStatus.fit(r.status, text, rowStatusW).Height
 	r.status.Move(fyne.NewPos(statusX1-rowStatusW, cy-sh/2))
 	r.status.Resize(fyne.NewSize(rowStatusW, sh))
 
@@ -649,8 +635,7 @@ func (r *resolverItemRenderer) Layout(size fyne.Size) {
 		stylePill(th, r.sysBg, r.sysText, toneAccent)
 		pill = pillSize(r.sysText).Width + 8
 	}
-	fit(r.title, &r.fitTitle, title, max(textW-pill, 0))
-	ts := r.title.MinSize()
+	ts := r.fitTitle.fit(r.title, title, max(textW-pill, 0))
 	r.title.Move(fyne.NewPos(x, top))
 	r.title.Resize(ts)
 	if res.System {
@@ -666,7 +651,6 @@ func (r *resolverItemRenderer) Layout(size fyne.Size) {
 	r.proto.Move(fyne.NewPos(x, sub+(subH-ps.Height)/2))
 	r.proto.Resize(ps)
 	r.spec.Hidden = addr == ""
-	fit(r.spec, &r.fitSpec, addr, max(textW-ps.Width, 0))
 	r.spec.Move(fyne.NewPos(x+ps.Width, sub))
-	r.spec.Resize(r.spec.MinSize())
+	r.spec.Resize(r.fitSpec.fit(r.spec, addr, max(textW-ps.Width, 0)))
 }
