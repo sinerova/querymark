@@ -29,12 +29,10 @@ const (
 	TypeCNAME = dnsmessage.TypeCNAME
 	TypeNS    = dnsmessage.TypeNS
 
-	RCodeSuccess        = dnsmessage.RCodeSuccess
-	RCodeFormatError    = dnsmessage.RCodeFormatError
-	RCodeServerFailure  = dnsmessage.RCodeServerFailure
-	RCodeNameError      = dnsmessage.RCodeNameError
-	RCodeNotImplemented = dnsmessage.RCodeNotImplemented
-	RCodeRefused        = dnsmessage.RCodeRefused
+	RCodeSuccess       = dnsmessage.RCodeSuccess
+	RCodeServerFailure = dnsmessage.RCodeServerFailure
+	RCodeNameError     = dnsmessage.RCodeNameError
+	RCodeRefused       = dnsmessage.RCodeRefused
 )
 
 // HeaderLen is the size of a DNS message header.

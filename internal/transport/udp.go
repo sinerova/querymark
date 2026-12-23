@@ -179,7 +179,7 @@ func (t *udpTransport) Close() error {
 func exchangeTCP(ctx context.Context, addr netip.AddrPort, query []byte) ([]byte, time.Duration, error) {
 	start := clock.Now()
 	var d net.Dialer
-	conn, err := d.DialContext(ctx, "tcp", addrString(addr))
+	conn, err := d.DialContext(ctx, "tcp", addr.String())
 	if err != nil {
 		return nil, 0, err
 	}

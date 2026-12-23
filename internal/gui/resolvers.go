@@ -19,7 +19,6 @@ import (
 
 	"github.com/sinerova/querymark/internal/bench"
 	"github.com/sinerova/querymark/internal/resolver"
-	"github.com/sinerova/querymark/internal/sysdns"
 )
 
 // catalog is every resolver the user can test: the system's own, the
@@ -57,18 +56,6 @@ func newCatalog(s settings, detect func() ([]resolver.Resolver, error)) *catalog
 		}
 	}
 	return c
-}
-
-// systemResolvers reads the OS's configured resolvers.
-func systemResolvers() ([]resolver.Resolver, error) {
-	addrs, err := sysdns.Servers()
-	var out []resolver.Resolver
-	for _, ip := range addrs {
-		r := resolver.Plain(ip)
-		r.System = true
-		out = append(out, r)
-	}
-	return out, err
 }
 
 // detectSystem finds the system's resolvers again. They change with the

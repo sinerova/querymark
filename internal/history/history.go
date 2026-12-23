@@ -67,6 +67,15 @@ func Save(dir string, doc *report.Document) (string, error) {
 	return path, f.Close()
 }
 
+// Add saves doc among the user's runs, and returns its path.
+func Add(doc *report.Document) (string, error) {
+	dir, err := Dir()
+	if err != nil {
+		return "", err
+	}
+	return Save(dir, doc)
+}
+
 // Load reads a saved run.
 func Load(path string) (*report.Document, error) {
 	f, err := os.Open(path)
@@ -280,7 +289,7 @@ func Resolve(dir, ref string) (string, error) {
 			return "", err
 		}
 		if n >= len(entries) {
-			return "", fmt.Errorf("only %d saved runs", len(entries))
+			return "", fmt.Errorf("no saved run %q (runs saved: %d)", ref, len(entries))
 		}
 		return entries[n].Path, nil
 	}

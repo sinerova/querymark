@@ -138,7 +138,7 @@ func Analyze(res *bench.Result) *Analysis {
 		}
 		a.Findings = append(a.Findings, Finding{Info, fmt.Sprintf(
 			"The fastest resolver is %s, averaging %s for cached lookups. %s, so there is nothing to compare it with.",
-			label(best), msec(best.Cached.Mean), why)})
+			best.Resolver, msec(best.Cached.Mean), why)})
 	}
 	a.Findings = append(a.Findings, problemFindings(res, a)...)
 	return a
@@ -223,17 +223,17 @@ func baselineFindings(res *bench.Result, a *Analysis) []Finding {
 		if best := &res.Results[a.Ranking[0]]; base.Cached.Mean-best.Cached.Mean >= Noticeable {
 			return []Finding{{Info, fmt.Sprintf(
 				"%s averaged %s less than your system's resolver %s for cached lookups, but not with 95%% confidence: the times are too few or vary too much. A run with more rounds may tell.",
-				label(best), msec(base.Cached.Mean-best.Cached.Mean), label(base))}}
+				best.Resolver, msec(base.Cached.Mean-best.Cached.Mean), base.Resolver)}}
 		}
 		return []Finding{{Good, fmt.Sprintf(
 			"Your system's resolver %s (ranked %d of %d, %s cached) is as fast as any resolver tested: none is faster with 95%% confidence. There is no speed reason to change.",
-			label(base), rank, len(a.Ranking), msec(base.Cached.Mean))}}
+			base.Resolver, rank, len(a.Ranking), msec(base.Cached.Mean))}}
 	}
 	best := &res.Results[a.Faster[0].Index]
 	f := Finding{Warn, fmt.Sprintf(
 		"%d %s significantly faster than your system's resolver %s (95%% confidence). The fastest, %s, answers cached lookups in %s on average versus %s, saving %s per lookup.",
-		len(a.Faster), plural(len(a.Faster), "resolver is", "resolvers are"), label(base),
-		label(best), msec(best.Cached.Mean), msec(base.Cached.Mean), msec(a.Faster[0].Saving))}
+		len(a.Faster), plural(len(a.Faster), "resolver is", "resolvers are"), base.Resolver,
+		best.Resolver, msec(best.Cached.Mean), msec(base.Cached.Mean), msec(a.Faster[0].Saving))}
 	if a.Faster[0].Saving < Noticeable {
 		f.Severity = Info
 		f.Text += " That difference is too small to notice in everyday browsing."
@@ -242,7 +242,7 @@ func baselineFindings(res *bench.Result, a *Analysis) []Finding {
 	if best.Uncached.N > 0 && base.Uncached.N > 0 && best.Uncached.Mean > base.Uncached.Mean*1.2 {
 		out = append(out, Finding{Info, fmt.Sprintf(
 			"%s is slower than your current resolver for uncached lookups (%s versus %s), which matter for less popular sites.",
-			label(best), msec(best.Uncached.Mean), msec(base.Uncached.Mean))})
+			best.Resolver, msec(best.Uncached.Mean), msec(base.Uncached.Mean))})
 	}
 	return out
 }
@@ -257,9 +257,9 @@ func problemFindings(res *bench.Result, a *Analysis) []Finding {
 			switch {
 			case !r.Resolver.System:
 			case st.State == bench.StatePending:
-				out = append(out, Finding{Info, fmt.Sprintf("The run ended before your system's resolver %s was tested.", label(r))})
+				out = append(out, Finding{Info, fmt.Sprintf("The run ended before your system's resolver %s was tested.", r.Resolver)})
 			default:
-				out = append(out, Finding{Bad, fmt.Sprintf("Your system's resolver %s is not usable. %s", label(r), st.Describe())})
+				out = append(out, Finding{Bad, fmt.Sprintf("Your system's resolver %s is not usable. %s", r.Resolver, st.Describe())})
 			}
 			continue
 		}
@@ -267,26 +267,26 @@ func problemFindings(res *bench.Result, a *Analysis) []Finding {
 			if r.Resolver.System {
 				out = append(out, Finding{Bad, fmt.Sprintf(
 					"Your system's resolver %s redirects lookups of nonexistent domains to %s instead of reporting that they do not exist (NXDOMAIN hijacking). This breaks some software and can expose you to ads or tracking.",
-					label(r), st.Redirects.To)})
+					r.Resolver, st.Redirects.To)})
 			} else {
-				redirectors = append(redirectors, label(r))
+				redirectors = append(redirectors, r.Resolver.String())
 			}
 		}
 		if st.Sidelined {
-			f := Finding{Warn, fmt.Sprintf("%s stopped answering during the test and was sidelined.", label(r))}
+			f := Finding{Warn, fmt.Sprintf("%s stopped answering during the test and was sidelined.", r.Resolver)}
 			if r.Resolver.System {
 				f = Finding{Bad, "Your system's resolver " + f.Text}
 			}
 			out = append(out, f)
 		} else if rel := r.Reliability(); r.Measured() && rel < MinReliability {
-			out = append(out, Finding{Warn, fmt.Sprintf("%s answered only %.1f%% of queries in time.", label(r), rel*100)})
+			out = append(out, Finding{Warn, fmt.Sprintf("%s answered only %.1f%% of queries in time.", r.Resolver, rel*100)})
 		}
 		if r.Resolver.System {
 			if st.Rebinding.Protected() {
-				out = append(out, Finding{Good, fmt.Sprintf("Your system's resolver %s blocks DNS rebinding (it will not return private network addresses for public names).", label(r))})
+				out = append(out, Finding{Good, fmt.Sprintf("Your system's resolver %s blocks DNS rebinding (it will not return private network addresses for public names).", r.Resolver)})
 			}
 			if st.DNSSEC.NotValidating() {
-				out = append(out, Finding{Info, fmt.Sprintf("Your system's resolver %s does not validate DNSSEC signatures.", label(r))})
+				out = append(out, Finding{Info, fmt.Sprintf("Your system's resolver %s does not validate DNSSEC signatures.", r.Resolver)})
 			}
 		}
 	}
@@ -295,14 +295,6 @@ func problemFindings(res *bench.Result, a *Analysis) []Finding {
 			len(redirectors), plural(len(redirectors), "resolver redirects", "resolvers redirect"), strings.Join(redirectors, ", "))})
 	}
 	return out
-}
-
-// label names a resolver for display.
-func label(r *bench.ResolverResult) string {
-	if r.Resolver.Name != "" {
-		return fmt.Sprintf("%s (%s)", r.Resolver.Name, r.Resolver.Spec())
-	}
-	return r.Resolver.Spec()
 }
 
 func msec(v float64) string { return fmt.Sprintf("%.1f ms", v) }
