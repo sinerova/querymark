@@ -141,7 +141,7 @@ func (t *dohTransport) Exchange(ctx context.Context, query []byte) ([]byte, time
 		return nil, 0, err
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, 0, fmt.Errorf("doh: HTTP %s", resp.Status)
+		return nil, 0, fmt.Errorf("%w: %s", ErrHTTP, resp.Status)
 	}
 	if len(body) > maxMessage || !dnswire.SameQuestion(msg, body) {
 		return nil, 0, ErrMismatch

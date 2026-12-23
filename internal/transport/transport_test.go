@@ -391,6 +391,21 @@ func TestUDPIgnoresMismatchedResponse(t *testing.T) {
 	}
 }
 
+// TestDoHErrorStatus checks that an HTTP error is told apart from a query
+// that got no reply.
+func TestDoHErrorStatus(t *testing.T) {
+	ap := dnstest.DoH(t, (&dnstest.Resolver{}).Handle)
+	r := resolver.Resolver{Protocol: resolver.DoH, Host: dnstest.ServerName, IP: ap.Addr(), Port: ap.Port(), Path: "/elsewhere"}
+	tr, err := New(r, Options{TLSConfig: dnstest.ClientTLS()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tr.Close()
+	if _, _, err := tr.Exchange(t.Context(), query(t, "example.com")); !errors.Is(err, ErrHTTP) || err.Error() != "HTTP error: 404 Not Found" {
+		t.Errorf("err = %v, want an HTTP error with its status", err)
+	}
+}
+
 func TestNewRequiresAddress(t *testing.T) {
 	r, _ := resolver.ParseSpec("tls://dns.example")
 	if _, err := New(r, Options{}); err == nil {

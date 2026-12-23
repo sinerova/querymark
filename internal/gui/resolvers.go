@@ -447,6 +447,7 @@ var detailPrefixes = []struct {
 	{"connection reset", "Connection reset"},
 	{"timed out", "Timed out"},
 	{"TLS certificate", "Certificate problem"},
+	{"HTTP error", "HTTP error"},
 	{"cannot look up", "Name lookup failed"},
 }
 

@@ -16,15 +16,7 @@ import (
 // streamTransport sends DNS over TLS (RFC 7858) on one persistent
 // connection, pipelining queries and matching out-of-order responses by
 // ID. If the server closes the connection, the next query reconnects.
-type streamTransport struct {
-	addr netip.AddrPort
-	tls  *tls.Config
-
-	mu     sync.Mutex
-	cur    *streamConn
-	closed bool
-	recorder
-}
+type streamTransport struct{ link[*streamConn] }
 
 type streamConn struct {
 	conn    net.Conn
@@ -36,49 +28,18 @@ type streamConn struct {
 }
 
 func newStream(addr netip.AddrPort, conf *tls.Config) *streamTransport {
-	return &streamTransport{addr: addr, tls: conf}
-}
-
-func (t *streamTransport) Connect(ctx context.Context) (ConnInfo, error) {
-	_, err := t.connection(ctx, time.Time{})
-	if err != nil {
-		return ConnInfo{}, err
+	d := &tls.Dialer{Config: conf}
+	t := &streamTransport{}
+	t.dial = func(ctx context.Context) (*streamConn, tls.ConnectionState, error) {
+		c, err := d.DialContext(ctx, "tcp", addr.String())
+		if err != nil {
+			return nil, tls.ConnectionState{}, err
+		}
+		sc := &streamConn{conn: c, done: make(chan struct{})}
+		go sc.readLoop()
+		return sc, c.(*tls.Conn).ConnectionState(), nil
 	}
-	return t.Stats().Last, nil
-}
-
-// connection returns the live connection, dialing a new one if needed by
-// deadline, if it is not zero, as well as before ctx ends.
-func (t *streamTransport) connection(ctx context.Context, deadline time.Time) (*streamConn, error) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.closed {
-		return nil, ErrClosed
-	}
-	if t.cur != nil && !t.cur.dead() {
-		return t.cur, nil
-	}
-	if !deadline.IsZero() {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithDeadline(ctx, deadline)
-		defer cancel()
-	}
-	start := clock.Now()
-	var d net.Dialer
-	raw, err := d.DialContext(ctx, "tcp", addrString(t.addr))
-	if err != nil {
-		return nil, err
-	}
-	tc := tls.Client(raw, t.tls)
-	if err := tc.HandshakeContext(ctx); err != nil {
-		raw.Close()
-		return nil, err
-	}
-	t.record(tlsInfo(tc.ConnectionState(), clock.Since(start)))
-	sc := &streamConn{conn: tc, done: make(chan struct{})}
-	go sc.readLoop()
-	t.cur = sc
-	return sc, nil
+	return t
 }
 
 var _ TimeoutExchanger = (*streamTransport)(nil)
@@ -99,8 +60,9 @@ func (t *streamTransport) ExchangeTimeout(ctx context.Context, query []byte, tim
 // exchange sends query and waits for the reply until ctx ends or, if
 // expired is not nil, until it fires, which means deadline has passed.
 func (t *streamTransport) exchange(ctx context.Context, query []byte, expired <-chan time.Time, deadline time.Time) ([]byte, time.Duration, error) {
+	limit := timeLeft(ctx, deadline)
 	for attempt := 0; ; attempt++ {
-		sc, err := t.connection(ctx, deadline)
+		sc, err := t.get(ctx, expired, limit)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -114,17 +76,10 @@ func (t *streamTransport) exchange(ctx context.Context, query []byte, expired <-
 	}
 }
 
-func (t *streamTransport) Close() error {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	t.closed = true
-	if t.cur != nil {
-		t.cur.kill()
-	}
-	return nil
-}
-
 func (sc *streamConn) dead() bool {
+	if sc == nil {
+		return true
+	}
 	select {
 	case <-sc.done:
 		return true

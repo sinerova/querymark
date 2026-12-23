@@ -2,7 +2,10 @@ package bench
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
+	"fmt"
 	"net"
 	"net/netip"
 	"strconv"
@@ -245,6 +248,67 @@ func TestEncryptedProtocols(t *testing.T) {
 	}
 	if lookups.Load() != 1 {
 		t.Errorf("bootstrap lookups = %d, want 1", lookups.Load())
+	}
+}
+
+// TestCertificateErrors checks that a certificate problem is described as
+// one, for a server with a certificate for dnstest.ServerName.
+func TestCertificateErrors(t *testing.T) {
+	ap := dnstest.DoT(t, (&dnstest.Resolver{}).Handle)
+	for _, tt := range []struct {
+		name, host string
+		conf       *tls.Config
+		want       string
+	}{
+		{"self-signed", dnstest.ServerName, &tls.Config{RootCAs: x509.NewCertPool()}, "TLS certificate is not trusted"},
+		{"other name", "other.test", dnstest.ClientTLS(), "TLS certificate does not match the server name"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := testConfig(resolver.Resolver{Protocol: resolver.DoT, Host: tt.host, IP: ap.Addr(), Port: ap.Port()})
+			cfg.Transport.TLSConfig = tt.conf
+			if st := newBench(cfg).characterize(t.Context(), 0); st.State != StateError || st.Detail != tt.want {
+				t.Errorf("state %s, detail %q; want %s, %q", st.State, st.Detail, StateError, tt.want)
+			}
+		})
+	}
+}
+
+func TestClassify(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		rcode dnswire.RCode
+		err   error
+		want  outcome
+	}{
+		{"resolved", dnswire.RCodeSuccess, nil, answered},
+		{"no such name", dnswire.RCodeNameError, nil, answered},
+		{"server failure", dnswire.RCodeServerFailure, nil, failed},
+		{"unusable reply", 0, errInvalidReply, failed},
+		{"another query's reply", 0, transport.ErrMismatch, failed},
+		{"rate limited over HTTPS", 0, fmt.Errorf("%w: 429 Too Many Requests", transport.ErrHTTP), failed},
+		{"no reply", 0, context.DeadlineExceeded, lost},
+	} {
+		if got := classify(tt.rcode, tt.err); got != tt.want {
+			t.Errorf("%s: outcome %d, want %d", tt.name, got, tt.want)
+		}
+	}
+}
+
+// sleepyTransport answers as if the computer slept with the reply on its way.
+type sleepyTransport struct{ transport.Transport }
+
+func (sleepyTransport) Exchange(_ context.Context, query []byte) ([]byte, time.Duration, error) {
+	resp, err := dnswire.Reply(query, dnswire.ReplyOptions{})
+	return resp, time.Hour, err
+}
+
+// TestReplyAfterSleep checks that a reply read after the computer slept
+// does not count as an hour-long round trip.
+func TestReplyAfterSleep(t *testing.T) {
+	b := newBench(testConfig(plain(netip.MustParseAddrPort("192.0.2.1:53"), "r")))
+	b.transports[0] = sleepyTransport{}
+	if _, rtt, err := b.timed(t.Context(), 0, "a.test", nil); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("rtt = %v, err = %v; want the query to count as lost", rtt, err)
 	}
 }
 

@@ -78,6 +78,9 @@ type Options struct {
 var (
 	ErrClosed   = errors.New("transport: closed")
 	ErrMismatch = errors.New("transport: response does not match query")
+	// ErrHTTP is a DNS over HTTPS server replying with an HTTP error, such
+	// as 429 Too Many Requests.
+	ErrHTTP = errors.New("HTTP error")
 )
 
 // errConnLost means the connection died while a query was in flight; the

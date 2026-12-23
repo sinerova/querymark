@@ -128,7 +128,7 @@ type bench struct {
 	bootMu sync.Mutex
 	boot   map[string]*bootEntry
 
-	lastAnswer atomic.Int64 // unix nanoseconds of the latest reply
+	answering atomic.Bool // set by each reply, cleared by the watchdog
 
 	progressMu sync.Mutex // guards phaseStart and serializes progress events
 	phaseStart time.Time
@@ -237,7 +237,6 @@ func (b *bench) warmUp(ctx context.Context, live []int) {
 func (b *bench) measure(ctx context.Context, live []int) error {
 	mctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
-	b.lastAnswer.Store(time.Now().UnixNano())
 	go b.watchdog(mctx, cancel)
 
 	b.mu.Lock()
@@ -302,16 +301,24 @@ func (b *bench) queryName(k Kind, round int) string {
 	return d[round%min(b.cfg.Rounds, len(d))]
 }
 
-// watchdog aborts the run when nothing has answered for a while.
+// watchdog aborts the run when nothing has answered for a while. It counts
+// its own ticks rather than the time since the last answer, because the
+// connection is not lost when the computer sleeps during a run.
 func (b *bench) watchdog(ctx context.Context, cancel context.CancelCauseFunc) {
-	t := time.NewTicker(time.Second)
+	const tick = time.Second
+	t := time.NewTicker(tick)
 	defer t.Stop()
+	var silent time.Duration
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			if time.Since(time.Unix(0, b.lastAnswer.Load())) > b.cfg.ConnectivityTimeout {
+			if b.answering.Swap(false) {
+				silent = 0
+				continue
+			}
+			if silent += tick; silent >= b.cfg.ConnectivityTimeout {
 				cancel(ErrConnectivityLost)
 				return
 			}
@@ -362,11 +369,11 @@ func (b *bench) record(ctx context.Context, i int, k Kind, rcode dnswire.RCode, 
 		t.Answered++
 		t.Samples = append(t.Samples, ms(rtt))
 		b.streaks[i] = streak{}
-		b.lastAnswer.Store(now.UnixNano())
+		b.answering.Store(true)
 	case failed:
 		t.Failed++
 		b.streaks[i] = streak{}
-		b.lastAnswer.Store(now.UnixNano())
+		b.answering.Store(true)
 	case lost:
 		t.Lost++
 		if b.streaks[i].lose(now, b.cfg.ConnectivityTimeout/4) && !r.Status.Sidelined {
