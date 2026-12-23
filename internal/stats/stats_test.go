@@ -2,6 +2,7 @@ package stats
 
 import (
 	"math"
+	"slices"
 	"testing"
 )
 
@@ -67,20 +68,34 @@ func TestWelchFaster(t *testing.T) {
 	a := Summarize([]float64{10, 11, 12, 13, 14})
 	b := Summarize([]float64{15, 16, 17, 18, 19})
 	// t = -5, df = 8: one-sided p ≈ 0.000526.
-	faster, p := WelchFaster(a, b, 0.05)
-	if !faster || !near(p, 0.000526, 2e-5) {
-		t.Errorf("a vs b: faster=%v p=%v", faster, p)
+	if p := WelchFaster(a, b); !near(p, 0.000526, 2e-5) {
+		t.Errorf("a vs b: p = %v", p)
 	}
-	if faster, _ := WelchFaster(b, a, 0.05); faster {
-		t.Error("b should not be faster than a")
+	if p := WelchFaster(b, a); !near(p, 1-0.000526, 2e-5) {
+		t.Errorf("b vs a: p = %v", p)
 	}
 	// Overlapping samples with a small difference are not significant.
 	c := Summarize([]float64{10, 20, 12, 18, 15})
 	d := Summarize([]float64{11, 21, 13, 19, 16})
-	if faster, p := WelchFaster(c, d, 0.05); faster {
-		t.Errorf("c vs d should not be significant (p=%v)", p)
+	if p := WelchFaster(c, d); p < 0.05 {
+		t.Errorf("c vs d should not be significant (p = %v)", p)
 	}
-	if faster, _ := WelchFaster(Summarize([]float64{1}), b, 0.05); faster {
-		t.Error("a single sample must never be declared faster")
+	if p := WelchFaster(Summarize([]float64{1}), b); p != 1 {
+		t.Errorf("a single sample must never be declared faster (p = %v)", p)
+	}
+}
+
+func TestBenjaminiHochberg(t *testing.T) {
+	// Three of these four pass at 0.05 on their own, but only one does as one
+	// of four: 0.01 × 4/1 = 0.04. For 0.04 it is 4/3 = 0.0533, which the
+	// smaller 0.03 shares, as its own 0.03 × 4/2 = 0.06 is more.
+	got := BenjaminiHochberg([]float64{0.04, 0.01, 0.9, 0.03})
+	for i, want := range []float64{0.16 / 3, 0.04, 0.9, 0.16 / 3} {
+		if !near(got[i], want, 1e-12) {
+			t.Errorf("adjusted p-values = %v, but number %d should be %v", got, i, want)
+		}
+	}
+	if got := BenjaminiHochberg([]float64{0.04}); !slices.Equal(got, []float64{0.04}) {
+		t.Errorf("the only p-value, 0.04, became %v", got)
 	}
 }

@@ -31,7 +31,7 @@ It comes as a desktop app (`querymark`, built with [Fyne](https://fyne.io)) and 
 
 - **Five protocols:** plain DNS over IPv4 and IPv6, DNS over TLS, DNS over HTTPS and DNS over QUIC.
 - **Three kinds of lookup**, as GRC's benchmark does: cached, uncached and `.com`.
-- **Honest statistics:** min, mean, median, p95, p99, max, standard deviation, a 95% confidence interval and reliability for every resolver, with Welch's t-test deciding what counts as faster.
+- **Honest statistics:** min, mean, median, p95, p99, max, standard deviation, a 95% confidence interval and reliability for every resolver, with Welch's t-test deciding what counts as faster, and getting stricter the more resolvers a run has.
 - **Behaviour checks:** NXDOMAIN redirection, DNS rebinding protection, DNSSEC validation and resolver health.
 - **Your own resolvers:** add any address or URL, or load a list file (GRC `.INI` files work unchanged).
 - **History:** every run is saved, and any two can be compared.
@@ -99,6 +99,8 @@ Every resolver is also checked for:
 - **Health:** whether it answers at all, refuses queries, doesn't offer recursion, or sends invalid replies.
 
 Querymark finds the resolvers your system is configured to use and compares every other resolver against them. It runs Welch's t-test and only calls a resolver faster when the difference holds with 95% confidence, not merely because its average is lower.
+
+The more resolvers a run has, the likelier it is that some beat yours by luck, so the test gets stricter to make up for it (the Benjamini–Hochberg procedure). On average, no more than 1 in 20 of the resolvers called faster is a fluke.
 
 ## Command-line usage
 

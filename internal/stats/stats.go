@@ -6,6 +6,7 @@
 package stats
 
 import (
+	"cmp"
 	"math"
 	"slices"
 	"sync"
@@ -117,26 +118,44 @@ func MeanStdDev(xs []float64) (mean, sd float64) {
 }
 
 // WelchFaster runs a one-sided Welch's t-test of the hypothesis that the
-// population behind a has a lower mean than the one behind b. It returns
-// the p-value and whether it is below alpha (0.05 for 95% confidence).
-// Samples with fewer than two values are never declared faster.
-func WelchFaster(a, b Summary, alpha float64) (faster bool, p float64) {
+// population behind a has a lower mean than the one behind b, and returns
+// the p-value: below 0.05, it holds with 95% confidence. It is 1 when
+// either sample has fewer than two values, too few to tell.
+func WelchFaster(a, b Summary) float64 {
 	if a.N < 2 || b.N < 2 {
-		return false, 1
+		return 1
 	}
 	va := a.StdDev * a.StdDev / float64(a.N)
 	vb := b.StdDev * b.StdDev / float64(b.N)
 	se2 := va + vb
 	if se2 == 0 {
 		if a.Mean < b.Mean {
-			return true, 0
+			return 0
 		}
-		return false, 1
+		return 1
 	}
 	t := (a.Mean - b.Mean) / math.Sqrt(se2)
 	df := se2 * se2 / (va*va/float64(a.N-1) + vb*vb/float64(b.N-1))
-	p = StudentTCDF(t, df)
-	return p < alpha, p
+	return StudentTCDF(t, df)
+}
+
+// BenjaminiHochberg adjusts the p-values of tests made together for how many
+// there are, as the more there are, the likelier it is that some pass by
+// luck. Of the tests whose adjusted value is below alpha, no more than that
+// share is expected to have passed that way.
+func BenjaminiHochberg(ps []float64) []float64 {
+	order := make([]int, len(ps)) // from the largest p-value to the smallest
+	for i := range order {
+		order[i] = i
+	}
+	slices.SortFunc(order, func(i, j int) int { return cmp.Compare(ps[j], ps[i]) })
+	adjusted := make([]float64, len(ps))
+	least := 1.0
+	for larger, i := range order {
+		least = min(least, ps[i]*float64(len(ps))/float64(len(ps)-larger))
+		adjusted[i] = least
+	}
+	return adjusted
 }
 
 // StudentTCDF returns P(T <= t) for Student's t distribution with df
