@@ -20,25 +20,10 @@ jobs:
       MACOSX_DEPLOYMENT_TARGET: "13.0" # as in release.yml
     steps:
       - uses: actions/checkout@v5
-      # Go's build cache is saved once for each key and never updated. One job
-      # for each OS does all the compiling, so that the cache it saves holds
-      # the builds below too: their flags make Go compile everything apart
-      # from what the tests use. This file is part of the key because it sets
-      # those flags. release.yml uses the same key.
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-          cache-dependency-path: |
-            go.sum
-            .github/workflows/ci.yml
-      # Go deletes whatever a cache holds that was not used for 5 days, when it
-      # last did so over a day ago. In an older cache that is all but what the
-      # first command uses. Say that it was just done.
-      - name: Keep all of the build cache
-        shell: bash
-        run: |
-          mkdir -p "$(go env GOCACHE)"
-          date +%s > "$(go env GOCACHE)/trim.txt"
+      # One job for each OS does all the compiling, so that the cache it saves
+      # holds the builds below too: their flags make Go compile everything
+      # apart from what the tests use. release.yml restores the same cache.
+      - uses: ./.github/actions/setup-go
       # The desktop app uses Fyne, which needs cgo and, on Linux, the OpenGL,
       # X11 and Wayland headers (GLFW builds both backends). Windows and
       # macOS runners ship a C compiler.
