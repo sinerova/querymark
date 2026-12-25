@@ -31,6 +31,14 @@ jobs:
           cache-dependency-path: |
             go.sum
             .github/workflows/ci.yml
+      # Go deletes whatever a cache holds that was not used for 5 days, when it
+      # last did so over a day ago. In an older cache that is all but what the
+      # first command uses. Say that it was just done.
+      - name: Keep all of the build cache
+        shell: bash
+        run: |
+          mkdir -p "$(go env GOCACHE)"
+          date +%s > "$(go env GOCACHE)/trim.txt"
       # The desktop app uses Fyne, which needs cgo and, on Linux, the OpenGL,
       # X11 and Wayland headers (GLFW builds both backends). Windows and
       # macOS runners ship a C compiler.

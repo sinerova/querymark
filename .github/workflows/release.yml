@@ -30,6 +30,11 @@ jobs:
           cache-dependency-path: | # the key of the cache that ci.yml saves
             go.sum
             .github/workflows/ci.yml
+      - name: Keep all of the build cache # see ci.yml
+        shell: bash
+        run: |
+          mkdir -p "$(go env GOCACHE)"
+          date +%s > "$(go env GOCACHE)/trim.txt"
       - name: Build and package
         env:
           CGO_ENABLED: "0"
@@ -71,6 +76,11 @@ jobs:
           cache-dependency-path: | # the key of the cache that ci.yml saves
             go.sum
             .github/workflows/ci.yml
+      - name: Keep all of the build cache # see ci.yml
+        shell: bash
+        run: |
+          mkdir -p "$(go env GOCACHE)"
+          date +%s > "$(go env GOCACHE)/trim.txt"
       - name: Install Fyne's build dependencies
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libgl1-mesa-dev xorg-dev libxkbcommon-dev libwayland-dev
