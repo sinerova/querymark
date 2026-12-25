@@ -1,0 +1,5 @@
+# Go and the headers Fyne needs on Linux, as in .github/workflows/ci.yml.
+FROM docker.io/library/golang:1.27
+RUN apt-get update \
+	&& apt-get install -y --no-install-recommends libgl1-mesa-dev xorg-dev libxkbcommon-dev libwayland-dev \
+	&& rm -rf /var/lib/apt/lists/*
