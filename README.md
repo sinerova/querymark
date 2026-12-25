@@ -236,6 +236,8 @@ go test -tags integration ./data/...           # checks the built-in resolvers a
 QUERYMARK_SCREENSHOTS=shots go test -run TestScreenshots ./internal/gui/   # renders every tab, light and dark
 ```
 
+On Linux, `tools/dev/run` runs any of these in a container that has Go and the headers, with Podman or Docker: `tools/dev/run go test ./...`. All your checkouts share its build cache, and commands started side by side take turns.
+
 The app's tests run headless with Fyne's test driver, including a full benchmark of fake resolvers driven through the window.
 
 ### Project layout

@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# Runs a command, such as "go test ./...", on this checkout in a container
+# with Go and Fyne's build dependencies.
+#
+#   tools/dev/run go test ./internal/gui
+#   tools/dev/run bash -c 'go vet ./... && go test ./...'
+#
+# Every checkout and worktree shares one build cache, and is mounted at the
+# same path, since Go would not reuse what it compiled at another. Commands
+# take turns, however many agents or terminals start them: side by side they
+# slow one another down until tests that measure time fail.
+#
+# QM_DEV_CPUS and QM_DEV_MEMORY change the limits: by default all CPUs but
+# two, and 6g.
+set -euo pipefail
+
+if [ $# -eq 0 ]; then
+	echo "usage: tools/dev/run <command> [argument...]" >&2
+	exit 2
+fi
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+root=$(cd "$here/../.." && pwd)
+engine=$(command -v podman || command -v docker) || {
+	echo "tools/dev/run needs podman or docker" >&2
+	exit 1
+}
+cpus=${QM_DEV_CPUS:-$(($(nproc) > 3 ? $(nproc) - 2 : 1))}
+
+exec 9>"${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/querymark-dev-$(id -u).lock"
+if ! flock -n 9; then
+	echo "tools/dev/run: waiting for another command to finish" >&2
+	flock 9
+fi
+
+# The tag names the Containerfile's contents, so changing it builds anew.
+image=localhost/querymark-dev:$(sha256sum "$here/Containerfile" | cut -c1-12)
+if ! "$engine" image inspect "$image" >/dev/null 2>&1; then
+	"$engine" build -t "$image" -f "$here/Containerfile" "$here" >&2 9>&-
+fi
+
+# Run in the background and wait, so that a signal reaches the container
+# rather than leave it running without its turn.
+"$engine" run --rm --init --security-opt label=disable \
+	--cpus "$cpus" --memory "${QM_DEV_MEMORY:-6g}" \
+	-v "$root:/src" -w /src \
+	-v qm-gomod:/go/pkg/mod -v qm-gocache:/root/.cache/go-build \
+	-e GOFLAGS=-buildvcs=false -e QUERYMARK_SCREENSHOTS \
+	"$image" "$@" 9>&- &
+child=$!
+trap 'kill -TERM "$child" 2>/dev/null' INT TERM
+status=0
+wait "$child" || status=$?
+if kill -0 "$child" 2>/dev/null; then # a signal ended the wait
+	wait "$child" || status=$?
+fi
+exit "$status"
