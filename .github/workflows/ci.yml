@@ -16,11 +16,29 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "13.0" # as in release.yml
     steps:
       - uses: actions/checkout@v5
+      # Go's build cache is saved once for each key and never updated. One job
+      # for each OS does all the compiling, so that the cache it saves holds
+      # the builds below too: their flags make Go compile everything apart
+      # from what the tests use. This file is part of the key because it sets
+      # those flags. release.yml uses the same key.
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+          cache-dependency-path: |
+            go.sum
+            .github/workflows/ci.yml
+      # Go deletes whatever a cache holds that was not used for 5 days, when it
+      # last did so over a day ago. In an older cache that is all but what the
+      # first command uses. Say that it was just done.
+      - name: Keep all of the build cache
+        shell: bash
+        run: |
+          mkdir -p "$(go env GOCACHE)"
+          date +%s > "$(go env GOCACHE)/trim.txt"
       # The desktop app uses Fyne, which needs cgo and, on Linux, the OpenGL,
       # X11 and Wayland headers (GLFW builds both backends). Windows and
       # macOS runners ship a C compiler.
@@ -40,52 +58,9 @@ jobs:
       - name: Staticcheck
         if: runner.os == 'Linux'
         run: go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./... # 2026.2.2
-
-  build-cli:
-    name: Build CLI (${{ matrix.goos }}/${{ matrix.goarch }})
-    needs: test
-    runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        include:
-          - { goos: linux, goarch: amd64 }
-          - { goos: linux, goarch: arm64 }
-          - { goos: windows, goarch: amd64 }
-          - { goos: windows, goarch: arm64 }
-          - { goos: darwin, goarch: amd64 }
-          - { goos: darwin, goarch: arm64 }
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-      - name: Build
-        env:
-          CGO_ENABLED: "0"
-          GOOS: ${{ matrix.goos }}
-          GOARCH: ${{ matrix.goarch }}
-        run: go build -trimpath -ldflags "-s -w" -o "dist/querymark-cli-${GOOS}-${GOARCH}" ./cmd/querymark-cli
-
-  # The app needs cgo, so it is built natively on each OS rather than
-  # cross-compiled.
-  build-app:
-    name: Build app (${{ matrix.os }})
-    needs: test
-    strategy:
-      matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
-    env:
-      MACOSX_DEPLOYMENT_TARGET: "13.0" # as in release.yml
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-      - name: Install Fyne's build dependencies
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libgl1-mesa-dev xorg-dev libxkbcommon-dev libwayland-dev
-      - name: Build
+      # The app needs cgo, so it is built natively on each OS rather than
+      # cross-compiled.
+      - name: Build the app
         shell: bash
         run: |
           flags="-s -w"
@@ -103,3 +78,13 @@ jobs:
           if [ "$RUNNER_OS" = "macOS" ]; then
             otool -l dist/querymark | grep "minos $MACOSX_DEPLOYMENT_TARGET"
           fi
+      - name: Build the CLI for every platform
+        if: runner.os == 'Linux'
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          for target in {linux,windows,darwin}/{amd64,arm64}; do
+            echo "$target"
+            GOOS="${target%/*}" GOARCH="${target#*/}" \
+              go build -trimpath -ldflags "-s -w" -o "dist/querymark-cli-${target/\//-}" ./cmd/querymark-cli
+          done
