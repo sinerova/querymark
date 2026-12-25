@@ -64,6 +64,7 @@ func deadAddr(t *testing.T) netip.AddrPort {
 }
 
 func TestBenchmark(t *testing.T) {
+	t.Parallel() // these tests mostly wait; TestEngineScaleAndAccuracy, which needs a quiet computer, runs alone
 	fast := &dnstest.Resolver{Latency: 5 * time.Millisecond, Known: known()}
 	slow := &dnstest.Resolver{Latency: 30 * time.Millisecond, Known: known()}
 	lossy := &dnstest.Resolver{Latency: 5 * time.Millisecond, Known: known(), DropEvery: 5}
@@ -205,6 +206,7 @@ func equal[T comparable](a, b []T) bool {
 }
 
 func TestEncryptedProtocols(t *testing.T) {
+	t.Parallel()
 	fake := &dnstest.Resolver{Latency: 5 * time.Millisecond, Known: known()}
 	mk := func(p resolver.Protocol, ap netip.AddrPort) resolver.Resolver {
 		return resolver.Resolver{Protocol: p, Name: string(p), Host: dnstest.ServerName, IP: ap.Addr(), Port: ap.Port(), Path: "/dns-query"}
@@ -314,6 +316,7 @@ func TestReplyAfterSleep(t *testing.T) {
 }
 
 func TestConnectivityLost(t *testing.T) {
+	t.Parallel()
 	// Answers characterization and warm-up, then goes silent.
 	fake := &dnstest.Resolver{Known: known()}
 	var n atomic.Int32
@@ -341,6 +344,7 @@ func TestConnectivityLost(t *testing.T) {
 }
 
 func TestCancel(t *testing.T) {
+	t.Parallel()
 	fake := &dnstest.Resolver{Latency: 5 * time.Millisecond, Known: known()}
 	cfg := testConfig(plain(dnstest.UDP(t, fake.Handle), "r"))
 	cfg.Rounds = 10000
@@ -384,6 +388,7 @@ func TestNoConnectivity(t *testing.T) {
 // resolver can take longer than the normal query timeout to reject a
 // broken signature. It must still count as validating.
 func TestSlowDNSSECValidation(t *testing.T) {
+	t.Parallel()
 	fake := &dnstest.Resolver{Known: known(), Validate: true, ValidateDelay: 500 * time.Millisecond}
 	cfg := testConfig(plain(dnstest.UDP(t, fake.Handle), "slow-validator"))
 	cfg.Rounds = 2
