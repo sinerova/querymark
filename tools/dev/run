@@ -38,6 +38,15 @@ if ! "$engine" image inspect "$image" >/dev/null 2>&1; then
 	"$engine" build -t "$image" -f "$here/Containerfile" "$here" >&2 9>&-
 fi
 
+# Go deletes what its cache holds that was not used for 5 days, when it last
+# did so over a day ago. After a break that is nearly all of it, Fyne
+# included. Delete what was not used for 30 days instead, and tell Go that it
+# was just done.
+keep_cache='cache=$(go env GOCACHE)
+find "$cache" -type f -name "*-[ad]" -mtime +30 -delete
+date +%s > "$cache/trim.txt"
+exec "$@"'
+
 # Run in the background and wait, so that a signal reaches the container
 # rather than leave it running without its turn.
 "$engine" run --rm --init --security-opt label=disable \
@@ -45,7 +54,7 @@ fi
 	-v "$root:/src" -w /src \
 	-v qm-gomod:/go/pkg/mod -v qm-gocache:/root/.cache/go-build \
 	-e GOFLAGS=-buildvcs=false -e QUERYMARK_SCREENSHOTS \
-	"$image" "$@" 9>&- &
+	"$image" bash -c "$keep_cache" run "$@" 9>&- &
 child=$!
 trap 'kill -TERM "$child" 2>/dev/null' INT TERM
 status=0
