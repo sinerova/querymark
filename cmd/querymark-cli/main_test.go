@@ -35,7 +35,7 @@ func quickRun(t *testing.T, flags ...string) (code int, stdout, stderr string) {
 		t.Fatal(err)
 	}
 	return run(t, append([]string{"run", "-no-builtin", "-no-system", "-quiet", "-domains", domains,
-		"-rounds", "5", "-interval", "3ms", "-timeout", "300ms"}, flags...)...)
+		"-rounds", "5", "-interval", "0", "-timeout", "300ms"}, flags...)...)
 }
 
 func TestExitCodes(t *testing.T) {
