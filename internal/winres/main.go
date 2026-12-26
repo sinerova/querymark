@@ -312,8 +312,7 @@ func floatToByte(v float64) uint8 {
 
 func encodePNGFrame(img *image.NRGBA) ([]byte, error) {
 	var buf bytes.Buffer
-	enc := png.Encoder{CompressionLevel: png.BestCompression}
-	if err := enc.Encode(&buf, img); err != nil {
+	if err := png.Encode(&buf, img); err != nil {
 		return nil, err
 	}
 	return buf.Bytes(), nil
