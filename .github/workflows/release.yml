@@ -24,17 +24,7 @@ jobs:
           - { goos: darwin, goarch: arm64, ext: "" }
     steps:
       - uses: actions/checkout@v5
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-          cache-dependency-path: | # the key of the cache that ci.yml saves
-            go.sum
-            .github/workflows/ci.yml
-      - name: Keep all of the build cache # see ci.yml
-        shell: bash
-        run: |
-          mkdir -p "$(go env GOCACHE)"
-          date +%s > "$(go env GOCACHE)/trim.txt"
+      - uses: ./.github/actions/setup-go # restores the cache that ci.yml saves
       - name: Build and package
         env:
           CGO_ENABLED: "0"
@@ -70,17 +60,7 @@ jobs:
       MACOSX_DEPLOYMENT_TARGET: "13.0" # the oldest macOS that Go 1.27 supports
     steps:
       - uses: actions/checkout@v5
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-          cache-dependency-path: | # the key of the cache that ci.yml saves
-            go.sum
-            .github/workflows/ci.yml
-      - name: Keep all of the build cache # see ci.yml
-        shell: bash
-        run: |
-          mkdir -p "$(go env GOCACHE)"
-          date +%s > "$(go env GOCACHE)/trim.txt"
+      - uses: ./.github/actions/setup-go # restores the cache that ci.yml saves
       - name: Install Fyne's build dependencies
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libgl1-mesa-dev xorg-dev libxkbcommon-dev libwayland-dev

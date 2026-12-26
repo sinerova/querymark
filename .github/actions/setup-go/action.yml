@@ -1,0 +1,37 @@
+name: Set up Go
+description: Installs Go, and restores the module and build caches that CI saves
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-go@v5
+      id: go
+      with:
+        go-version-file: go.mod
+        cache: false # it restores nothing unless go.sum is the same
+    - id: env
+      shell: bash
+      run: |
+        {
+          echo "modules=$(go env GOMODCACHE)"
+          echo "builds=$(go env GOCACHE)"
+          echo "image=$ImageOS"
+        } >> "$GITHUB_OUTPUT"
+    # A cache is saved once for each key and never updated. ci.yml is part of
+    # the key because it sets the build flags. When go.sum or ci.yml changes,
+    # start from the newest cache there is: Go compiles only what differs.
+    - uses: actions/cache@v5
+      with:
+        path: |
+          ${{ steps.env.outputs.modules }}
+          ${{ steps.env.outputs.builds }}
+        key: go-${{ runner.os }}-${{ runner.arch }}-${{ steps.env.outputs.image }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.sum', '.github/workflows/ci.yml') }}
+        restore-keys: go-${{ runner.os }}-${{ runner.arch }}-${{ steps.env.outputs.image }}-${{ steps.go.outputs.go-version }}-
+    # Go deletes whatever a cache holds that was not used for 5 days, when it
+    # last did so over a day ago. In an older cache that is all but what the
+    # first command uses. Say that it was just done.
+    - name: Keep all of the build cache
+      shell: bash
+      run: |
+        mkdir -p "$(go env GOCACHE)"
+        date +%s > "$(go env GOCACHE)/trim.txt"
